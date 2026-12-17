@@ -103,6 +103,49 @@ fn matched_rows<'a>(
     hits
 }
 
+/// Byte ranges of every non-overlapping case-insensitive occurrence of
+/// `query` in `text`, in source coordinates. The lowercase expansion can change
+/// byte lengths (`İ` -> `i̇`), so a folded haystack keeps a per-byte map back to
+/// the source, exactly like the cell editor's find.
+pub fn match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let needle = query.trim_matches(char::is_whitespace).to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut haystack = String::new();
+    let mut source_offsets = vec![0; 1];
+    for (source_start, character) in text.char_indices() {
+        let source_end = source_start + character.len_utf8();
+        let lowered = character.to_lowercase().to_string();
+        if let Some(last) = source_offsets.last_mut() {
+            *last = source_start;
+        }
+        haystack.push_str(&lowered);
+        for _ in lowered.bytes() {
+            source_offsets.push(source_start);
+        }
+        if let Some(last) = source_offsets.last_mut() {
+            *last = source_end;
+        }
+    }
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    while cursor <= haystack.len() {
+        let Some(offset) = haystack[cursor..].find(&needle) else {
+            break;
+        };
+        let start = cursor + offset;
+        let end = start + needle.len();
+        if let (Some(&source_start), Some(&source_end)) =
+            (source_offsets.get(start), source_offsets.get(end))
+        {
+            ranges.push(source_start..source_end);
+        }
+        cursor = start + needle.len().max(1);
+    }
+    ranges
+}
+
 fn lowercase(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
@@ -161,9 +204,9 @@ pub fn count_text(current: usize, total: usize, query: &str) -> String {
         return String::new();
     }
     if total == 0 {
-        return "No matches".to_owned();
+        return "0 / 0".to_owned();
     }
-    format!("{} of {total}", current.min(total - 1) + 1)
+    format!("{} / {total}", current.min(total - 1) + 1)
 }
 
 /// Next match with wraparound. An empty match list stays at index zero.
@@ -330,12 +373,28 @@ mod tests {
     }
 
     #[test]
+    fn match_ranges_find_every_case_insensitive_run_in_one_cell() {
+        // Multi-match in one cell keeps source byte coordinates.
+        assert_eq!(match_ranges("payment payment", "PAY"), vec![0..3, 8..11]);
+        assert_eq!(match_ranges("invoice.created", "ATE"), vec![11..14]);
+        // Non-overlapping, left to right.
+        assert_eq!(match_ranges("aaaa", "aa"), vec![0..2, 2..4]);
+        // Empty or whitespace query never highlights.
+        assert!(match_ranges("anything", "").is_empty());
+        assert!(match_ranges("anything", "  ").is_empty());
+        // No match.
+        assert!(match_ranges("abc", "z").is_empty());
+        // Unicode lowercase expansion still maps back to source bytes.
+        assert_eq!(match_ranges("İSTANBUL", "stan"), vec![2..6]);
+    }
+
+    #[test]
     fn counter_and_navigation_match_swift_wraparound_rules() {
         assert_eq!(count_text(0, 0, ""), "");
-        assert_eq!(count_text(0, 0, "x"), "No matches");
-        assert_eq!(count_text(0, 9, "x"), "1 of 9");
-        assert_eq!(count_text(8, 9, "x"), "9 of 9");
-        assert_eq!(count_text(40, 9, "x"), "9 of 9");
+        assert_eq!(count_text(0, 0, "x"), "0 / 0");
+        assert_eq!(count_text(0, 9, "x"), "1 / 9");
+        assert_eq!(count_text(8, 9, "x"), "9 / 9");
+        assert_eq!(count_text(40, 9, "x"), "9 / 9");
         assert_eq!(next_index(0, 3), 1);
         assert_eq!(next_index(2, 3), 0);
         assert_eq!(previous_index(0, 3), 2);

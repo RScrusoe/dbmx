@@ -1172,6 +1172,27 @@ impl ConnectionProfileRepository<'_> {
             .map_err(PersistenceError::OperationFailed)
     }
 
+    /// Moves one profile between folders without touching its credential,
+    /// connection settings or any cached explorer state.
+    ///
+    /// # Errors
+    /// Returns a redacted operation error when the update cannot be completed.
+    pub fn set_folder(
+        &mut self,
+        id: &ConnectionProfileId,
+        folder: Option<&str>,
+    ) -> Result<bool, PersistenceError> {
+        let changed = self
+            .store
+            .connection
+            .execute(
+                "UPDATE connection_profiles SET folder = ?2 WHERE profile_id = ?1",
+                (id.as_str(), folder),
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        Ok(changed != 0)
+    }
+
     /// Atomically deletes a profile and its associated credential.
     ///
     /// # Errors
@@ -4870,6 +4891,61 @@ mod tests {
             store.connection_profiles().read(ungrouped.id())?,
             Some(ungrouped)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn folder_move_updates_only_the_folder_and_keeps_the_credential() -> Result<(), PersistenceError>
+    {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = ConnectionProfile::new(
+            ConnectionProfileId::new("moving"),
+            "Moving",
+            "db.example.test",
+            3306,
+            "reader",
+            AccessMode::ReadWrite,
+            TlsMode::Required,
+            Some("tenant".to_owned()),
+        );
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new("kept-password"))?;
+
+        assert!(store
+            .connection_profiles()
+            .set_folder(profile.id(), Some("Staging"))?);
+        let moved = store
+            .connection_profiles()
+            .read(profile.id())?
+            .expect("profile still exists");
+        assert_eq!(moved.folder(), Some("Staging"));
+        assert_eq!(moved.access_mode(), profile.access_mode());
+        assert_eq!(moved.host(), profile.host());
+        assert_eq!(moved.port(), profile.port());
+        assert_eq!(moved.default_database(), profile.default_database());
+        assert_eq!(
+            store
+                .credentials()
+                .read(&CredentialProfileId::new("moving"))?
+                .expect("credential survives a folder move")
+                .credential()
+                .expose(),
+            "kept-password"
+        );
+
+        assert!(store.connection_profiles().set_folder(profile.id(), None)?);
+        assert_eq!(
+            store
+                .connection_profiles()
+                .read(profile.id())?
+                .expect("profile still exists")
+                .folder(),
+            None
+        );
+        assert!(!store
+            .connection_profiles()
+            .set_folder(&ConnectionProfileId::new("missing"), Some("Staging"))?);
         Ok(())
     }
 

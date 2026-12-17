@@ -434,6 +434,18 @@ pub fn target_from_grid(
     )
 }
 
+/// Placeholder for the value field. SQL NULL, the empty string and an ordinary
+/// draft must never read the same: the empty string is quoted, NULL is named.
+fn value_placeholder(is_null: bool, empty: bool) -> &'static str {
+    if is_null {
+        "NULL"
+    } else if empty {
+        "\"\""
+    } else {
+        "Cell value"
+    }
+}
+
 /// Build an inspectable model from the current bounded page. Invalid or absent
 /// primary-key targeting does not hide the page value; it simply disables full
 /// reads and writes. The captured `GridState` must represent the immutable page
@@ -1160,7 +1172,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
         format!("{} matches", model.match_count)
     };
     let find_matches_now = find_matches(&model.editor.text, &model.find.text);
-    let copy = Button::new("Copy All")
+    let copy = Button::new("Copy all")
         .variant(ButtonVariant::Neutral)
         .on_press_tx(|host: &mut H, tx: &mut rune::Tx| {
             let model = host.cell_editor();
@@ -1415,7 +1427,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                             .color(t.text_base)
                             .caret(t.text_base, kit.selection())
                             .placeholder(
-                                if model.is_null { "NULL" } else { "Cell value" },
+                                value_placeholder(model.is_null, model.editor.text.is_empty()),
                                 t.text_faint,
                             )
                             .disabled(!model.editable() || has_conflict || model.is_null)
@@ -2118,7 +2130,7 @@ mod tests {
             .filter(|e| e.role == "button")
             .filter_map(|e| e.label.as_deref())
             .collect();
-        assert!(buttons.contains(&"Copy All"));
+        assert!(buttons.contains(&"Copy all"));
         for removed in ["JSON", "Text", "Expand All", "Collapse All"] {
             assert!(
                 !buttons.contains(&removed),
@@ -2156,7 +2168,7 @@ mod tests {
             .take(1)
             .filter_map(|e| e.label.as_deref())
             .collect();
-        assert_eq!(toolbar, ["Copy All"]);
+        assert_eq!(toolbar, ["Copy all"]);
         for removed in ["JSON", "Text", "Expand All", "Collapse All"] {
             assert!(
                 !elements
@@ -2216,8 +2228,8 @@ mod tests {
             "cell-editor-find-match-count",
         ];
         assert_eq!(
-            button(&runtime, "Copy All").label.as_deref(),
-            Some("Copy All")
+            button(&runtime, "Copy all").label.as_deref(),
+            Some("Copy all")
         );
         for removed in ["JSON", "Text", "Expand All", "Collapse All"] {
             assert!(
@@ -2294,7 +2306,7 @@ mod tests {
 
         let clipboard = rune::clipboard::memory();
         runtime.use_clipboard(&clipboard);
-        click_host_button(&mut runtime, "Copy All");
+        click_host_button(&mut runtime, "Copy all");
         runtime.frame(1.0);
         assert_eq!(
             clipboard.text().as_deref().map(String::as_str),
@@ -2687,7 +2699,7 @@ mod tests {
                 keyed("cell-editor-find"),
                 keyed("cell-editor-find-match-count"),
             ];
-            for name in ["Copy All", "Previous", "Next"] {
+            for name in ["Copy all", "Previous", "Next"] {
                 top_controls.push(
                     elements
                         .iter()
@@ -4499,5 +4511,12 @@ mod tests {
             assert_eq!(host.model.error.as_deref(), Some(error.message()));
             assert_eq!(host.model.message, error.message());
         }
+    }
+
+    #[test]
+    fn value_placeholder_distinguishes_null_empty_and_text() {
+        assert_eq!(value_placeholder(true, true), "NULL");
+        assert_eq!(value_placeholder(false, true), "\"\"");
+        assert_eq!(value_placeholder(false, false), "Cell value");
     }
 }

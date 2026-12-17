@@ -2,11 +2,8 @@
 //!
 //! This module never changes the cell's canonical string. Callers must continue
 //! to use `InspectorCell::value` for copy, filtering, editing and export.
-use rune::{col, el, row as ui_row, text, El, GrowthSpec, ScrollSpec};
-use rune_kit::{Kit, TreeModel};
+use rune_kit::Kit;
 use serde_json::Value;
-use std::borrow::Cow;
-use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub const MAX_HEURISTIC_VALUE_BYTES: usize = 1_048_576;
@@ -29,19 +26,7 @@ pub struct JsonObjectMember {
 }
 
 impl JsonValue {
-    pub fn is_container(&self) -> bool {
-        matches!(self, Self::Array(_) | Self::Object(_))
-    }
-
-    pub fn child_count(&self) -> usize {
-        match self {
-            Self::Array(items) => items.len(),
-            Self::Object(items) => items.len(),
-            _ => 0,
-        }
-    }
-
-    /// Compact tree-row value. This is presentation text and is never a copy source.
+    /// Compact text form. This is presentation text and is never a copy source.
     pub fn leaf_value(&self) -> String {
         match self {
             Self::Null => "null".into(),
@@ -119,242 +104,17 @@ pub fn character_count_caption(value: &str, was_truncated: bool) -> Option<Strin
     })
 }
 
-// Virtualized JSON tree -----------------------------------------------------------------------
-//
-// The row ids, labels and leaf text below are chosen to match the previous hand-rolled
-// recursive renderer exactly, so the mounted output (and the acceptance snapshots that
-// describe it) keeps the same content. Only the mounting strategy changes: TreeModel owns
-// every node while `virtual_rows` mounts just the rows inside the viewport.
-
-/// The previous renderer stopped after 1,000 nodes and never descended past depth 32.
-const MAX_TREE_NODES: usize = 1_000;
-const MAX_TREE_DEPTH: usize = 32;
-const ROW_HEIGHT: f32 = 20.0;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JsonTint {
-    String,
-    Number,
-    BooleanOrNull,
-    Container,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JsonTreeNode {
-    /// The row id, identical to the previous `row-inspector-json-node-{path}` key.
-    pub id: String,
-    /// Key name, `$` or `[index]`; identical to the previous label text.
-    pub label: String,
-    pub leaf_value: String,
-    pub tint: JsonTint,
-}
-
-/// Stable id for a JSON path. The path is the JSON Pointer used before the migration.
-pub fn json_node_id(path: &str) -> String {
-    format!("row-inspector-json-node-{path}")
-}
-
-fn escaped_key(key: &str) -> String {
-    key.replace('~', "~0").replace('/', "~1")
-}
-
-/// Build the full tree for one JSON cell. Every container starts expanded so the visible
-/// rows match the former always-expanded recursive renderer; users get bounded mounting
-/// without a change to what the tree shows by default.
-pub fn build_json_tree_model(
-    root: &JsonValue,
-    model_key: impl Into<String>,
-) -> TreeModel<JsonTreeNode> {
-    let mut model = TreeModel::new().key(model_key);
-    let mut budget = 0usize;
-    insert_json_node(&mut model, None, root, "$", "$", 0, &mut budget);
-    model.expand_all();
-    model
-}
-
-fn insert_json_node(
-    model: &mut TreeModel<JsonTreeNode>,
-    parent: Option<&str>,
-    value: &JsonValue,
-    label: &str,
-    path: &str,
-    depth: usize,
-    budget: &mut usize,
-) {
-    *budget += 1;
-    let id = json_node_id(path);
-    let tint = match value {
-        JsonValue::String(_) => JsonTint::String,
-        JsonValue::Number(_) => JsonTint::Number,
-        JsonValue::Boolean(_) | JsonValue::Null => JsonTint::BooleanOrNull,
-        _ => JsonTint::Container,
-    };
-    model.insert(
-        parent,
-        id.clone(),
-        JsonTreeNode {
-            id: id.clone(),
-            label: label.to_owned(),
-            leaf_value: value.leaf_value(),
-            tint,
-        },
-    );
-    if depth >= MAX_TREE_DEPTH || *budget >= MAX_TREE_NODES {
-        return;
+/// Pretty-printed JSON plus syntax spans, matching the cell-details modal's
+/// formatted view. `None` when the value does not parse as JSON.
+pub fn formatted_json(source: &str, kit: &Kit) -> Option<(String, Vec<rune::Span>)> {
+    if source.len() > 16 * 1024 * 1024 {
+        return None;
     }
-    match value {
-        JsonValue::Object(members) => {
-            for member in members {
-                if *budget >= MAX_TREE_NODES {
-                    break;
-                }
-                let child_path = format!("{path}/{}", escaped_key(&member.key));
-                insert_json_node(
-                    model,
-                    Some(&id),
-                    &member.value,
-                    &member.key,
-                    &child_path,
-                    depth + 1,
-                    budget,
-                );
-            }
-        }
-        JsonValue::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                if *budget >= MAX_TREE_NODES {
-                    break;
-                }
-                let child_path = format!("{path}/{index}");
-                insert_json_node(
-                    model,
-                    Some(&id),
-                    item,
-                    &format!("[{index}]"),
-                    &child_path,
-                    depth + 1,
-                    budget,
-                );
-            }
-        }
-        _ => {}
-    }
-}
-
-fn tint_color(tint: JsonTint, kit: &Kit) -> rune::Color {
-    match tint {
-        JsonTint::String => kit.c.success.fg,
-        JsonTint::Number => kit.c.warning.fg,
-        JsonTint::BooleanOrNull => kit.c.danger.fg,
-        JsonTint::Container => kit.c.text_base,
-    }
-}
-
-/// One virtual row. The label is muted and the value keeps its syntax colour, like
-/// Swift's attributed leaf line; both are selectable in one group so a drag spans
-/// key, value and neighbouring rows and Cmd+C copies the joined text. `TreeModel`
-/// supplies depth, expansion and ids; no per-cell FFI or model rebuild happens here.
-pub fn json_tree_row(model: &TreeModel<JsonTreeNode>, row: usize, kit: &Kit, column: usize) -> El {
-    let Some((node, state)) = model.row(row) else {
-        return el();
-    };
-    let indent = (state.depth as f32 * 14.0).min(84.0);
-    let mut line = ui_row()
-        .key(node.id.clone())
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .pl(indent)
-        .center_y();
-    if let Some(open) = state.expanded {
-        let node_id = node.id.clone();
-        let glyph = if open { "⊟" } else { "⊞" };
-        line = line.child(
-            text(glyph)
-                .key(format!("{node_id}-disclosure"))
-                .font(kit.ty.small.mono())
-                .color(kit.c.text_muted)
-                .on_press_tx(move |s: &mut crate::State, _: &mut rune::Tx| {
-                    crate::inspector_dispatch::toggle_json_node(s, column, &node_id);
-                }),
-        );
-    }
-    if node.label != "$" {
-        line = line.child(
-            text(node.label.clone())
-                .key(format!("{}-key", node.id))
-                .w(140.0)
-                .min_w(0.0)
-                .truncate()
-                .font(kit.ty.small.mono())
-                .color(kit.c.text_muted)
-                .selectable(true)
-                .selection_color(kit.selection()),
-        );
-    }
-    line.child(
-        text(node.leaf_value.clone())
-            .key(format!("{}-value", node.id))
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate()
-            .font(kit.ty.small.mono())
-            .color(tint_color(node.tint, kit))
-            .selectable(true)
-            .selection_color(kit.selection()),
-    )
-}
-
-/// Virtualized tree for one JSON cell. The model is owned by `State` (see
-/// `inspector_dispatch::HostState`), so expand/collapse and the scroll position survive
-/// rebuilds of the surrounding view. Only visible rows are mounted.
-pub fn virtualized_json_tree(s: &crate::State, column: usize, kit: &Kit) -> El {
-    let Some(model) = s.inspector_values.json_trees.get(&column) else {
-        return el();
-    };
-    let count = model.visible_len();
-    let tree_key = format!("row-inspector-json-tree-{column}");
-    let kit = Rc::new(kit.clone());
-    // Content-sized like Swift's disclosure tree: a short JSON value gets a
-    // short tree, while a large one keeps a bounded, virtualized viewport.
-    let height = (count as f32 * ROW_HEIGHT).clamp(ROW_HEIGHT, 280.0);
-
-    col().key(tree_key).w_full().h(height).min_h(0.0).child(
-        col()
-            .key("viewport")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(
-                col()
-                    .key("rows")
-                    .w_full()
-                    .growth(GrowthSpec::default())
-                    .selection_group(true)
-                    .virtual_rows(
-                        count,
-                        ROW_HEIGHT,
-                        move |s: &crate::State, row| {
-                            Cow::Borrowed(
-                                s.inspector_values
-                                    .json_trees
-                                    .get(&column)
-                                    .and_then(|model| model.visible_id(row))
-                                    .unwrap_or_default(),
-                            )
-                        },
-                        move |s: &crate::State, row| {
-                            let Some(model) = s.inspector_values.json_trees.get(&column) else {
-                                return el();
-                            };
-                            json_tree_row(model, row, &kit, column)
-                        },
-                    ),
-            ),
-    )
+    let value: Value = serde_json::from_str(source).ok()?;
+    let pretty = serde_json::to_string_pretty(&value).ok()?;
+    let highlights = rune_kit::syntax::highlight(Some("json"), &pretty);
+    let spans = rune_kit::syntax::SyntaxTheme::from_kit(kit).spans(&highlights, 0);
+    Some((pretty, spans))
 }
 
 #[cfg(test)]
@@ -415,71 +175,17 @@ mod tests {
         assert_eq!(character_count_caption("short", false), None);
     }
 
-    fn tree_for(raw: &str) -> TreeModel<JsonTreeNode> {
-        let tree = tree_if_eligible("JSON", raw, true).unwrap();
-        build_json_tree_model(&tree, "row-inspector-json-tree-4")
-    }
-
     #[test]
-    fn tree_model_keeps_previous_keys_labels_values_and_sorted_order() {
-        let model = tree_for(r#"{"b":2,"a":[true,null]}"#);
-        assert_eq!(model.visible_len(), 5);
-        assert_eq!(model.visible_id(0), Some(json_node_id("$").as_str()));
-        let ids = (0..model.visible_len())
-            .map(|row| model.visible_id(row).unwrap().to_owned())
-            .collect::<Vec<_>>();
-        let unique = ids.iter().collect::<std::collections::HashSet<_>>();
-        assert_eq!(unique.len(), ids.len());
-        assert_eq!(ids[0], "row-inspector-json-node-$");
-        assert_eq!(ids[1], "row-inspector-json-node-$/a");
-        assert_eq!(ids[2], "row-inspector-json-node-$/a/0");
-        assert_eq!(ids[3], "row-inspector-json-node-$/a/1");
-        assert_eq!(ids[4], "row-inspector-json-node-$/b");
-
-        let (root, _) = model.row(0).unwrap();
-        assert_eq!(root.label, "$");
-        assert_eq!(root.leaf_value, "{2}");
-        assert_eq!(root.tint, JsonTint::Container);
-        let (key, state) = model.row(1).unwrap();
-        assert_eq!(key.label, "a");
-        assert_eq!(key.leaf_value, "[2]");
-        assert_eq!(state.depth, 1);
-        assert_eq!(
-            state.expanded,
-            Some(true),
-            "containers start expanded for parity"
+    fn formatted_json_pretty_prints_and_produces_syntax_spans() {
+        let kit = Kit::neutral(true);
+        let (pretty, spans) = formatted_json(r#"{"b":2,"a":[true,null]}"#, &kit).unwrap();
+        assert!(
+            pretty.contains('\n'),
+            "formatted JSON is multi-line: {pretty}"
         );
-        let (leaf, state) = model.row(2).unwrap();
-        assert_eq!(leaf.label, "[0]");
-        assert_eq!(leaf.leaf_value, "true");
-        assert_eq!(leaf.tint, JsonTint::BooleanOrNull);
-        assert_eq!(state.depth, 2);
-    }
-
-    #[test]
-    fn tree_model_expands_and_collapses_without_changing_labels_or_order() {
-        let mut model = tree_for(r#"{"z":1,"a":{"b":2}}"#);
-        let full = model.visible_len();
-        assert_eq!(full, 4);
-        model.set_expanded(&json_node_id("$/a"), false);
-        assert_eq!(model.visible_len(), 3);
-        assert_eq!(model.visible_id(2), Some(json_node_id("$/z").as_str()));
-        model.set_expanded(&json_node_id("$/a"), true);
-        assert_eq!(model.visible_len(), full);
-        assert_eq!(model.visible_id(2), Some(json_node_id("$/a/b").as_str()));
-    }
-
-    #[test]
-    fn tree_model_is_bounded_for_huge_json() {
-        let members = (0..5_000)
-            .map(|i| format!("\"k{i}\":{i}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let model = tree_for(&format!("{{{members}}}"));
-        assert_eq!(model.len(), MAX_TREE_NODES);
-        assert_eq!(model.visible_len(), MAX_TREE_NODES);
-        let last = model.visible_id(MAX_TREE_NODES - 1).unwrap();
-        assert_eq!(model.depth(last), Some(1));
-        assert!(!model.contains(&json_node_id("$/k4999")));
+        assert!(pretty.contains("\"a\""));
+        assert!(!spans.is_empty(), "JSON tokens keep their syntax colours");
+        assert!(formatted_json("ordinary  text", &kit).is_none());
+        assert!(formatted_json("{not json", &kit).is_none());
     }
 }

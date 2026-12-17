@@ -65,6 +65,17 @@ impl HistoryEntry {
         self.sql.as_ref()
     }
 
+    /// True when the stored SQL was shortened by [`bounded_sql`]. The marker is
+    /// written only there, and a capped row always sits at the byte cap, so this
+    /// stays a bounded-storage flag rather than a guess from the preview text.
+    pub fn is_truncated(&self) -> bool {
+        // A char-boundary cap can drop up to three bytes of the final scalar.
+        const SHORTFALL: usize = 3;
+        self.sql.ends_with(TRUNCATION_MARKER)
+            && self.sql.len()
+                >= MAX_SQL_BYTES_PER_ENTRY.saturating_sub(TRUNCATION_MARKER.len() + SHORTFALL)
+    }
+
     /// Single-line, bounded preview for the history list. Newlines become
     /// spaces and long statements get a trailing ellipsis.
     pub fn preview(&self, max_chars: usize) -> String {
@@ -86,7 +97,8 @@ pub fn preview_sql(sql: &str, max_chars: usize) -> String {
 }
 
 /// Caps one statement on a character boundary so copy still returns exactly the
-/// stored bytes and no partial scalar is produced.
+/// stored bytes and no partial scalar is produced. [`HistoryEntry::is_truncated`]
+/// recognises rows this function shortened.
 fn bounded_sql(sql: &str) -> Arc<str> {
     if sql.len() <= MAX_SQL_BYTES_PER_ENTRY {
         return Arc::from(sql);
@@ -370,6 +382,27 @@ mod tests {
             "copy returns exactly what was stored, never a re-derived string"
         );
         assert!(capped.sql.is_char_boundary(capped.sql.len()));
+    }
+
+    #[test]
+    fn is_truncated_reports_only_rows_shortened_by_the_byte_cap() {
+        let mut history = QueryHistory::default();
+        history.record(entry("SELECT 1", "p", "db", 1));
+        let plain = history.recent("p", "db").next().expect("entry");
+        assert!(!plain.is_truncated());
+
+        let literal_marker = format!("SELECT '{}'", TRUNCATION_MARKER);
+        history.record(entry(&literal_marker, "p", "db", 2));
+        let marker_only = history.recent("p", "db").next().expect("entry");
+        assert!(
+            !marker_only.is_truncated(),
+            "a marker the user typed is not a storage truncation"
+        );
+
+        let oversized = format!("SELECT '{}'", "é".repeat(MAX_SQL_BYTES_PER_ENTRY));
+        history.record(entry(&oversized, "p", "db", 3));
+        let capped = history.recent("p", "db").next().expect("entry");
+        assert!(capped.is_truncated());
     }
 
     #[test]

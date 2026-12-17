@@ -64,17 +64,17 @@ fn click_key(rt: &mut Runtime<State>, key: &str) {
     rt.frame(1.0 / 60.0);
 }
 
-fn click_labeled_in(rt: &mut Runtime<State>, label: &str, path_fragment: &str) {
+fn click_radio_labeled_in(rt: &mut Runtime<State>, label: &str, path_fragment: &str) {
     rt.frame(0.0);
     let rect = rt
         .elements()
         .into_iter()
         .find(|element| {
-            element.role == "button"
+            element.role == "radio"
                 && element.label.as_deref() == Some(label)
                 && element.path.contains(path_fragment)
         })
-        .unwrap_or_else(|| panic!("expected {label} button in {path_fragment}"))
+        .unwrap_or_else(|| panic!("expected {label} radio in {path_fragment}"))
         .rect;
     let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
     rt.pointer_down(point.0, point.1);
@@ -198,7 +198,7 @@ fn e2e_new_tab_query_switch_back_retains_editor() {
     runtime.frame(1.0 / 60.0);
     assert_eq!(runtime.state.query_grid.row_count(), 1);
     assert!(active_key(&runtime, "sql-results"));
-    assert!(mounted_text_contains(&runtime, "Results · 1 row"));
+    assert!(mounted_text_contains(&runtime, "1 row"));
     assert!(active_key(&runtime, "sql-editor"));
 
     click_key(&mut runtime, &format!("context-tab-{original_id}"));
@@ -217,7 +217,7 @@ fn e2e_new_tab_query_switch_back_retains_editor() {
     assert_eq!(runtime.state.query_model.message, "Accepted result");
     assert!(active_key(&runtime, "sql-editor"));
     assert!(active_key(&runtime, "sql-results"));
-    assert!(mounted_text_contains(&runtime, "Results · 1 row"));
+    assert!(mounted_text_contains(&runtime, "1 row"));
 
     assert!(active_key(&runtime, &format!("context-tab-close-{new_id}")));
     click_key(&mut runtime, &format!("context-tab-close-{new_id}"));
@@ -259,13 +259,13 @@ fn e2e_settings_change_persists_across_fake_relaunch() {
     assert_eq!(runtime.state.route, Route::Settings);
     assert!(active_key(&runtime, "settings-panel"));
 
-    click_labeled_in(&mut runtime, "Start fresh", "startup-fresh");
+    click_radio_labeled_in(&mut runtime, "Start fresh", "startup-mode-segmented");
     assert_eq!(
         runtime.state.settings.settings.startup_mode,
         settings::StartupMode::Fresh
     );
     assert!(active_key(&runtime, "settings-panel"));
-    assert!(active_key(&runtime, "startup-fresh"));
+    assert!(active_key(&runtime, "startup-mode-segmented"));
 
     runtime.frame(0.1);
     assert!(runtime.wake_deadline().is_some(), "autosave arms a wake");
@@ -463,7 +463,11 @@ fn e2e_filter_validation_error_and_retry() {
     );
     assert!(runtime.state.filter_editor.validation.is_none());
     assert_eq!(runtime.state.status, filter_host::FILTER_APPLIED_STATUS);
-    assert!(active_key(&runtime, "filter-editor-apply"));
+    assert!(
+        !active_key(&runtime, "filter-editor-apply"),
+        "a successful apply collapses the editor"
+    );
+    assert!(active_key(&runtime, "filter-add"));
     assert!(active_key(&runtime, "browse-grid"));
     assert!(
         runtime.state.grid.row_count() > 0,
@@ -574,7 +578,7 @@ fn e2e_query_error_then_retry_success() {
     runtime.invalidate();
     settle_until(&mut runtime, "the successful result row", |rt| {
         active_key(rt, "sql-results")
-            && mounted_text_contains(rt, "Results · 1 row")
+            && mounted_text_contains(rt, "1 row")
             && rt.state.query_grid.row_count() == 1
     });
     assert!(matches!(
@@ -586,5 +590,5 @@ fn e2e_query_error_then_retry_success() {
     assert!(active_key(&runtime, "sql-editor"));
     assert!(active_key(&runtime, "query-status-copy"));
     assert!(active_key(&runtime, "sql-results"));
-    assert!(mounted_text_contains(&runtime, "Results · 1 row"));
+    assert!(mounted_text_contains(&runtime, "1 row"));
 }

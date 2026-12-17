@@ -198,6 +198,51 @@ pub struct InspectorRow {
     pub cells: Vec<InspectorCell>,
 }
 
+impl InspectorRow {
+    /// Display text of the first primary-key cell, or `None` when the row has
+    /// no primary key. SQL NULL shows as "NULL" so the header still identifies
+    /// the row.
+    pub fn primary_key_value(&self) -> Option<&str> {
+        self.cells
+            .iter()
+            .find(|cell| cell.is_primary_key)
+            .map(|cell| {
+                cell.value
+                    .as_deref()
+                    .or(cell.rendered_value.as_deref())
+                    .unwrap_or("NULL")
+            })
+    }
+}
+
+/// Marker for a value that is not ordinary text: SQL NULL and the empty
+/// string must never look alike. `None` means the value is normal.
+pub fn missing_value_label(value: Option<&str>) -> Option<&'static str> {
+    match value {
+        None => Some("NULL"),
+        Some("") => Some("\"\""),
+        Some(_) => None,
+    }
+}
+
+/// The row-inspector filter matches a field's column name or its displayed
+/// value, case-insensitively. An empty needle matches everything.
+pub fn matches_filter(cell: &InspectorCell, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let needle = needle.to_lowercase();
+    cell.column_name.to_lowercase().contains(&needle)
+        || cell
+            .value
+            .as_deref()
+            .is_some_and(|value| value.to_lowercase().contains(&needle))
+        || cell
+            .rendered_value
+            .as_deref()
+            .is_some_and(|value| value.to_lowercase().contains(&needle))
+}
+
 /// Build a typed, truncation-aware inspector model for one row in the page.
 pub fn inspect_row(grid: &GridState, row_index: usize) -> Option<InspectorRow> {
     let row_identity = grid.row_identity_at(row_index)?.to_owned();
@@ -279,6 +324,64 @@ mod tests {
         assert!(sql_null.json_tree().is_none());
         assert_eq!(sql_null.value, None);
         assert_eq!(cell(Some("NULL")).value.as_deref(), Some("NULL"));
+    }
+
+    #[test]
+    fn null_and_empty_string_have_distinct_labels() {
+        assert_eq!(missing_value_label(None), Some("NULL"));
+        assert_eq!(missing_value_label(Some("")), Some("\"\""));
+        assert_eq!(
+            missing_value_label(Some("NULL")),
+            None,
+            "literal text stays text"
+        );
+        assert_eq!(missing_value_label(Some("x")), None);
+    }
+
+    #[test]
+    fn inspector_filter_matches_values() {
+        let mut sample = cell(Some("Invoice Created"));
+        sample.column_name = "event".into();
+        assert!(
+            matches_filter(&sample, ""),
+            "empty filter keeps every field"
+        );
+        assert!(matches_filter(&sample, "EVENT"), "column names match");
+        assert!(matches_filter(&sample, "created"), "values match");
+        assert!(matches_filter(&sample, "invoice"), "case-insensitive");
+        assert!(!matches_filter(&sample, "payment"));
+        sample.rendered_value = Some("2026-01-18".into());
+        assert!(matches_filter(&sample, "2026"), "rendered values match");
+
+        let null = cell(None);
+        assert!(
+            matches_filter(&null, "payload"),
+            "a NULL field matches by name"
+        );
+        assert!(!matches_filter(&null, "anything"));
+    }
+
+    #[test]
+    fn primary_key_value_uses_the_first_primary_key_cell() {
+        let grid = grid_from(
+            vec![column("id", "bigint", "PRI"), column("note", "text", "")],
+            vec![
+                chunk(ColumnKind::SignedInteger, vec![7], vec![]),
+                chunk(ColumnKind::Text, vec![], vec!["hi".into()]),
+            ],
+            1,
+            TimestampDisplayMode::Raw,
+        );
+        let row = inspect_row(&grid, 0).unwrap();
+        assert_eq!(row.primary_key_value(), Some("7"));
+
+        let no_pk = grid_from(
+            vec![column("note", "text", "")],
+            vec![chunk(ColumnKind::Text, vec![], vec!["hi".into()])],
+            1,
+            TimestampDisplayMode::Raw,
+        );
+        assert_eq!(inspect_row(&no_pk, 0).unwrap().primary_key_value(), None);
     }
 
     #[test]

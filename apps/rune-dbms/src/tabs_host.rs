@@ -117,6 +117,12 @@ pub(super) fn refresh_presentations(state: &mut State) {
     let Some(workspace) = state.tabs.as_ref() else {
         return;
     };
+    let mut table_counts: HashMap<&str, usize> = HashMap::new();
+    for tab in workspace.tabs() {
+        if let Some(table) = tab.identity.table.as_deref() {
+            *table_counts.entry(table).or_default() += 1;
+        }
+    }
     state.tab_items = workspace
         .tabs()
         .iter()
@@ -142,15 +148,29 @@ pub(super) fn refresh_presentations(state: &mut State) {
                 .identity
                 .profile_id
                 .as_deref()
-                .and_then(|id| state.color_tags.get(id))
-                .filter(|token| crate::profile_editor::color_tag_hex(token).is_some())
-                .cloned();
+                .and_then(|id| state.profiles.iter().find(|profile| profile.id == id))
+                .and_then(|profile| {
+                    connections::connection_display_color(
+                        profile,
+                        &state.color_tags,
+                        &state.folder_colors,
+                    )
+                })
+                .filter(|token| crate::profile_editor::color_tag(token).is_some())
+                .map(str::to_owned);
             TabPresentation::new(
                 tab.id.clone(),
                 title,
                 tab.identity.profile_id.is_some() && tab.identity.database.is_some(),
             )
             .with_color_token(color_token)
+            .with_database_label(
+                table_counts
+                    .get(tab.identity.table.as_deref().unwrap_or(""))
+                    .is_some_and(|count| *count > 1)
+                    .then(|| tab.identity.database.clone())
+                    .flatten(),
+            )
         })
         .collect();
 }
@@ -809,6 +829,36 @@ mod tests {
     }
 
     #[test]
+    fn clashing_tab_titles_get_database_suffix() {
+        let clash = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: Some("first-table".into()),
+        });
+        assert_eq!(
+            clash
+                .tab_items
+                .iter()
+                .map(|item| item.database_label.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("first-db"), Some("second-db")]
+        );
+
+        let unique = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: Some("second-table".into()),
+        });
+        assert!(
+            unique
+                .tab_items
+                .iter()
+                .all(|item| item.database_label.is_none()),
+            "distinct table names must not append a database"
+        );
+    }
+
+    #[test]
     fn duplicate_at_tab_cap_is_a_no_op_and_keeps_sql_console() {
         let mut state = State::default();
         initialize(
@@ -924,7 +974,7 @@ mod tests {
             let accent = state.tabs_view_accent(&kit);
             assert_eq!(accent.color, kit.c.text_accent);
             assert_eq!(accent.wash, kit.alpha(kit.c.text_accent, 0.15));
-            assert_eq!(accent.color.hex(), "#9255d9ff");
+            assert_eq!(accent.color, crate::theme::color("#9255d9"));
         }
         state.settings.reset_accent();
         let kit = app_kit(&state, true);
@@ -932,20 +982,35 @@ mod tests {
     }
 
     #[test]
-    fn tab_presentations_carry_only_valid_color_tokens() {
+    fn tab_presentations_carry_the_connection_color_with_folder_inheritance() {
         let mut state = workspace(startup_session::SavedSessionTab {
             profile_id: "second-profile".into(),
             database_name: Some("second-db".into()),
             table_name: Some("second-table".into()),
         });
+        state.profiles = vec![
+            profile("first-profile", "First"),
+            profile("second-profile", "Second"),
+        ];
+        state.profiles[1].folder = Some("Staging".into());
         state
             .color_tags
             .insert("first-profile".into(), "red".into());
         state
+            .folder_colors
+            .insert("Staging".into(), "purple".into());
+        refresh_presentations(&mut state);
+        assert_eq!(state.tab_items[0].color_token.as_deref(), Some("red"));
+        assert_eq!(
+            state.tab_items[1].color_token.as_deref(),
+            Some("purple"),
+            "a tab without its own tag inherits its folder color"
+        );
+
+        state
             .color_tags
             .insert("second-profile".into(), "not-a-color".into());
         refresh_presentations(&mut state);
-        assert_eq!(state.tab_items[0].color_token.as_deref(), Some("red"));
         assert!(
             state.tab_items[1].color_token.is_none(),
             "unknown tokens must not decorate a tab"

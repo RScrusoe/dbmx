@@ -1,6 +1,10 @@
 //! Faithful port of Swift's Connections / Quick Connect startup composition.
 use crate::*;
-use rune::color::hex;
+use rune::Color;
+
+/// The connection name keeps a readable line in the breadcrumb while leaving
+/// room for the access-mode badge and the database controls at 900 px.
+const BREADCRUMB_CONNECTION_WIDTH: f32 = 80.0;
 
 fn open_database_chooser(s: &mut State) {
     s.database_select_open = true;
@@ -8,18 +12,29 @@ fn open_database_chooser(s: &mut State) {
     s.database_chooser_highlight = s.database.clone();
 }
 
+/// The active connection's display color, used to frame the center pane so the
+/// connection in use is recognizable at a glance. A profile's own tag wins;
+/// otherwise it inherits its folder's color.
+fn active_connection_color(s: &State) -> Option<Color> {
+    let profile = s
+        .profiles
+        .iter()
+        .find(|profile| Some(profile.id.as_str()) == s.profile.as_deref())?;
+    connections::connection_display_color(profile, &s.color_tags, &s.folder_colors)
+        .and_then(profile_editor::color_tag)
+        .map(crate::theme::color)
+}
+
+/// Access mode belongs to the data routes; Settings and Diagnostics are not
+/// browsing a tenant database.
+fn access_mode_is_on_route(route: Route) -> bool {
+    matches!(route, Route::Browse | Route::Overview | Route::Sql)
+}
+
 pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = &app_kit(s, cx.system_dark());
-    let background = if k.dark {
-        hex("#292929").expect("valid palette color")
-    } else {
-        hex("#f5f5f5").expect("valid palette color")
-    };
-    let side_background = if k.dark {
-        hex("#191919").expect("valid palette color")
-    } else {
-        hex("#ececec").expect("valid palette color")
-    };
+    let background = crate::theme::surface::content(k);
+    let side_background = crate::theme::surface::sidebar(k);
     let mut overlays = Vec::new();
     let columns = cx
         .layout_with("start-main-pane", |rect| {
@@ -34,20 +49,15 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .key("start-context-controls")
         .h_full()
         .center_y()
-        .gap(6.0)
+        .gap(crate::theme::size::gap_xs)
         .child(icon(&rune_theme_opencode::icons::SERVER, 15.0).color(k.c.icon_muted));
     if let Some(profile) = s
         .profiles
         .iter()
         .find(|p| Some(&p.id) == s.profile.as_ref())
     {
-        let access_label = if profile.access_mode == ProfileAccessMode::ReadOnly {
-            "Read only"
-        } else {
-            "Read/write"
-        };
         let table_help = format!(
-            "Cluster: {}\nDatabase: {}\nTable: {}\nAccess: {access_label}",
+            "Cluster: {}\nDatabase: {}\nTable: {}",
             profile.name,
             s.database.as_deref().unwrap_or("—"),
             s.table.as_deref().unwrap_or("—"),
@@ -56,13 +66,13 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(
                 row()
                     .center_y()
-                    .gap(4.0)
+                    .gap(crate::theme::size::gap_xs)
                     .child(
                         text(profile.name.clone())
                             .font(k.ty.small)
                             .color(k.c.text_muted)
                             .truncate_fade()
-                            .max_w(150.0),
+                            .max_w(BREADCRUMB_CONNECTION_WIDTH),
                     )
                     .child(
                         IconButton::new(&rune_theme_opencode::icons::EDIT)
@@ -73,26 +83,33 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .key("connection-edit"),
                     ),
             )
-            .child(chevron())
-            .child(
-                Button::new(
-                    s.database
-                        .as_deref()
-                        .map(|_| "Change…")
-                        .unwrap_or(if s.loading {
-                            "Loading databases…"
-                        } else {
-                            "Choose…"
-                        }),
-                )
-                .variant(ButtonVariant::Neutral)
-                .disabled(s.loading || s.databases.is_empty() || s.profile_editor.is_some())
-                .on_press(open_database_chooser)
-                .build(k)
-                .fill(k.alpha(k.c.bg_accent, 0.12))
-                .radius(6.0)
-                .key("database-select-trigger"),
-            );
+            .child(chevron());
+        if access_mode_is_on_route(s.route) {
+            context_controls = context_controls.child(overview::access_mode_badge(
+                profile.access_mode,
+                k,
+                "access-mode-badge",
+            ));
+        }
+        context_controls = context_controls.child(
+            Button::new(
+                s.database
+                    .as_deref()
+                    .map(|_| "Change…")
+                    .unwrap_or(if s.loading {
+                        "Loading databases…"
+                    } else {
+                        "Choose…"
+                    }),
+            )
+            .variant(ButtonVariant::Neutral)
+            .disabled(s.loading || s.databases.is_empty() || s.profile_editor.is_some())
+            .on_press(open_database_chooser)
+            .build(k)
+            .fill(k.alpha(k.c.bg_accent, 0.12))
+            .radius(6.0)
+            .key("database-select-trigger"),
+        );
         if let Some(name) = s.database.clone() {
             context_controls = context_controls.child(
                 Button::new(name)
@@ -126,7 +143,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let routes = row()
         .gap(1.0)
         .radius(7.0)
-        .fill(k.c.layer_02)
+        .fill(crate::theme::surface::raised(k))
         .child(route_tab(
             "route-browse",
             "Browse",
@@ -154,15 +171,13 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
             k,
             Some(show_sql),
         ));
-    let context = row()
-        .key("start-context-toolbar")
+    let context_bar = row()
         .w_full()
-        .h(44.0)
+        .h_full()
         .min_w(0.0)
         .px(16.0)
         .gap(10.0)
         .center_y()
-        .border(1.0, k.c.border_muted)
         .child(
             row()
                 .key("start-context-controls-scroll")
@@ -174,9 +189,28 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(context_controls),
         )
         .child(routes);
-    let body = if s.profile_editor.is_some() {
-        profile_editor::view(s, k, &mut overlays)
-    } else if s.route == Route::Settings {
+    // The toolbar keeps its fixed height so the read-write hairline sits under
+    // the breadcrumb without moving the grid.
+    let mut context = col()
+        .key("start-context-toolbar")
+        .w_full()
+        .h(44.0)
+        .border(1.0, k.c.border_muted)
+        .child(context_bar);
+    let access_mode = row_delete_host::access_mode(s);
+    if access_mode == ProfileAccessMode::ReadWrite
+        && s.profile.is_some()
+        && access_mode_is_on_route(s.route)
+    {
+        context = context.child(
+            row()
+                .key("access-mode-hairline")
+                .w_full()
+                .h(crate::theme::size::hairline)
+                .fill(crate::theme::access_mode_tone(access_mode, k)),
+        );
+    }
+    let body = if s.route == Route::Settings {
         settings_view::view(s, cx, k, &mut overlays)
     } else if s.database.is_some() || s.route == Route::Sql {
         workspace_content(s, cx, &mut overlays)
@@ -186,11 +220,25 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let sidebar = if s.database.is_some() {
         table_sidebar(s, k)
     } else {
-        connections::sidebar(s, k)
+        connections::sidebar(s, cx, k, &mut overlays)
     };
     if s.database_select_open && s.profile_editor.is_none() {
         database_chooser(s, k, &mut overlays);
     }
+    let center = row().w_full().grow(1.0).min_h(0.0).justify_center();
+    let mut body = body;
+    if s.profile_editor.is_none() && s.route != Route::Settings {
+        if let Some(active) = active_connection_color(s) {
+            body = body.border(1.5, active);
+        }
+    }
+    let main_pane = col()
+        .key("start-main-pane")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .child(context)
+        .child(center.child(body.grow(1.0).min_w(0.0).min_h(0.0)));
     let base = row()
         .key("start-shell")
         .w_full()
@@ -202,26 +250,11 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .w(sidebar_width(s.sidebar_width, sidebar_max))
                 .h_full()
                 .fill(side_background)
-                .child(row().h(36.0).w_full().window_drag())
+                .child(row().h(crate::theme::size::header).w_full().window_drag())
                 .child(sidebar.grow(1.0).min_h(0.0)),
         )
         .child(sidebar_divider(sidebar_max, k))
-        .child(
-            col()
-                .key("start-main-pane")
-                .grow(1.0)
-                .min_w(0.0)
-                .h_full()
-                .child(context)
-                .child(
-                    row()
-                        .w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .justify_center()
-                        .child(body.grow(1.0).min_w(0.0).min_h(0.0)),
-                ),
-        );
+        .child(main_pane);
     rune_kit::root(base, overlays)
 }
 
@@ -352,7 +385,7 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
             text(title)
                 .font(k.ty.small)
                 .color(k.c.text_muted)
-                .h(28.0)
+                .h(crate::theme::size::row)
                 .center_y()
                 .pl(12.0),
         );
@@ -368,7 +401,7 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
                 .w_full()
                 .h(34.0)
                 .px(12.0)
-                .gap(8.0)
+                .gap(crate::theme::size::gap_sm)
                 .center_y()
                 .radius(5.0)
                 .fill(if selected { k.c.layer_02 } else { k.c.layer_01 })
@@ -417,7 +450,7 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
     } else if let Some(message) = s.database_catalog_error.as_deref() {
         rows = rows.child(
             col()
-                .gap(8.0)
+                .gap(crate::theme::size::gap_sm)
                 .padding(12.0)
                 .child(text(message).font(k.ty.small).color(k.c.danger.fg)),
         );
@@ -435,7 +468,7 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
             text("Refreshing databases…")
                 .font(k.ty.small)
                 .color(k.c.text_muted)
-                .h(32.0)
+                .h(crate::theme::size::control_md)
                 .center_y()
                 .pl(12.0),
         );
@@ -455,7 +488,7 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
     let header = row()
         .w_full()
         .center_y()
-        .gap(12.0)
+        .gap(crate::theme::size::gap_md)
         .child(
             col()
                 .gap(3.0)
@@ -486,7 +519,7 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
         );
     let search_row = row()
         .w_full()
-        .gap(8.0)
+        .gap(crate::theme::size::gap_sm)
         .center_y()
         .child(search.grow(1.0).min_w(0.0))
         .child(
@@ -508,7 +541,7 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
         .max_h(560.0)
         .min_h(0.0)
         .padding(18.0)
-        .gap(12.0)
+        .gap(crate::theme::size::gap_md)
         .radius(10.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted)
@@ -682,11 +715,16 @@ fn table_context_count_label(s: &State) -> String {
 }
 
 fn table_sidebar_section(key: &str, label: &str, count: usize, k: &rune_kit::Kit) -> El {
-    row().key(key.to_owned()).h(28.0).px(8.0).center_y().child(
-        text(format!("{label}  {count}"))
-            .font(k.ty.small)
-            .color(k.c.text_muted),
-    )
+    row()
+        .key(key.to_owned())
+        .h(crate::theme::size::row)
+        .px(8.0)
+        .center_y()
+        .child(
+            text(format!("{label}  {count}"))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        )
 }
 
 fn table_sidebar_row(s: &State, name: &str, k: &rune_kit::Kit) -> El {
@@ -699,14 +737,17 @@ fn table_sidebar_row_with_label(s: &State, name: &str, display: &str, k: &rune_k
     let activate_target = name.to_owned();
     let double_click_target = name.to_owned();
     let context_target = name.to_owned();
-    let label = if s.table_sidebar_highlight.as_deref() == Some(name) {
+    let is_active = s.table.as_deref() == Some(name);
+    // The active row is marked by its selected background; the arrow only
+    // marks a keyboard highlight that is not the active table.
+    let label = if !is_active && s.table_sidebar_highlight.as_deref() == Some(name) {
         format!("› {display}")
     } else {
         display.to_owned()
     };
     SidebarRow::new(label)
         .icon(&rune_theme_opencode::icons::FILETREE)
-        .selected(s.table.as_deref() == Some(name))
+        .selected(is_active)
         .select_only()
         .on_select(move |s: &mut State, tx| {
             if tx.mods().cmd {
@@ -715,12 +756,11 @@ fn table_sidebar_row_with_label(s: &State, name: &str, display: &str, k: &rune_k
                 choose_table(s, activate_target.clone(), false);
             }
         })
-        .on_double_click(move |_: &mut State, tx| {
-            tx.copy(double_click_target.clone());
+        .on_double_click(move |s: &mut State, _tx| {
+            tabs_host::open_table_in_new_tab(s, double_click_target.clone());
         })
         .build(k)
         .key(name.to_owned())
-        .help("⌘-click to open in a new tab")
         .on_secondary_press(move |state: &mut State, press, tx| {
             let Some(target) = table_sidebar_host::target(state, &context_target) else {
                 return;
@@ -739,7 +779,7 @@ fn table_group_header(prefix: &str, count: usize, k: &rune_kit::Kit) -> El {
     let label = prefix.trim_end_matches('_');
     row()
         .key(format!("table-group-{prefix}"))
-        .h(28.0)
+        .h(crate::theme::size::row)
         .px(8.0)
         .center_y()
         .child(
@@ -769,70 +809,105 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
         .on_press(refresh_table_catalog)
         .build(k);
     let mut list = Sidebar::new().label("Tables");
-    let recent = table_sidebar_navigation::recent_names(s);
-    let other_entries = table_sidebar_navigation::grouped_catalog_entries(s);
-    let other_count: usize = other_entries
+    let pinned: Vec<String> = s
+        .pinned_tables
         .iter()
-        .map(|entry| match entry {
-            table_sidebar_navigation::TableEntry::Flat(_) => 1,
-            table_sidebar_navigation::TableEntry::Group(group) => group.members.len(),
+        .filter(|pin| {
+            Some(pin.profile_id.as_str()) == s.profile.as_deref()
+                && Some(pin.database_name.as_str()) == s.database.as_deref()
+                && s.tables.iter().any(|table| table == &pin.table_name)
         })
-        .sum();
+        .map(|pin| pin.table_name.clone())
+        .collect();
+    let recent: Vec<String> = table_sidebar_navigation::recent_names(s)
+        .into_iter()
+        .filter(|name| !pinned.contains(name))
+        .collect();
+    let other_entries = table_sidebar_navigation::grouped_catalog_entries(s);
+    let mut sections: Vec<(&str, &str, usize, Vec<El>)> = Vec::new();
+    if !pinned.is_empty() {
+        sections.push((
+            "table-section-pinned",
+            "PINNED",
+            pinned.len(),
+            pinned
+                .iter()
+                .map(|name| table_sidebar_row(s, name, k))
+                .collect(),
+        ));
+    }
     if !recent.is_empty() {
-        list = list.child(table_sidebar_section(
+        sections.push((
             "table-section-recent",
             "RECENT",
             recent.len(),
-            k,
+            recent
+                .iter()
+                .map(|name| table_sidebar_row(s, name, k))
+                .collect(),
         ));
-        for name in &recent {
-            list = list.child(table_sidebar_row(s, name, k));
+    }
+    let mut other_rows = Vec::new();
+    let mut other_count = 0;
+    for entry in &other_entries {
+        match entry {
+            table_sidebar_navigation::TableEntry::Flat(name) => {
+                if pinned.contains(name) {
+                    continue;
+                }
+                other_count += 1;
+                other_rows.push(table_sidebar_row(s, name, k));
+            }
+            table_sidebar_navigation::TableEntry::Group(group) => {
+                let members: Vec<&String> = group
+                    .members
+                    .iter()
+                    .filter(|member| !pinned.contains(*member))
+                    .collect();
+                if members.is_empty() {
+                    continue;
+                }
+                other_count += members.len();
+                other_rows.push(table_group_header(&group.prefix, members.len(), k));
+                for member in members {
+                    let display =
+                        table_sidebar_navigation::group_child_label(&group.prefix, member);
+                    other_rows.push(table_sidebar_row_with_label(s, member, display, k));
+                }
+            }
         }
     }
-    if !recent.is_empty() || !other_entries.is_empty() {
-        if !recent.is_empty() {
+    if !other_rows.is_empty() || !sections.is_empty() || !other_entries.is_empty() {
+        let label = if sections.is_empty() {
+            "ALL TABLES"
+        } else {
+            "OTHER TABLES"
+        };
+        sections.push(("table-section-all", label, other_count, other_rows));
+    }
+    let no_sections = sections.is_empty();
+    for (index, (key, label, count, rows)) in sections.into_iter().enumerate() {
+        if index > 0 {
             list = list.child(
                 col()
-                    .key("table-section-separator")
+                    .key(format!("table-section-separator-{index}"))
                     .w_full()
                     .h(13.0)
                     .py(6.0)
                     .child(col().w_full().h(1.0).fill(k.c.border_muted)),
             );
         }
-        let section = if recent.is_empty() {
-            "ALL TABLES"
-        } else {
-            "OTHER TABLES"
-        };
-        list = list.child(table_sidebar_section(
-            "table-section-all",
-            section,
-            other_count,
-            k,
-        ));
-        for entry in &other_entries {
-            match entry {
-                table_sidebar_navigation::TableEntry::Flat(name) => {
-                    list = list.child(table_sidebar_row(s, name, k));
-                }
-                table_sidebar_navigation::TableEntry::Group(group) => {
-                    list = list.child(table_group_header(&group.prefix, group.members.len(), k));
-                    for member in &group.members {
-                        let display =
-                            table_sidebar_navigation::group_child_label(&group.prefix, member);
-                        list = list.child(table_sidebar_row_with_label(s, member, display, k));
-                    }
-                }
-            }
+        list = list.child(table_sidebar_section(key, label, count, k));
+        for row in rows {
+            list = list.child(row);
         }
     }
-    if recent.is_empty() && other_entries.is_empty() {
+    if no_sections {
         list = list.child(
             row()
                 .key("table-empty-state")
                 .w_full()
-                .h(28.0)
+                .h(crate::theme::size::row)
                 .px(8.0)
                 .center_y()
                 .child(
@@ -845,30 +920,13 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
     }
     let mut sidebar = col()
         .h_full()
-        .gap(8.0)
-        .padding(10.0)
-        .child(
-            row()
-                .key("back-to-connections")
-                .w_full()
-                .h(28.0)
-                .center_y()
-                .focusable(true)
-                .role("button")
-                .label("Connections")
-                .cursor(Cursor::Pointer)
-                .child(
-                    text("‹  Connections")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                )
-                .on_press(return_to_connections),
-        )
+        .gap(crate::theme::size::gap_sm)
+        .padding(8.0)
         .child(
             col()
                 .key("table-context")
                 .w_full()
-                .gap(4.0)
+                .gap(crate::theme::size::gap_xs)
                 .child(
                     text(
                         s.profile
@@ -911,19 +969,43 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
                     // proves nothing about the current connection, and an
                     // unrelated query/copy failure must not turn it red.
                     let badge = connections::connection_status_badge(s.connection_status, k);
-                    row()
+                    let mut status_row = row()
                         .key("table-context-status-row")
                         .w_full()
                         .gap(6.0)
                         .center_y()
                         .help(connections::connection_status_help(s))
-                        .child(icon(badge.icon, 11.0).color(badge.tint))
+                        .child(
+                            el().key("table-context-status-dot")
+                                .w(crate::theme::size::dot)
+                                .h(crate::theme::size::dot)
+                                .radius(crate::theme::size::dot / 2.0)
+                                .fill(badge.tint),
+                        )
                         .child(
                             text(badge.label)
                                 .key("table-context-status")
                                 .font(k.ty.small)
                                 .color(badge.tint),
-                        )
+                        );
+                    if s.connection_status == ConnectionStatus::Disconnected {
+                        status_row = status_row.child(
+                            Button::new("Reconnect")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(rune_kit::ControlSize::Small)
+                                .help("Reconnect this profile")
+                                .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                                    if let Some(profile) = state.profile.clone() {
+                                        profile_actions_host::request_reconnect(
+                                            state, &profile, tx,
+                                        );
+                                    }
+                                })
+                                .build(k)
+                                .key("table-reconnect"),
+                        );
+                    }
+                    status_row
                 }),
         )
         .child(
@@ -955,9 +1037,10 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
     sidebar
         .child(list.build(k).key("table-sidebar-list").grow(1.0).min_h(0.0))
         .child(
-            Button::new("Settings")
-                .variant(ButtonVariant::Ghost)
-                .on_press(show_settings)
+            SidebarRow::new("Settings")
+                .icon(&rune_theme_opencode::icons::SETTINGS_GEAR)
+                .select_only()
+                .on_select(|s: &mut State, _tx| show_settings(s))
                 .build(k)
                 .key("route-settings"),
         )
@@ -970,6 +1053,40 @@ mod table_sidebar_tests {
 
     const RAW_TABLE_NAME: &str = "audit log \"日本語\"";
 
+    #[test]
+    fn center_pane_frames_the_active_connection_color() {
+        let mut state = connections::fixture_state();
+        state.profile = Some("fixture-profile-01".into());
+        assert_eq!(active_connection_color(&state), None);
+
+        state
+            .color_tags
+            .insert("fixture-profile-01".into(), "red".into());
+        assert_eq!(
+            active_connection_color(&state),
+            Some(crate::theme::color("#E5484D"))
+        );
+
+        state
+            .folder_colors
+            .insert("Staging".into(), "purple".into());
+        state.profile = Some("fixture-profile-05".into());
+        assert_eq!(
+            active_connection_color(&state),
+            Some(crate::theme::color("#8E4EC6")),
+            "a Staging connection inherits the folder color"
+        );
+
+        state.profile = Some("fixture-profile-08".into());
+        assert_eq!(
+            active_connection_color(&state),
+            None,
+            "Production has no folder color"
+        );
+
+        state.profile = None;
+        assert_eq!(active_connection_color(&state), None);
+    }
     #[test]
     fn route_tabs_share_one_visual_style() {
         let mut state = State::default();
@@ -1535,7 +1652,7 @@ mod table_sidebar_tests {
                             .key("synthetic-shell-table")
                             .grow(1.0)
                             .padding(18.0)
-                            .gap(8.0)
+                            .gap(crate::theme::size::gap_sm)
                             .child(text("customers").font(kit.ty.ui_medium).color(c.text_base))
                             .child(
                                 row()
@@ -1720,7 +1837,10 @@ mod table_sidebar_tests {
 
         key(&mut runtime, Key::Enter);
         assert_eq!(runtime.state.table.as_deref(), Some("orders"));
-        assert_eq!(runtime.state.table_search.text, "orders");
+        assert_eq!(
+            runtime.state.table_search.text, "",
+            "choosing a table clears the sidebar search"
+        );
     }
 
     #[test]
@@ -1773,7 +1893,7 @@ mod table_sidebar_tests {
     }
 
     #[test]
-    fn double_click_copies_exact_name_and_each_click_activates_without_waiting() {
+    fn double_click_opens_a_new_tab_and_each_click_activates_without_waiting() {
         let clipboard = rune::clipboard::memory();
         clipboard.set_text("keep this clipboard text");
         let mut runtime = runtime();
@@ -1795,15 +1915,21 @@ mod table_sidebar_tests {
             Some("keep this clipboard text")
         );
 
+        let tabs_before = runtime.state.tabs.as_ref().expect("tabs").tabs().len();
         runtime.frame(0.1);
         runtime.pointer_down(point.0, point.1);
         runtime.pointer_up(point.0, point.1);
         runtime.frame(1.0 / 60.0);
 
-        assert_eq!(runtime.state.table.as_deref(), Some(RAW_TABLE_NAME));
+        assert_eq!(
+            runtime.state.tabs.as_ref().expect("tabs").tabs().len(),
+            tabs_before + 1,
+            "double click opens the table in a new tab"
+        );
         assert_eq!(
             clipboard.text().as_deref().map(String::as_str),
-            Some(RAW_TABLE_NAME)
+            Some("keep this clipboard text"),
+            "opening a tab does not touch the clipboard"
         );
     }
 
@@ -2023,6 +2149,43 @@ mod table_sidebar_tests {
     }
 
     #[test]
+    fn recent_rows_cap_at_eight_and_pinned_tables_render_once() {
+        let mut state = sidebar_state();
+        state.tables = (0..10).map(|index| format!("recent_{index}")).collect();
+        let names = state.tables.clone();
+        for name in &names {
+            table_sidebar_navigation::record_visit(
+                &mut state,
+                "synthetic-profile",
+                "synthetic-tenant",
+                name,
+            );
+        }
+        state.pinned_tables = vec![my_dbms_ffi::PinnedTableRecord {
+            profile_id: "synthetic-profile".into(),
+            database_name: "synthetic-tenant".into(),
+            table_name: "recent_3".into(),
+        }];
+
+        let runtime = mounted(state);
+        let labels = texts(&runtime);
+        assert!(
+            labels.iter().any(|label| label == "PINNED  1"),
+            "pinned section: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|label| label == "RECENT  7"),
+            "recent list caps at 8 total, one moved to pinned: {labels:?}"
+        );
+        let rows = rendered_row_order(&runtime);
+        assert_eq!(
+            rows.iter().filter(|row| *row == "recent_3").count(),
+            1,
+            "a pinned table is not repeated in the recent list: {rows:?}"
+        );
+    }
+
+    #[test]
     fn sidebar_drag_clamps_width_and_search_tracks_panel() {
         let mut runtime = mounted(sidebar_state());
         let divider = rect_for(&runtime, "sidebar-divider");
@@ -2102,7 +2265,7 @@ mod table_sidebar_tests {
         }
         let runtime = mounted(sidebar_state());
         let recent = rect_for(&runtime, "table-section-recent");
-        let separator = rect_for(&runtime, "table-section-separator");
+        let separator = rect_for(&runtime, "table-section-separator-1");
         let other = rect_for(&runtime, "table-section-all");
         assert!(recent[1] < separator[1] && separator[1] + separator[3] <= other[1]);
     }

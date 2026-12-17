@@ -245,6 +245,17 @@ pub struct FilterEditorModel {
     pub selected_row: Option<u64>,
 }
 
+/// One applied filter as shown in the collapsed chip bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppliedFilterChip {
+    /// Position in [`FilterEditorModel::applied`], so the chip's × removes
+    /// exactly the filter it shows.
+    pub index: usize,
+    pub label: String,
+    /// A filter whose draft row was disabled is shown dimmed, not hidden.
+    pub enabled: bool,
+}
+
 /// Emitted only by Apply, Clear, or a refresh with an invalid draft; the host
 /// must schedule any engine work.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -258,6 +269,69 @@ pub enum FilterEditorEffect {
 }
 
 impl FilterEditorModel {
+    /// One chip per applied filter, in applied order. A chip is dimmed when
+    /// the draft row that represents it has been disabled since Apply.
+    pub fn applied_chips(&self) -> Vec<AppliedFilterChip> {
+        self.applied
+            .iter()
+            .enumerate()
+            .map(|(index, filter)| {
+                let operator = from_ffi(filter.operator);
+                let mut label = format!("{} {}", filter.column, operator.label());
+                if let Some(value) = filter.value.as_deref().filter(|value| !value.is_empty()) {
+                    label.push(' ');
+                    label.push_str(value);
+                }
+                if let Some(second) = filter
+                    .second_value
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                {
+                    label.push_str(" – ");
+                    label.push_str(second);
+                }
+                let enabled = self
+                    .rows
+                    .iter()
+                    .find(|row| row.column == filter.column && row.operator == operator)
+                    .is_none_or(|row| row.enabled);
+                AppliedFilterChip {
+                    index,
+                    label,
+                    enabled,
+                }
+            })
+            .collect()
+    }
+
+    /// Drop one applied filter and its draft row. The caller dispatches the
+    /// remaining applied list so the page refetches without it.
+    pub fn remove_applied(
+        &mut self,
+        index: usize,
+        columns: &[TableColumnRecord],
+    ) -> Option<TableFilterInput> {
+        if index >= self.applied.len() {
+            return None;
+        }
+        let removed = self.applied.remove(index);
+        let operator = from_ffi(removed.operator);
+        if let Some(position) = self
+            .rows
+            .iter()
+            .position(|row| row.column == removed.column && row.operator == operator)
+        {
+            self.rows.remove(position);
+        }
+        if self.rows.is_empty() {
+            self.reset_default(columns);
+        } else {
+            self.selected_row = self.rows.first().map(|row| row.id);
+        }
+        self.validation = None;
+        Some(removed)
+    }
+
     pub fn draft_rows(&self) -> Vec<FilterRowDraft> {
         self.rows
             .iter()
@@ -1112,6 +1186,49 @@ mod tests {
             missing_second.prepare(&cols, |_, v| v.to_owned()),
             Err(FilterValidationError::MissingSecondValue)
         );
+    }
+
+    #[test]
+    fn applied_chips_label_filters_dim_disabled_rows_and_remove_their_row() {
+        let cols = vec![
+            col("id", "int", false, "PRI"),
+            col("email", "varchar(255)", true, ""),
+            col("amount", "decimal(8,2)", false, ""),
+        ];
+        let filters = vec![
+            TableFilterInput {
+                column: "email".into(),
+                operator: TableFilterOperator::Equal,
+                value: Some("a@b".into()),
+                second_value: None,
+            },
+            TableFilterInput {
+                column: "amount".into(),
+                operator: TableFilterOperator::Between,
+                value: Some("1".into()),
+                second_value: Some("9".into()),
+            },
+        ];
+        let mut m = FilterEditorModel::default();
+        m.install_applied(&cols, &filters);
+        let chips = m.applied_chips();
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].label, "email Equals a@b");
+        assert_eq!(chips[1].label, "amount Between 1 – 9");
+        assert!(chips.iter().all(|chip| chip.enabled));
+
+        m.set_enabled(m.rows[0].id, false);
+        assert!(!m.applied_chips()[0].enabled, "disabled row dims its chip");
+        m.set_enabled(m.rows[0].id, true);
+
+        let removed = m.remove_applied(0, &cols).expect("first applied filter");
+        assert_eq!(removed.column, "email");
+        assert_eq!(m.applied.len(), 1);
+        assert!(
+            m.rows.iter().all(|row| row.column != "email"),
+            "the chip's draft row goes with it"
+        );
+        assert_eq!(m.applied_chips()[0].label, "amount Between 1 – 9");
     }
 
     #[test]

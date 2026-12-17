@@ -278,7 +278,7 @@ pub(super) fn request_import(s: &mut State, tx: &mut Tx) {
         return;
     }
     tx.open_file(
-        FileDialogOptions { title: "Import Sequel Ace Favorites".into(), ..Default::default() }
+        FileDialogOptions { title: "Import Sequel Ace favorites".into(), ..Default::default() }
             .filter("Property list", &["plist"]),
         |s: &mut State, result, _| {
             let path = match result {

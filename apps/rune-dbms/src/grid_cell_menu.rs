@@ -4,7 +4,7 @@
 //! The host remains responsible for clipboard access, full-value reads,
 //! filter mutation, timestamp conversion, and scratchpad state.
 
-use super::{is_timestamp_type, GridState};
+use super::{is_timestamp_type, GridState, TypedExportFormat};
 use crate::filter_editor::{available_operators, FilterOperator};
 use my_dbms_ffi::TableColumnRecord;
 use std::cell::Cell;
@@ -57,27 +57,122 @@ pub enum CellMenuIntent {
     AddToScratchpad,
     CopyLocalIso,
     Open,
+    InspectRow,
     OpenRelatedRow,
     DeleteRow(usize),
+    CopyRowAs(TypedExportFormat),
 }
 
 impl CellMenuIntent {
     pub fn label(self) -> String {
         match self {
             Self::CopyValue => "Copy value".into(),
-            Self::Filter(FilterOperator::IsNull) => "Filter: Is null".into(),
-            Self::Filter(FilterOperator::IsNotNull) => "Filter: Is not null".into(),
-            Self::Filter(FilterOperator::Equal) => "Filter = this value".into(),
-            Self::Filter(FilterOperator::NotEqual) => "Filter ≠ this value".into(),
+            Self::Filter(FilterOperator::IsNull) => "Filter is null".into(),
+            Self::Filter(FilterOperator::IsNotNull) => "Filter is not null".into(),
+            Self::Filter(FilterOperator::Equal) => "Filter = value".into(),
+            Self::Filter(FilterOperator::NotEqual) => "Filter ≠ value".into(),
             Self::Filter(operator) => format!("Filter: {}", compact_operator_label(operator)),
             Self::CopyFilterClause => "Copy as filter clause".into(),
             Self::AddToScratchpad => "Add to scratchpad".into(),
             Self::CopyLocalIso => "Copy as local ISO".into(),
-            Self::Open => "Open".into(),
+            Self::Open => "Open in cell editor".into(),
+            Self::InspectRow => "Inspect row".into(),
             Self::OpenRelatedRow => "Open referenced row".into(),
             Self::DeleteRow(1) => "Delete Row".into(),
             Self::DeleteRow(count) => format!("Delete {count} Rows"),
+            Self::CopyRowAs(format) => format!("Copy row as {}", format_label(format)),
         }
+    }
+
+    /// The chord the menu shows beside this item, if it has one.
+    pub fn shortcut(self) -> Option<&'static str> {
+        match self {
+            Self::CopyValue => Some("⌘C"),
+            Self::InspectRow => Some("Space"),
+            _ => None,
+        }
+    }
+}
+
+/// How the flat intent list is grouped into the cell menu. The top level stays
+/// short: the primary copy/filter actions, the two primary filters, Open and
+/// Inspect, and a More submenu that keeps every other action reachable.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CellMenuLayout {
+    pub copy_value: bool,
+    pub primary_filter: Option<FilterOperator>,
+    pub secondary_filter: Option<FilterOperator>,
+    pub filter_overflow: Vec<FilterOperator>,
+    pub open: bool,
+    pub inspect: bool,
+    pub more: Vec<CellMenuIntent>,
+}
+
+impl CellMenuLayout {
+    /// Every filter variant the menu offers, primary ones first.
+    pub fn filters(&self) -> impl Iterator<Item = FilterOperator> + '_ {
+        self.primary_filter
+            .into_iter()
+            .chain(self.secondary_filter)
+            .chain(self.filter_overflow.iter().copied())
+    }
+}
+
+pub fn layout(actions: &[CellMenuIntent]) -> CellMenuLayout {
+    let mut filters = Vec::new();
+    let mut rest = Vec::new();
+    for action in actions {
+        match action {
+            CellMenuIntent::Filter(operator) => filters.push(*operator),
+            other => rest.push(other.clone()),
+        }
+    }
+    let primary_filter = [FilterOperator::Equal, FilterOperator::IsNull]
+        .into_iter()
+        .find(|operator| filters.contains(operator))
+        .or_else(|| filters.first().copied());
+    let secondary_filter = [FilterOperator::NotEqual, FilterOperator::IsNotNull]
+        .into_iter()
+        .find(|operator| filters.contains(operator) && Some(*operator) != primary_filter)
+        .or_else(|| {
+            filters
+                .iter()
+                .copied()
+                .find(|operator| Some(*operator) != primary_filter)
+        });
+    let filter_overflow = filters
+        .into_iter()
+        .filter(|operator| Some(*operator) != primary_filter && Some(*operator) != secondary_filter)
+        .collect();
+    let mut layout = CellMenuLayout {
+        copy_value: rest.contains(&CellMenuIntent::CopyValue),
+        primary_filter,
+        secondary_filter,
+        filter_overflow,
+        open: rest.contains(&CellMenuIntent::Open),
+        inspect: rest.contains(&CellMenuIntent::InspectRow),
+        more: Vec::new(),
+    };
+    layout.more = rest
+        .into_iter()
+        .filter(|action| {
+            !matches!(
+                action,
+                CellMenuIntent::CopyValue | CellMenuIntent::Open | CellMenuIntent::InspectRow
+            )
+        })
+        .collect();
+    layout
+}
+
+/// Short names for the row-copy submenu entries.
+pub(crate) fn format_label(format: TypedExportFormat) -> &'static str {
+    match format {
+        TypedExportFormat::Csv => "CSV",
+        TypedExportFormat::Json => "JSON",
+        TypedExportFormat::JsonLines => "JSON Lines",
+        TypedExportFormat::InsertSql => "SQL INSERT",
+        TypedExportFormat::Markdown => "Markdown",
     }
 }
 
@@ -156,7 +251,7 @@ pub(crate) fn actions_for_target_with_related(
     target: &CellTarget,
     related: Option<&RelatedTable>,
 ) -> Vec<CellMenuIntent> {
-    let mut actions = vec![CellMenuIntent::Open];
+    let mut actions = vec![CellMenuIntent::Open, CellMenuIntent::InspectRow];
     let sql_result = SQL_RESULT_MENU.with(Cell::get);
     if !sql_result && related.is_some() && !matches!(target.value, CellValue::Null) {
         actions.push(CellMenuIntent::OpenRelatedRow);
@@ -311,5 +406,69 @@ mod tests {
             CellMenuIntent::OpenRelatedRow.label(),
             "Open referenced row"
         );
+    }
+
+    #[test]
+    fn every_previous_action_is_reachable_from_the_grouped_menu() {
+        let target = CellTarget {
+            table_key: "table".into(),
+            schema_generation: 1,
+            source_row: 0,
+            schema_column: 0,
+            column_identity: "column".into(),
+            column_name: "event".into(),
+            data_type: "VARCHAR(128)".into(),
+            value: CellValue::Complete("invoice.created".into()),
+        };
+        let actions = actions_for_target_with_related(&target, Some(&related()));
+        assert!(actions.len() > 3, "fixture has several filter variants");
+        let layout = layout(&actions);
+
+        let filters: Vec<_> = layout.filters().collect();
+        assert_eq!(
+            filters
+                .iter()
+                .filter(|op| **op == FilterOperator::Equal)
+                .count(),
+            1
+        );
+        assert_eq!(
+            filters
+                .iter()
+                .filter(|op| **op == FilterOperator::NotEqual)
+                .count(),
+            1
+        );
+        for action in &actions {
+            let reachable = match action {
+                CellMenuIntent::Filter(operator) => filters.contains(operator),
+                CellMenuIntent::CopyValue => layout.copy_value,
+                CellMenuIntent::Open => layout.open,
+                CellMenuIntent::InspectRow => layout.inspect,
+                other => layout.more.contains(other),
+            };
+            assert!(reachable, "{action:?} must stay reachable");
+        }
+        // The primary pair is not repeated inside the overflow submenu.
+        assert!(!layout.filter_overflow.contains(&FilterOperator::Equal));
+        assert!(!layout.filter_overflow.contains(&FilterOperator::NotEqual));
+    }
+
+    #[test]
+    fn null_cell_promotes_is_null_and_is_not_null() {
+        let target = CellTarget {
+            table_key: "table".into(),
+            schema_generation: 1,
+            source_row: 0,
+            schema_column: 0,
+            column_identity: "column".into(),
+            column_name: "note".into(),
+            data_type: "TEXT".into(),
+            value: CellValue::Null,
+        };
+        let layout = layout(&actions_for_target(&target));
+        assert_eq!(layout.primary_filter, Some(FilterOperator::IsNull));
+        assert_eq!(layout.secondary_filter, Some(FilterOperator::IsNotNull));
+        assert!(layout.filter_overflow.is_empty());
     }
 }

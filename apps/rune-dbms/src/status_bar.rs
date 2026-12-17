@@ -140,18 +140,21 @@ pub trait Host: 'static {
     fn show_filters(&mut self, tx: &mut Tx);
     /// Dispatch the existing exact-count request.
     fn request_exact_count(&mut self, tx: &mut Tx);
+    /// Label for the diagnostics entry point, or `None` to hide it.
+    fn diagnostics_label(&self) -> Option<&'static str> {
+        None
+    }
+    /// Open the diagnostics window (same action as the global chord).
+    fn show_diagnostics(&mut self) {}
 }
 
-/// Renders the decided snapshot. Owns no state; the host supplies only the two
+/// Renders the decided snapshot. Owns no state; the host supplies only the
 /// actions that already exist elsewhere in the app.
-pub fn view<H: Host>(bar: &StatusBarSnapshot, _host: &H, kit: &Kit) -> El {
+pub fn view<H: Host>(bar: &StatusBarSnapshot, host: &H, kit: &Kit) -> El {
     let is_error = matches!(bar.state, BarState::Error(_));
-    let mut content = row()
-        .center_y()
-        .gap(6.0)
-        .key("status-bar")
-        .w_full()
-        .min_h(28.0);
+    // Natural width: the footer pins this on the left so the count is never
+    // squeezed by the action cluster.
+    let mut content = row().center_y().gap(8.0).key("status-bar").min_h(28.0);
     if let Some(state) = state_text(&bar.state) {
         content = content.child(
             text(state)
@@ -189,6 +192,17 @@ pub fn view<H: Host>(bar: &StatusBarSnapshot, _host: &H, kit: &Kit) -> El {
                 .on_press_tx(|host: &mut H, tx| host.request_exact_count(tx))
                 .build(kit)
                 .key("status-bar-exact-count"),
+        );
+    }
+    if let Some(label) = host.diagnostics_label() {
+        content = content.child(
+            Button::new(label)
+                .variant(ButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Mini)
+                .help("Open the session diagnostics window (⌘⇧D).")
+                .on_press(|host: &mut H| host.show_diagnostics())
+                .build(kit)
+                .key("status-bar-diagnostics"),
         );
     }
     content

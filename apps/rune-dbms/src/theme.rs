@@ -5,6 +5,7 @@
 //! not recolor. Tokens are deliberately blue-shifted: this is an instrument
 //! panel for reading tenant data, not a neutral developer shell.
 
+use my_dbms_ffi::ProfileAccessMode;
 use rune::Color;
 
 pub const ABYSS: &str = "#0B1018";
@@ -21,6 +22,130 @@ pub const PAPER_LIGHT: &str = "#11161F";
 
 pub fn color(hex: &str) -> Color {
     rune::color::hex(hex).expect("valid brand color token")
+}
+
+/// Parse a colour string without panicking, for values that come from data.
+pub fn try_color(hex: &str) -> Option<Color> {
+    rune::color::hex(hex)
+}
+
+/// Neutral surfaces shared by the landing page and the workspace.
+///
+/// `chrome` and `sidebar` resolve to the same fill on purpose: the titlebar
+/// band, the tab strip and the sidebar are one continuous frame around the
+/// content, and `content` is the workspace base so landing and workspace read
+/// as the same app. `raised` is the next layer up for cards and headers.
+pub mod surface {
+    use rune::Color;
+    use rune_kit::Kit;
+
+    pub fn chrome(kit: &Kit) -> Color {
+        kit.c.layer_01
+    }
+
+    pub fn sidebar(kit: &Kit) -> Color {
+        chrome(kit)
+    }
+
+    pub fn content(kit: &Kit) -> Color {
+        kit.c.bg_base
+    }
+
+    pub fn raised(kit: &Kit) -> Color {
+        kit.c.layer_02
+    }
+}
+
+/// Shared control, row, header and gap measurements.
+// The token names are the public API (they mirror the design-token vocabulary),
+// so lowercase is deliberate rather than an accidental global.
+#[allow(non_upper_case_globals)]
+pub mod size {
+    pub const control_sm: f32 = 28.0;
+    pub const control_md: f32 = 32.0;
+    pub const row: f32 = 28.0;
+    pub const header: f32 = 36.0;
+    pub const gap_xs: f32 = 4.0;
+    pub const gap_sm: f32 = 8.0;
+    pub const gap_md: f32 = 12.0;
+    pub const gap_lg: f32 = 16.0;
+    /// A 2 px rule: the read-write safety hairline under the breadcrumb.
+    pub const hairline: f32 = 2.0;
+    /// The collapsed filter chip bar: one compact row above the grid.
+    pub const filter_bar: f32 = 30.0;
+    /// Live/status indicator dot in a footer control.
+    pub const dot: f32 = 6.0;
+    /// Drag handle between two stacked panes.
+    pub const splitter: f32 = 9.0;
+    /// SQL editor bounds after the editor/results splitter became the real
+    /// resize handle.
+    pub const query_editor_min: f32 = 160.0;
+    pub const query_editor_max: f32 = 620.0;
+    /// Default and bounds of the resizable Explain plan pane.
+    pub const query_plan_default: f32 = 180.0;
+    pub const query_plan_min: f32 = 80.0;
+    pub const query_plan_max: f32 = 400.0;
+    /// Extra dim for a disabled footer action. Neutral buttons already paint
+    /// at 0.5 when disabled, so 0.8 lands on the 40% the footer design wants.
+    pub const footer_disabled_dim: f32 = 0.8;
+}
+
+/// Grid-specific measurements shared by the table adapter and its tests.
+// The token names are the public API, so lowercase is deliberate.
+#[allow(non_upper_case_globals)]
+pub mod grid {
+    /// Accent wash behind a selected row: quiet enough to read data through,
+    /// strong enough to separate the row from the hover tint.
+    pub const SELECTED_ALPHA: f32 = 0.14;
+    /// Leading accent bar on a selected row.
+    pub const SELECTED_BAR: f32 = 2.0;
+}
+
+/// Sidebar presentation limits shared by the view and the recent-table history.
+pub mod sidebar {
+    /// Recent tables shown before the rest of the catalog. The history keeps at
+    /// least this many names per profile/database.
+    pub const RECENT_LIMIT: usize = 8;
+}
+
+/// Access mode is a safety signal, not decoration. Read-write can modify tenant
+/// data, so it carries the warning tone everywhere it is shown; read-only stays
+/// calm. Every surface must call this so the badge and the hairline never
+/// disagree.
+pub fn access_mode_tone(mode: ProfileAccessMode, kit: &rune_kit::Kit) -> Color {
+    match mode {
+        ProfileAccessMode::ReadOnly => kit.c.info.fg,
+        ProfileAccessMode::ReadWrite => kit.c.warning.fg,
+    }
+}
+
+/// The four text styles the app leans on most, so views stop re-declaring them.
+pub mod text {
+    use rune::TextStyle;
+
+    pub fn body() -> TextStyle {
+        TextStyle::new(12.0, 430.0)
+    }
+
+    pub fn small() -> TextStyle {
+        TextStyle::new(11.0, 430.0)
+    }
+
+    pub fn mono() -> TextStyle {
+        TextStyle::new(11.0, 430.0).mono()
+    }
+
+    pub fn heading() -> TextStyle {
+        TextStyle::new(15.0, 620.0)
+    }
+}
+
+/// SQL editor syntax colours as `(light, dark)` pairs.
+pub mod syntax {
+    pub const KEYWORD: (&str, &str) = ("#8233a0", "#c799fa");
+    pub const FUNCTION: (&str, &str) = ("#1c66a8", "#7dc2fc");
+    pub const STRING: (&str, &str) = ("#217859", "#82d6ad");
+    pub const NUMBER: (&str, &str) = ("#a15c0f", "#f5bf70");
 }
 
 pub fn scrim(dark: bool) -> Color {
@@ -79,5 +204,42 @@ mod tests {
         assert_ne!(PHOSPHOR.to_lowercase(), "#d97757");
         assert_ne!(PHOSPHOR.to_lowercase(), "#00ff00");
         assert_ne!(ABYSS.to_lowercase(), "#0b0b0b");
+    }
+
+    #[test]
+    fn chrome_and_sidebar_share_one_fill_in_both_appearances() {
+        for dark in [true, false] {
+            let kit = rune_theme_opencode::kit(dark);
+            assert_eq!(surface::chrome(&kit), surface::sidebar(&kit));
+            assert_ne!(
+                surface::chrome(&kit),
+                surface::content(&kit),
+                "chrome must stay distinct from the content base"
+            );
+            assert_ne!(surface::raised(&kit), surface::content(&kit));
+        }
+    }
+
+    #[test]
+    fn size_scale_is_ordered_and_matches_the_documented_steps() {
+        assert_eq!(size::control_sm, 28.0);
+        assert_eq!(size::control_md, 32.0);
+        assert_eq!(size::row, 28.0);
+        assert_eq!(size::header, 36.0);
+        assert!((28.0..=32.0).contains(&size::filter_bar));
+        let gaps = [size::gap_xs, size::gap_sm, size::gap_md, size::gap_lg];
+        assert!(gaps.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn text_scale_covers_body_small_mono_and_heading() {
+        let body = text::body();
+        let small = text::small();
+        let heading = text::heading();
+        assert!(small.size < body.size);
+        assert!(body.size < heading.size);
+        assert!(small.weight <= body.weight);
+        assert_eq!(text::mono().size, small.size);
+        assert_ne!(text::mono().family, small.family);
     }
 }

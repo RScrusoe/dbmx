@@ -200,6 +200,8 @@ fn e2e_add_filter_apply_and_clear() {
     let event_key = h.rt.state.grid.column_identity_at(1).unwrap().to_owned();
     h.assert_first_cell(&event_key, "invoice.created");
 
+    // Apply collapses the editor; reopen it to reach the clear action.
+    h.click_key("filter-add");
     h.click_key("filter-editor-clear");
     assert!(h.rt.state.browse.filters.is_empty());
     assert!(h.rt.state.filter_editor.applied.is_empty());
@@ -348,4 +350,23 @@ fn e2e_cell_double_click_edit_confirm_writeback() {
     assert!(!h.has("cell-editor-text"), "editor closed after writeback");
     assert!(h.has("browse-grid"));
     h.assert_first_cell(&column_key, "invoice.updated");
+}
+
+#[test]
+fn clicking_behind_dialog_does_not_select_sidebar() {
+    let mut state = connections::fixture_state();
+    crate::open_new_profile(&mut state);
+    let mut harness = Harness::new(state);
+    harness.settle(2);
+    harness.assert_mounted("profile-editor-panel", "group");
+    let profile_before = harness.rt.state.profile.clone();
+    let target = harness.find("connection-profile-fixture-profile-02");
+    let (x, y) = Harness::center(&target);
+    harness.click_point(x, y);
+    harness.settle(2);
+    assert_eq!(
+        harness.rt.state.profile, profile_before,
+        "a click behind the dialog must not select a sidebar connection"
+    );
+    harness.assert_mounted("profile-editor-panel", "group");
 }

@@ -8,9 +8,10 @@ use my_dbms_ffi::{
     ConnectionProfileInput, ConnectionProfileRecord, ProfileAccessMode as FfiAccessMode,
     ProfileEngine as FfiEngine, ProfileTlsMode as FfiTlsMode,
 };
-use rune::{col, row, spacer, text, El, Key, ScrollSpec, TextEdit, Tx};
+use rune::{col, el, row, spacer, text, El, Key, ScrollSpec, TextEdit, Tx};
 use rune_kit::{
     Button, ButtonVariant, Field, Kit, RadioGroup, RadioItem, Select, SelectAppearance, TextInput,
+    Tooltip,
 };
 
 use crate::connection_import::parse_url_form;
@@ -32,7 +33,8 @@ pub const COLOR_TAG_LABELS: [&str; 9] = [
 const COLOR_TAG_TOKENS: [&str; 8] = [
     "red", "orange", "yellow", "green", "blue", "purple", "pink", "gray",
 ];
-#[allow(dead_code)] // wiring API: tab strip reads swatches via color_tag_hex
+const CONTROL_WIDTH: f32 = 360.0;
+#[allow(dead_code)] // wiring API: tab strip reads swatches via color_tag
 const COLOR_TAG_HEX: [&str; 8] = [
     "#E5484D", "#F76B15", "#F5D90A", "#30A46C", "#0090FF", "#8E4EC6", "#D6409F", "#8B8D98",
 ];
@@ -65,7 +67,7 @@ pub fn color_tag_token(label: &str) -> Option<Option<&'static str>> {
 
 /// Hex swatch for a stored token, for decorating tabs and the title bar.
 #[allow(dead_code)] // wiring API: consumed by the tab strip in main.rs / tabs_view.rs
-pub fn color_tag_hex(token: &str) -> Option<&'static str> {
+pub fn color_tag(token: &str) -> Option<&'static str> {
     COLOR_TAG_TOKENS
         .iter()
         .position(|candidate| *candidate == token)
@@ -176,6 +178,8 @@ pub struct ProfileEditorState {
     /// a prefilled copy for review; it never saves or connects on its own.
     pub url_import_open: bool,
     pub url_import_text: TextEdit,
+    /// Whether the disabled Save button's tooltip is hovered open.
+    pub save_hint_open: bool,
 }
 
 impl Default for ProfileEditorState {
@@ -217,6 +221,20 @@ impl ProfileEditorState {
         Self::new(form)
     }
 
+    /// Start a new profile by copying a saved one: fresh identity and name, but
+    /// no copied secret. The saved host and settings stay available for review.
+    pub fn from_duplicated_profile(profile: &ConnectionProfileRecord) -> Self {
+        let mut editor = Self::from_saved_profile(profile);
+        editor.form.id = None;
+        editor.form.name = format!("{} copy", profile.name);
+        editor.name = TextEdit::new(editor.form.name.clone());
+        // The duplicate has no stored credential yet, so its (blank) password
+        // field is authoritative. Retaining a saved password would make the
+        // first save fail with ProfileNotFound.
+        editor.form.replace_saved_password = true;
+        editor
+    }
+
     pub fn new(form: ProfileForm) -> Self {
         Self {
             name: TextEdit::new(form.name.clone()),
@@ -239,6 +257,7 @@ impl ProfileEditorState {
             environment_select_open: false,
             url_import_open: false,
             url_import_text: TextEdit::new(""),
+            save_hint_open: false,
         }
     }
 
@@ -415,6 +434,9 @@ pub trait ProfileEditorHost: 'static {
         generation: u64,
         tx: &mut Tx,
     );
+    /// Called when the modal asks to dismiss (Escape or a click outside). The
+    /// app drops the editor; a test host can ignore it.
+    fn dismiss_profile_editor(&mut self) {}
 }
 
 /// Build the complete interactive editor. The parent supplies its Rune state;
@@ -434,31 +456,36 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             ..
         }
     );
-    let mut body = col().gap(16.0).items_start().w_full();
+    let mut body = col().gap(12.0).items_start().w_full();
     body = body.child(
-        text("Connection profile")
-            .font(kit.ty.ui_medium)
-            .color(kit.c.text_base),
-    );
-    body = body.child(
-        row().gap(8.0).center_y().child(
-            Button::new("Import from DB URL")
-                .variant(ButtonVariant::Ghost)
-                .help("Paste a mysql:// URL to prefill this form for review")
-                .disabled(saving)
-                .on_press(|s: &mut S| {
-                    let editor = s.profile_editor_mut();
-                    editor.url_import_open = !editor.url_import_open;
-                    editor.status = ProfileEditorStatus::Idle;
-                })
-                .build(kit),
-        ),
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text("Connection profile")
+                    .font(kit.ty.ui_medium)
+                    .color(kit.c.text_base),
+            )
+            .child(spacer())
+            .child(
+                Button::new("Import from DB URL")
+                    .variant(ButtonVariant::Ghost)
+                    .help("Paste a mysql:// URL to prefill this form for review")
+                    .disabled(saving)
+                    .on_press(|s: &mut S| {
+                        let editor = s.profile_editor_mut();
+                        editor.url_import_open = !editor.url_import_open;
+                        editor.status = ProfileEditorStatus::Idle;
+                    })
+                    .build(kit),
+            ),
     );
     if editor.url_import_open {
         let url_input = TextInput::new(&editor.url_import_text)
             .label("MySQL connection URL")
             .placeholder("mysql://user:password@host:3306/database")
-            .width(None)
+            .width(Some(CONTROL_WIDTH))
             .disabled(saving)
             .on_edit(|s: &mut S| &mut s.profile_editor_mut().url_import_text)
             .on_key(|s: &mut S, event, _| match event.key {
@@ -486,7 +513,8 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             ),
         );
     }
-    body = body.child(field(
+    body = body.child(section_heading("Profile", kit));
+    let name_field = field(
         "Name",
         input(
             &editor.name,
@@ -498,13 +526,13 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
         ),
         None,
         kit,
-    ));
-    body = body.child(field(
+    );
+    let color_field = field(
         "Color tag",
         Select::new("profile-color-tag", &COLOR_TAG_LABELS)
             .current(Some(color_tag_label(editor.color_tag())))
             .appearance(SelectAppearance::Field)
-            .width(320.0)
+            .width(CONTROL_WIDTH)
             .disabled(saving)
             .label("Tab color tag")
             .open(editor.color_select_open)
@@ -521,16 +549,18 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
                 editor.color_select_open = false;
                 editor.draft_changed();
             })
-            .build(kit, layer),
+            .build(kit, layer)
+            .w_full(),
         Some("Makes this connection's tabs easy to spot (for example prod vs preprod)."),
         kit,
-    ));
+    );
+    body = body.child(pair(name_field, color_field));
     body = body.child(field(
         "Environment",
         Select::new("profile-environment", &ProfileEnvironment::LABELS)
             .current(Some(editor.environment().label()))
             .appearance(SelectAppearance::Field)
-            .width(320.0)
+            .width(CONTROL_WIDTH)
             .disabled(saving)
             .label("Environment label")
             .open(editor.environment_select_open)
@@ -555,11 +585,14 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
                 editor.environment_select_open = false;
                 editor.draft_changed();
             })
-            .build(kit, layer),
+            .build(kit, layer)
+            .w_full(),
         Some("A visual label only. It does not change access permissions."),
         kit,
     ));
-    body = body.child(field(
+    body = body.child(divider(kit));
+    body = body.child(section_heading("Server", kit));
+    let engine_field = field(
         "Engine",
         Select::new("profile-engine", &["MySQL", "Cloudflare D1"])
             .current(Some(match form.engine {
@@ -567,7 +600,7 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
                 ProfileEngine::D1 => "Cloudflare D1",
             }))
             .appearance(SelectAppearance::Field)
-            .width(320.0)
+            .width(CONTROL_WIDTH)
             .disabled(saving)
             .label("Database engine")
             .open(editor.engine_select_open)
@@ -586,39 +619,14 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
                 editor.engine_select_open = false;
                 editor.draft_changed();
             })
-            .build(kit, layer),
+            .build(kit, layer)
+            .w_full(),
         None,
         kit,
-    ));
+    );
 
     if form.engine == ProfileEngine::MySql {
-        body = body.child(field(
-            "Host",
-            input(
-                &editor.host,
-                "db.example.com",
-                host_invalid,
-                saving,
-                kit,
-                |s: &mut S| &mut s.profile_editor_mut().host,
-            ),
-            None,
-            kit,
-        ));
-        body = body.child(field(
-            "Port",
-            input(
-                &editor.port,
-                "3306",
-                port_invalid,
-                saving,
-                kit,
-                |s: &mut S| &mut s.profile_editor_mut().port,
-            ),
-            None,
-            kit,
-        ));
-        body = body.child(field(
+        let tls_field = field(
             "TLS",
             Select::new("profile-tls", &["Preferred", "Required", "Disabled"])
                 .current(Some(match form.tls_mode {
@@ -627,7 +635,7 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
                     ProfileTlsMode::Disabled => "Disabled",
                 }))
                 .appearance(SelectAppearance::Field)
-                .width(320.0)
+                .width(CONTROL_WIDTH)
                 .disabled(saving)
                 .label("TLS mode")
                 .open(editor.tls_select_open)
@@ -646,11 +654,42 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
                     editor.tls_select_open = false;
                     editor.draft_changed();
                 })
-                .build(kit, layer),
+                .build(kit, layer)
+                .w_full(),
             None,
             kit,
-        ));
-        body = body.child(field(
+        );
+        body = body.child(pair(engine_field, tls_field));
+        let host_field = field(
+            "Host",
+            input(
+                &editor.host,
+                "db.example.com",
+                host_invalid,
+                saving,
+                kit,
+                |s: &mut S| &mut s.profile_editor_mut().host,
+            ),
+            None,
+            kit,
+        );
+        let port_field = field(
+            "Port",
+            input(
+                &editor.port,
+                "3306",
+                port_invalid,
+                saving,
+                kit,
+                |s: &mut S| &mut s.profile_editor_mut().port,
+            ),
+            None,
+            kit,
+        );
+        body = body.child(pair(host_field, port_field));
+        body = body.child(divider(kit));
+        body = body.child(section_heading("Credentials", kit));
+        let username_field = field(
             "Username (optional)",
             input(
                 &editor.username,
@@ -662,7 +701,7 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             ),
             None,
             kit,
-        ));
+        );
         let password_placeholder = if form.id.is_some() {
             "New password (optional)"
         } else {
@@ -678,7 +717,7 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             .on_change(|s: &mut S, _| s.profile_editor_mut().sync_form_after_edit())
             .invalid(false)
             .build(kit);
-        body = body.child(field(
+        let password_field = field(
             "Password",
             password_input,
             Some(if form.id.is_some() && !form.replace_saved_password {
@@ -687,7 +726,8 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
                 ""
             }),
             kit,
-        ));
+        );
+        body = body.child(pair(username_field, password_field));
         if form.id.is_some() {
             body = body.child(
                 row().gap(8.0).child(spacer().w(88.0).h(1.0)).child(
@@ -713,6 +753,9 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             kit,
         ));
     } else {
+        body = body.child(engine_field);
+        body = body.child(divider(kit));
+        body = body.child(section_heading("Credentials", kit));
         body = body.child(field(
             "D1 database",
             input(
@@ -745,6 +788,8 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
                 .color(kit.c.text_muted),
         );
     }
+    body = body.child(divider(kit));
+    body = body.child(section_heading("Organization", kit));
     body = body.child(field(
         "Folder (optional)",
         input(
@@ -787,32 +832,43 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
         .build(kit);
     body = body.child(access);
     let enabled = !matches!(editor.status, ProfileEditorStatus::Working { .. });
+    let missing = form.validation_message();
+    let save_blocked = missing.as_deref();
+    let test_button = Button::new("Test connection")
+        .icon(&rune_theme_opencode::icons::FLASK)
+        .variant(ButtonVariant::Neutral)
+        .disabled(!enabled)
+        .on_press_tx(|s: &mut S, tx| dispatch(s, ProfileEditorAction::Test, tx))
+        .build(kit);
+    let cancel_button = Button::new("Cancel")
+        .variant(ButtonVariant::Neutral)
+        .disabled(saving)
+        .on_press_tx(cancel::<S>)
+        .build(kit);
+    let save_button = Button::new("Save")
+        .icon(&rune_theme_opencode::icons::CHECK)
+        .variant(ButtonVariant::Contrast)
+        .disabled(!enabled || save_blocked.is_some())
+        .on_press_tx(|s: &mut S, tx| dispatch(s, ProfileEditorAction::Save, tx))
+        .build(kit);
+    // A disabled Save says why: the tooltip names the first missing field.
+    let save_button = Tooltip::new("profile-save-tooltip")
+        .trigger(save_button.on_hover_change(|s: &mut S, inside, _| {
+            s.profile_editor_mut().save_hint_open = inside;
+        }))
+        .text(kit, save_blocked.unwrap_or("Save this profile."))
+        .open(save_blocked.is_some() && editor.save_hint_open)
+        .build(kit, layer);
     let actions = row()
+        .w_full()
         .gap(8.0)
-        .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Neutral)
-                .disabled(saving)
-                .on_press_tx(cancel::<S>)
-                .build(kit),
-        )
-        .child(
-            Button::new("Test Connection")
-                .icon(&rune_theme_opencode::icons::FLASK)
-                .variant(ButtonVariant::Neutral)
-                .disabled(!enabled)
-                .on_press_tx(|s: &mut S, tx| dispatch(s, ProfileEditorAction::Test, tx))
-                .build(kit),
-        )
-        .child(
-            Button::new("Save")
-                .icon(&rune_theme_opencode::icons::CHECK)
-                .variant(ButtonVariant::Contrast)
-                .disabled(!enabled)
-                .on_press_tx(|s: &mut S, tx| dispatch(s, ProfileEditorAction::Save, tx))
-                .build(kit),
-        );
+        .center_y()
+        .child(test_button)
+        .child(cancel_button)
+        .child(spacer())
+        .child(save_button);
     let mut footer = col().gap(8.0).w_full().pt(12.0);
+    footer = footer.child(divider(kit));
     if let Some(message) = &editor.validation_error {
         footer = footer.child(
             text(message.clone())
@@ -828,13 +884,34 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             _ => kit.c.text_muted,
         }));
     }
+    // The shadow fades in as the field list scrolls past its top edge; a
+    // latest-wins live value keeps the scroll itself free of view runs.
+    let shadow_opacity = rune::Live::new(0.0f32);
+    let shadow_follow = shadow_opacity.clone();
     let scroll = body
         .key("profile-editor-fields")
         .grow(1.0)
         .min_h(0.0)
+        .on_scroll_offset(move |at: rune::ScrollPos| {
+            shadow_follow.set((at.offset[1] / 8.0).clamp(0.0, 1.0));
+        })
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
+    let fields = col()
+        .key("profile-editor-fields-area")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(scroll)
+        .child(
+            el().key("profile-editor-scroll-shadow")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h(1.0)
+                .shadow(4.0, 10.0, kit.c.scrim.alpha(0.45))
+                .live_opacity(&shadow_opacity),
+        );
     let panel = col()
         .key("profile-editor-panel")
         .w(620.0)
@@ -845,9 +922,30 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
         .gap(12.0)
         .padding(18.0)
         .fill(kit.c.bg_base)
-        .child(scroll)
+        .radius(kit.radius.lg)
+        .modal(false, |s: &mut S| s.dismiss_profile_editor())
+        .child(fields)
         .child(footer);
-    row().w_full().h_full().center().child(panel)
+    col()
+        .w_full()
+        .h_full()
+        .child(
+            el().key("profile-editor-scrim")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(kit.c.scrim)
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("profile-editor-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .padding(16.0)
+                .center()
+                .child(panel),
+        )
 }
 
 fn cancel<S: ProfileEditorHost>(state: &mut S, tx: &mut Tx) {
@@ -910,6 +1008,28 @@ fn input<S: ProfileEditorHost>(
         .build(kit)
 }
 
+/// Two fields side by side in an equal two-column row.
+fn pair(left: El, right: El) -> El {
+    row()
+        .w_full()
+        .gap(12.0)
+        .equal_columns(2)
+        .child(left)
+        .child(right)
+}
+
+fn divider(kit: &Kit) -> El {
+    el().h(1.0).w_full().fill(kit.c.border_muted)
+}
+
+fn section_heading(title: &str, kit: &Kit) -> El {
+    text(title)
+        .role("heading")
+        .level(2)
+        .font(kit.ty.small)
+        .color(kit.c.text_muted)
+}
+
 fn field(label: &str, control: El, suffix: Option<&str>, kit: &Kit) -> El {
     let mut field = Field::new().label(label).control(control);
     if let Some(suffix) = suffix.filter(|s| !s.is_empty()) {
@@ -930,8 +1050,8 @@ mod tests {
         assert_eq!(color_tag_token("None"), Some(None));
         assert_eq!(color_tag_token("Green"), Some(Some("green")));
         assert_eq!(color_tag_token("chartreuse"), None);
-        assert!(color_tag_hex("blue").is_some());
-        assert_eq!(color_tag_hex("not-a-color"), None);
+        assert!(color_tag("blue").is_some());
+        assert_eq!(color_tag("not-a-color"), None);
         assert_eq!(color_tag_name("purple"), "Purple");
 
         let mut editor = ProfileEditorState::default();
@@ -1017,7 +1137,7 @@ mod tests {
             let elements = rt.elements();
             for (key, label) in [
                 (Some("profile-validation-error"), "Enter a profile name."),
-                (None, "Test Connection"),
+                (None, "Test connection"),
                 (None, "Connection failed"),
             ] {
                 let element = elements
@@ -1218,6 +1338,103 @@ mod tests {
         assert_eq!(input.port, 3307);
         assert_eq!(input.tls_mode, FfiTlsMode::Required);
         assert_eq!(input.folder.as_deref(), Some("Ops"));
+    }
+
+    #[test]
+    fn duplicated_profile_gets_a_fresh_id_and_no_copied_password() {
+        let profile = ConnectionProfileRecord {
+            id: "source-id".into(),
+            name: "Production".into(),
+            host: "db.example.test".into(),
+            port: 3307,
+            username: "reader".into(),
+            access_mode: FfiAccessMode::ReadWrite,
+            tls_mode: FfiTlsMode::Required,
+            default_database: Some("tenant".into()),
+            folder: Some("Ops".into()),
+            engine: FfiEngine::MySql,
+            d1_account_id: Some("acct".into()),
+        };
+        let mut editor = ProfileEditorState::from_duplicated_profile(&profile);
+        assert_eq!(editor.form.id, None);
+        assert_eq!(editor.form.name, "Production copy");
+        assert_eq!(editor.name.text, "Production copy");
+        assert_eq!(editor.form.host, "db.example.test");
+        assert_eq!(editor.form.port, "3307");
+        assert_eq!(editor.form.folder, "Ops");
+        assert_eq!(editor.form.engine, ProfileEngine::MySql);
+        assert_eq!(editor.form.access_mode, ProfileAccessMode::ReadWrite);
+        assert_eq!(editor.form.tls_mode, ProfileTlsMode::Required);
+        assert_eq!(editor.form.default_database, "tenant");
+        assert_eq!(editor.form.d1_account_id, "acct");
+        assert!(editor.form.password.is_empty());
+        assert!(editor.password.text.is_empty());
+        assert!(
+            editor.form.replace_saved_password,
+            "a new duplicate has no saved credential to retain"
+        );
+
+        let input = editor.input(|| "generated".into()).unwrap();
+        assert_eq!(input.id, "generated");
+        assert_ne!(input.id, profile.id);
+        assert!(input.password.is_empty());
+        assert!(input.replace_saved_password);
+    }
+
+    #[test]
+    fn duplicated_profile_saves_as_a_new_profile_and_keeps_the_source() {
+        use my_dbms_ffi::ExplorerEngine;
+
+        let directory =
+            std::env::temp_dir().join(format!("mydbms-duplicate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let engine = ExplorerEngine::open(
+            directory
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .unwrap();
+        let source = engine
+            .save_profile(ConnectionProfileInput {
+                id: "source".into(),
+                name: "Production".into(),
+                host: "db.example.test".into(),
+                port: 3306,
+                username: "reader".into(),
+                password: "secret".into(),
+                replace_saved_password: true,
+                access_mode: FfiAccessMode::ReadWrite,
+                tls_mode: FfiTlsMode::Required,
+                default_database: Some("tenant".into()),
+                folder: Some("Ops".into()),
+                engine: FfiEngine::MySql,
+                d1_account_id: None,
+            })
+            .unwrap();
+
+        let mut editor = ProfileEditorState::from_duplicated_profile(&source);
+        let saved = engine
+            .save_profile(editor.input(|| "duplicate".into()).unwrap())
+            .expect("a duplicate saves with a blank password");
+        assert_eq!(saved.id, "duplicate");
+        assert_eq!(saved.name, "Production copy");
+        assert_eq!(saved.folder.as_deref(), Some("Ops"));
+        assert_eq!(saved.access_mode, FfiAccessMode::ReadWrite);
+        assert_eq!(saved.tls_mode, FfiTlsMode::Required);
+
+        let profiles = engine.list_profiles().unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(
+            profiles
+                .iter()
+                .find(|profile| profile.id == "source")
+                .unwrap(),
+            &source,
+            "the source profile is unchanged"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
@@ -1661,9 +1878,31 @@ mod tests {
     }
 
     #[test]
+    fn disabled_save_tooltip_names_the_missing_field() {
+        let mut editor = ProfileEditorState::default();
+        editor.save_hint_open = true;
+        let runtime = mounted_at(editor, (900.0, 720.0));
+        let elements = runtime.elements();
+        let save = elements
+            .iter()
+            .find(|element| element.role == "button" && element.label.as_deref() == Some("Save"))
+            .expect("Save button");
+        assert!(
+            !save.focusable,
+            "Save is disabled while a required field is missing"
+        );
+        assert!(
+            elements
+                .iter()
+                .any(|element| element.text.as_deref() == Some("Enter a profile name.")),
+            "the Save tooltip names the missing field"
+        );
+    }
+
+    #[test]
     fn mounted_actions_dispatch_valid_drafts_and_show_validation_for_invalid_ones() {
         let mut runtime = mounted(ProfileEditorState::default());
-        click_role_label(&mut runtime, "button", "Test Connection");
+        click_role_label(&mut runtime, "button", "Test connection");
         assert!(runtime.state.effects.is_empty());
         assert_eq!(
             runtime.state.editor.validation_error.as_deref(),
@@ -1676,7 +1915,7 @@ mod tests {
             ..ProfileForm::default()
         };
         let mut runtime = mounted(ProfileEditorState::new(form));
-        click_role_label(&mut runtime, "button", "Test Connection");
+        click_role_label(&mut runtime, "button", "Test connection");
         assert_eq!(runtime.state.effects.len(), 1);
         assert_eq!(runtime.state.effects[0].0, ProfileEditorAction::Test);
         assert!(runtime.state.effects[0].1.is_some());

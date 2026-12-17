@@ -70,6 +70,49 @@ fn state_connections_selected() -> State {
     state
 }
 
+fn state_connection_folder_colors() -> State {
+    let mut state = connections::fixture_state();
+    state.profile = Some("fixture-profile-01".into());
+    state
+        .folder_colors
+        .insert("Staging".into(), "purple".into());
+    state
+        .folder_colors
+        .insert("Connections".into(), "green".into());
+    state
+        .color_tags
+        .insert("fixture-profile-07".into(), "red".into());
+    state.folder_color_menu = Some("Staging".into());
+    state
+}
+
+fn state_connection_delete_armed() -> State {
+    profile_actions_host::disarm_delete_confirmation();
+    let mut state = connections::fixture_state();
+    state.profile = Some("fixture-profile-01".into());
+    state.profile_action_menu_profile_id = Some("fixture-profile-02".into());
+    state.profile_action_menu_point = Some([24.0, 200.0]);
+    profile_actions_host::arm_delete_confirmation("fixture-profile-02");
+    state
+}
+
+fn state_connection_drag_target() -> State {
+    let mut state = connections::fixture_state();
+    state.profile = Some("fixture-profile-01".into());
+    state.connection_drag_profile_id = Some("fixture-profile-01".into());
+    state.connection_drag_point = Some([170.0, 468.0]);
+    state.connection_drop_target = Some(Some("Staging".into()));
+    state
+}
+
+fn state_connections_long_names() -> State {
+    let mut state = connections::fixture_state();
+    state.profiles[0].name =
+        "Production analytics read replica with a very long display name".into();
+    state.profiles[0].host = "analytics-read-replica.internal.example.invalid".into();
+    state
+}
+
 fn state_connection_new() -> State {
     let mut state = connections::fixture_state();
     crate::open_new_profile(&mut state);
@@ -183,6 +226,14 @@ fn profile_editor_lower_fields_scroll_into_view_while_actions_stay_reachable() {
                 "lower field unexpectedly starts fully visible in {name} form: {field:?}"
             );
         }
+        let shadow = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("profile-editor-scroll-shadow"))
+            .expect("scroll shadow");
+        assert!(
+            shadow.opacity <= 0.0,
+            "the scroll shadow is hidden at the top in {name} form: {shadow:?}"
+        );
 
         runtime.wheel(viewport[0] + 20.0, viewport[1] + 20.0, -100000.0);
         for frame in 1..12 {
@@ -202,7 +253,15 @@ fn profile_editor_lower_fields_scroll_into_view_while_actions_stay_reachable() {
             assert!(field.rect[1] >= viewport[1] - 1.0);
             assert!(field.rect[1] + field.rect[3] <= viewport[1] + viewport[3] + 1.0);
         }
-        let footer_labels = ["Cancel", "Test Connection", "Save"];
+        let shadow = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("profile-editor-scroll-shadow"))
+            .expect("scroll shadow");
+        assert!(
+            shadow.opacity > 0.0,
+            "the scroll shadow shows once the fields scroll in {name} form: {shadow:?}"
+        );
+        let footer_labels = ["Test connection", "Cancel", "Save"];
         for label in footer_labels {
             let button = elements
                 .iter()
@@ -213,6 +272,61 @@ fn profile_editor_lower_fields_scroll_into_view_while_actions_stay_reachable() {
             assert!(button.rect[0] >= 0.0 && button.rect[1] >= 0.0);
             assert!(button.rect[0] + button.rect[2] <= size.0 + 1.0);
             assert!(button.rect[1] + button.rect[3] <= size.1 + 1.0);
+        }
+    }
+}
+
+#[test]
+fn profile_editor_dialog_stays_inside_the_window_with_a_visible_footer() {
+    for (name, factory) in [
+        ("new", state_connection_new as fn() -> State),
+        ("edit", state_connection_edit),
+    ] {
+        let size = (900.0, 620.0);
+        let mut runtime =
+            rune::Runtime::new(factory(), crate::view, size, rune::Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let find = |key: &str| {
+            elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key} in {name} form"))
+        };
+        let panel = find("profile-editor-panel").rect;
+        assert!(
+            panel[0] >= 0.0,
+            "dialog starts left of the window: {panel:?}"
+        );
+        assert!(panel[1] >= 0.0, "dialog starts above the window: {panel:?}");
+        assert!(
+            panel[0] + panel[2] <= size.0 + 1.0,
+            "dialog overflows the right edge: {panel:?}"
+        );
+        assert!(
+            panel[1] + panel[3] <= size.1 + 1.0,
+            "dialog overflows the bottom edge: {panel:?}"
+        );
+        let scrim = find("profile-editor-scrim").rect;
+        assert!(
+            scrim[2] >= size.0 - 1.0 && scrim[3] >= size.1 - 1.0,
+            "the scrim covers the window: {scrim:?}"
+        );
+        assert!(!find("profile-editor-panel").inert);
+        for label in ["Test connection", "Cancel", "Save"] {
+            let button = elements
+                .iter()
+                .find(|element| element.role == "button" && element.label.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("missing {label} in {name} form"));
+            assert!(
+                button.rect[1] + button.rect[3] <= size.1 + 1.0,
+                "{label} footer button is outside the window: {:?}",
+                button.rect
+            );
+            assert!(
+                button.visible[3] + 1.0 >= button.rect[3],
+                "{label} footer button is clipped: {button:?}"
+            );
         }
     }
 }
@@ -406,6 +520,10 @@ fn visual_qa_connections_capture() {
             state_landing_zero_profiles,
         ),
         ("connections-selected", state_connections_selected),
+        ("connections-folder-colors", state_connection_folder_colors),
+        ("connection-delete-armed", state_connection_delete_armed),
+        ("connections-drag-target", state_connection_drag_target),
+        ("connections-long-names", state_connections_long_names),
         ("connection-new", state_connection_new),
         ("connection-edit", state_connection_edit),
         (
@@ -445,6 +563,22 @@ fn visual_qa_connections_capture() {
                     assert!(node.rect[2] > 0.0 && node.rect[3] > 0.0);
                     assert!(node.rect[0] + node.rect[2] <= width as f32 + 1.0);
                     assert!(node.rect[1] + node.rect[3] <= height as f32 + 1.0);
+                }
+                "connections-long-names" => {
+                    let card = elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some("quick-connect-card-0"))
+                        .expect("first dense card");
+                    for key in ["quick-connect-card-0-name", "quick-connect-card-0-host"] {
+                        let node = elements
+                            .iter()
+                            .find(|e| e.key.as_deref() == Some(key))
+                            .unwrap_or_else(|| panic!("missing {key}"));
+                        assert!(
+                            node.rect[0] + node.rect[2] <= card.rect[0] + card.rect[2] + 1.0,
+                            "{key} overflows its card: {node:?} vs {card:?}"
+                        );
+                    }
                 }
                 "connections-selected" => {
                     let node = elements
@@ -490,6 +624,17 @@ fn visual_qa_connections_capture() {
                         assert_eq!(editor.port.text, "3306");
                         assert_eq!(editor.form.validation_message(), None);
                     }
+                }
+                "connection-delete-armed" => {
+                    let confirm = elements
+                        .iter()
+                        .find(|e| {
+                            e.key.as_deref()
+                                == Some("profile-actions-menu-fixture-profile-02-item4")
+                        })
+                        .expect("armed confirm item");
+                    assert_eq!(confirm.label.as_deref(), Some("Confirm delete"));
+                    assert!(confirm.rect[2] > 0.0 && confirm.rect[3] > 0.0);
                 }
                 "connection-import-busy" | "connection-import-error" => {
                     let node = elements
@@ -570,4 +715,5 @@ fn visual_qa_connections_capture() {
             assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), height);
         }
     }
+    profile_actions_host::disarm_delete_confirmation();
 }

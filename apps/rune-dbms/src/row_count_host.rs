@@ -301,6 +301,13 @@ impl HostState {
     pub fn state(&self) -> RowCountState {
         self.state
     }
+
+    /// Test-only: install a resolved count so footer geometry can be exercised
+    /// without a live engine round-trip.
+    #[cfg(test)]
+    pub fn seed_count_for_test(&mut self, value: CountValue) {
+        self.state = RowCountState::Available(value);
+    }
     pub fn is_resolving_exact_count(&self) -> bool {
         self.exact_loading
     }

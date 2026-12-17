@@ -67,6 +67,12 @@ pub(super) fn dispatch(state: &mut State, target: CellTarget, intent: Intent, tx
         crate::row_delete_host::request(state, &target);
         return;
     }
+    // Row-format copies own their truncation handling: they load the missing
+    // values on demand instead of refusing the copy.
+    if let Intent::CopyRowAs(format) = intent {
+        crate::copy_selection_as(state, format, tx);
+        return;
+    }
     if matches!(target.value, CellValue::Truncated) && !matches!(intent, Intent::Open) {
         resolve_truncated(state, target, intent, tab_id, generation);
         return;
@@ -340,6 +346,7 @@ fn perform(
 ) {
     let sql_route = state.route == Route::Sql;
     match intent {
+        Intent::CopyRowAs(_) => return,
         Intent::CopyValue => match &value {
             cell_filter_actions::CanonicalCellValue::Null => tx.copy("NULL"),
             cell_filter_actions::CanonicalCellValue::Complete(v) => tx.copy(v.clone()),
@@ -526,6 +533,21 @@ fn perform(
             cell_host::open(state, target.source_row, target.schema_column)
         }
         Intent::Open => cell_host::open_query(state, target.source_row, target.schema_column),
+        Intent::InspectRow => {
+            if sql_route {
+                query::query_view::inspect_query_row(state, target.source_row, tx);
+            } else {
+                if let Some(id) = state
+                    .grid
+                    .row_identity_at(target.source_row)
+                    .map(str::to_owned)
+                {
+                    state.grid.table_state_mut().select(id);
+                }
+                state.grid.remember_hovered_cell_for_row(target.source_row);
+                state.inspector = grid::inspector::inspect_row(&state.grid, target.source_row);
+            }
+        }
         Intent::OpenRelatedRow if sql_route => {
             state.error = Some("Foreign-key jumps cannot be applied to SQL result cells.".into());
         }

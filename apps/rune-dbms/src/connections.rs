@@ -4,14 +4,27 @@
 //! render current typed state; opening a destination is dispatched by the host.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 
 use my_dbms_ffi::{ConnectionProfileRecord, ProfileAccessMode, RecentQuickConnectRecord};
-use rune::{col, el, icon, row, spacer, text, Color, Cursor, El, Key, ScrollSpec, TextStyle};
+use rune::{
+    col, el, icon, row, spacer, text, Color, Cursor, Cx, Drag, El, Key, Phase, ScrollSpec,
+    TextStyle, Tx,
+};
 use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Kit};
 
 use crate::profile_actions_host;
 use crate::{show_settings, theme, ConnectionStatus, State};
+
+/// A 16-point import glyph in the same view box and stroke family as the plus
+/// beside it, so both header actions share one optical center. The theme's
+/// download icon uses a 20-point view box and reads higher than the plus.
+static IMPORT_ICON: rune::Icon = rune::Icon {
+    name: "connection-import",
+    view: 16.0,
+    body: r#"<path d="M8 2.75V10.5M4.75 7.25L8 10.5L11.25 7.25M2.75 13.25H13.25" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round"/>"#,
+};
 
 /// Presentation of the dedicated connection health. Both the Connections
 /// footer badge and the table sidebar context line render from this single
@@ -121,8 +134,8 @@ pub(crate) fn fixture_state() -> State {
     state
 }
 
-fn color(hex: &str) -> Color {
-    rune::color::hex(hex).expect("valid fixed palette color")
+fn color(value: &str) -> Color {
+    crate::theme::color(value)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,18 +168,27 @@ fn profile_list_presentation(
     }
 }
 
+/// Name of the default group. Both grouping and color inheritance use it so a
+/// connection with no folder always inherits the same color.
+pub(crate) const ROOT_GROUP: &str = "Connections";
+
+fn group_name(folder: Option<&str>) -> &str {
+    folder
+        .map(str::trim)
+        .filter(|folder| !folder.is_empty())
+        .unwrap_or(ROOT_GROUP)
+}
+
+fn folder_from_group(name: &str) -> Option<String> {
+    (name != ROOT_GROUP).then(|| name.to_owned())
+}
+
 /// Mirrors Swift's default-first folder grouping and natural numeric ordering.
 pub fn group_profiles(profiles: &[ConnectionProfileRecord]) -> Vec<ProfileGroup> {
     let mut grouped = BTreeMap::<String, Vec<ConnectionProfileRecord>>::new();
     for profile in profiles {
-        let folder = profile
-            .folder
-            .as_deref()
-            .map(str::trim)
-            .filter(|folder| !folder.is_empty())
-            .unwrap_or("Connections");
         grouped
-            .entry(folder.to_owned())
+            .entry(group_name(profile.folder.as_deref()).to_owned())
             .or_default()
             .push(profile.clone());
     }
@@ -179,13 +201,167 @@ pub fn group_profiles(profiles: &[ConnectionProfileRecord]) -> Vec<ProfileGroup>
         })
         .collect::<Vec<_>>();
     groups.sort_by(
-        |left, right| match (left.name == "Connections", right.name == "Connections") {
+        |left, right| match (left.name == ROOT_GROUP, right.name == ROOT_GROUP) {
             (true, false) => Ordering::Less,
             (false, true) => Ordering::Greater,
             _ => natural_cmp(&left.name, &right.name),
         },
     );
     groups
+}
+
+/// Decode the durable folder-color object. Any malformed payload degrades to an
+/// empty map instead of blocking startup.
+pub fn decode_folder_colors(json: Option<&str>) -> HashMap<String, String> {
+    let Some(json) = json else {
+        return HashMap::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return HashMap::new();
+    };
+    let serde_json::Value::Object(entries) = value else {
+        return HashMap::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|(folder, token)| token.as_str().map(|token| (folder, token.to_owned())))
+        .collect()
+}
+
+/// Encode the whole folder-color object for one durable write.
+pub fn encode_folder_colors(colors: &HashMap<String, String>) -> String {
+    let entries: serde_json::Map<String, serde_json::Value> = colors
+        .iter()
+        .map(|(folder, token)| (folder.clone(), serde_json::Value::String(token.clone())))
+        .collect();
+    serde_json::Value::Object(entries).to_string()
+}
+
+/// A connection's own tag wins; otherwise it inherits its effective folder's
+/// color. A folderless connection inherits the root group's color.
+pub fn connection_display_color<'a>(
+    profile: &ConnectionProfileRecord,
+    color_tags: &'a HashMap<String, String>,
+    folder_colors: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    if let Some(token) = color_tags.get(&profile.id) {
+        return Some(token.as_str());
+    }
+    folder_colors
+        .get(group_name(profile.folder.as_deref()))
+        .map(String::as_str)
+}
+
+/// Resolve the folder under a drag point. A folder block takes precedence; the
+/// root bounds (sidebar header plus list) catch drops outside every folder.
+/// `Some(None)` is root.
+fn resolve_drop_target(
+    point: [f32; 2],
+    group_bounds: &[(Option<String>, Option<[f32; 4]>)],
+    root: Option<[f32; 4]>,
+) -> Option<Option<String>> {
+    for (target, rect) in group_bounds {
+        if let Some([x, y, w, h]) = rect {
+            if point[0] >= *x && point[0] <= *x + *w && point[1] >= *y && point[1] <= *y + *h {
+                return Some(target.clone());
+            }
+        }
+    }
+    if let Some([x, y, w, h]) = root {
+        if point[0] >= x && point[0] <= x + w && point[1] >= y && point[1] <= y + h {
+            return Some(None);
+        }
+    }
+    None
+}
+
+/// Clear every trace of an in-flight connection drag.
+fn clear_connection_drag(state: &mut State) {
+    state.connection_drag_profile_id = None;
+    state.connection_drag_point = None;
+    state.connection_drop_target = None;
+}
+
+/// The connection row that follows the pointer during a drag. Purely visual:
+/// hit testing stays on the real rows and folders underneath.
+fn connection_drag_ghost(point: [f32; 2], name: &str, kit: &Kit) -> El {
+    row()
+        .key("connection-drag-ghost")
+        .absolute(point[0] + 14.0, point[1] + 6.0)
+        .w(208.0)
+        .h(32.0)
+        .px(8.0)
+        .gap(7.0)
+        .center_y()
+        .radius(6.0)
+        .fill(kit.c.layer_01)
+        .border(1.0, kit.c.border_muted)
+        .shadow(6.0, 16.0, rune::Color::BLACK)
+        .opacity(0.95)
+        .a11y_hidden()
+        .child(icon(&rune_theme_opencode::icons::MONITOR, 15.0).color(kit.c.icon_muted))
+        .child(
+            text(name.to_owned())
+                .font(kit.ty.ui)
+                .color(kit.c.text_base)
+                .truncate(),
+        )
+}
+
+/// Bounding box of the root drop areas that are mounted this frame.
+fn union_rect(first: Option<[f32; 4]>, second: Option<[f32; 4]>) -> Option<[f32; 4]> {
+    match (first, second) {
+        (Some(a), Some(b)) => {
+            let x = a[0].min(b[0]);
+            let y = a[1].min(b[1]);
+            let right = (a[0] + a[2]).max(b[0] + b[2]);
+            let bottom = (a[1] + a[3]).max(b[1] + b[3]);
+            Some([x, y, right - x, bottom - y])
+        }
+        (Some(rect), None) | (None, Some(rect)) => Some(rect),
+        (None, None) => None,
+    }
+}
+
+/// Serializes folder-color writes and always lands the newest value, so rapid
+/// clicks cannot let an older worker overwrite a newer choice.
+static FOLDER_COLOR_WRITES: Mutex<()> = Mutex::new(());
+static PENDING_FOLDER_COLORS: Mutex<Option<String>> = Mutex::new(None);
+
+fn persist_folder_colors(engine: Arc<my_dbms_ffi::ExplorerEngine>, value: String) {
+    *PENDING_FOLDER_COLORS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(value);
+    std::thread::spawn(move || {
+        let _serialized = FOLDER_COLOR_WRITES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(value) = PENDING_FOLDER_COLORS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        else {
+            return;
+        };
+        let _ = engine.write_app_setting(crate::settings::keys::FOLDER_COLORS.to_owned(), value);
+    });
+}
+
+/// Set or clear a folder color, then persist the whole object off the UI thread.
+/// The profile record and its access mode are never touched.
+pub(crate) fn set_folder_color(state: &mut State, folder: String, token: Option<String>) {
+    match &token {
+        Some(token) => {
+            state.folder_colors.insert(folder.clone(), token.clone());
+        }
+        None => {
+            state.folder_colors.remove(&folder);
+        }
+    }
+    state.folder_color_menu = None;
+    if let Some(engine) = state.engine.clone() {
+        persist_folder_colors(engine, encode_folder_colors(&state.folder_colors));
+    }
 }
 
 /// Recent destinations are only actionable while their saved profile exists.
@@ -243,7 +419,57 @@ fn natural_cmp(left: &str, right: &str) -> Ordering {
     }
 }
 
-pub fn sidebar(state: &State, kit: &Kit) -> El {
+/// Compact inline palette for one folder header. `None` clears the color.
+/// A single swatch strip keeps the menu short enough to stay inside the
+/// sidebar viewport, unlike a stacked list of nine labeled rows.
+fn folder_color_menu(folder: &str, current: Option<&str>, kit: &Kit) -> El {
+    let mut menu = row()
+        .key(format!("folder-color-menu-{folder}"))
+        .gap(1.0)
+        .padding(4.0)
+        .radius(7.0)
+        .fill(kit.c.layer_01)
+        .border(1.0, kit.c.border_muted)
+        .shadow(4.0, 10.0, rune::Color::BLACK)
+        .ml(12.0);
+    for (index, label) in crate::profile_editor::COLOR_TAG_LABELS.iter().enumerate() {
+        let token = crate::profile_editor::color_tag_token(label)
+            .flatten()
+            .map(str::to_owned);
+        let folder_for_option = folder.to_owned();
+        let selected = token.as_deref() == current;
+        let swatch = match token.as_deref().and_then(crate::profile_editor::color_tag) {
+            Some(hex) => el().w(12.0).h(12.0).radius(6.0).fill(color(hex)),
+            None => el()
+                .w(12.0)
+                .h(12.0)
+                .radius(6.0)
+                .border(1.0, kit.c.border_muted),
+        };
+        let mut option = row()
+            .key(format!("folder-color-option-{folder}-{index}"))
+            .w(22.0)
+            .h(22.0)
+            .center()
+            .radius(5.0)
+            .hover(kit.c.layer_02)
+            .press(kit.c.layer_03)
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .help(format!("Folder color: {label}"))
+            .label(format!("Folder color {label}"))
+            .child(swatch);
+        if selected {
+            option = option.border(1.0, kit.c.text_accent);
+        }
+        menu = menu.child(kit.interactive(option).on_press(move |state: &mut State| {
+            set_folder_color(state, folder_for_option.clone(), token.clone());
+        }));
+    }
+    menu
+}
+
+pub fn sidebar(state: &State, cx: &mut Cx<State>, kit: &Kit, layer: &mut Vec<El>) -> El {
     let add = IconButton::new(&rune_theme_opencode::icons::PLUS)
         .variant(IconButtonVariant::Ghost)
         .label("Add connection")
@@ -252,9 +478,9 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
         .on_press(crate::open_new_profile)
         .build(kit)
         .key("connection-add");
-    let import = IconButton::new(&rune_theme_opencode::icons::DOWNLOAD)
+    let import = IconButton::new(&IMPORT_ICON)
         .variant(IconButtonVariant::Ghost)
-        .label("Import Sequel Ace Favorites")
+        .label("Import Sequel Ace favorites")
         .help("Import Sequel Ace or Sequel Pro favorites")
         .disabled(state.profile_editor.is_some() || state.loading || state.import_busy)
         .on_press_tx(crate::request_connection_import)
@@ -262,8 +488,9 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
         .key("connection-import");
     let header = col()
         .gap(2.0)
-        .child(
-            row()
+        .child({
+            let mut root_header = row()
+                .key("connection-root-drop")
                 .h(30.0)
                 .center_y()
                 .gap(2.0)
@@ -274,8 +501,16 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
                 )
                 .child(spacer())
                 .child(import)
-                .child(add),
-        )
+                .child(add);
+            if state.connection_drag_profile_id.is_some()
+                && state.connection_drop_target == Some(None)
+            {
+                root_header = root_header
+                    .border(1.5, kit.c.text_accent)
+                    .fill(kit.alpha(kit.c.text_accent, 0.12));
+            }
+            root_header
+        })
         .child(
             text("Choose a connection, then a database.")
                 .font(kit.ty.small)
@@ -333,8 +568,87 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
     }
 
     if !state.profiles.is_empty() {
-        let mut groups = Vec::new();
-        for group in group_profiles(&state.profiles) {
+        let groups = group_profiles(&state.profiles);
+        let group_targets: Vec<(Option<String>, String)> = groups
+            .iter()
+            .map(|group| (folder_from_group(&group.name), group.name.clone()))
+            .collect();
+        let group_bounds: Vec<(Option<String>, Option<[f32; 4]>)> = group_targets
+            .iter()
+            .map(|(target, name)| {
+                (
+                    target.clone(),
+                    cx.window_layout(&format!("connection-group-{name}")),
+                )
+            })
+            .collect();
+        let root_bounds = union_rect(
+            cx.window_layout("connection-root-drop"),
+            cx.window_layout("connection-profile-list"),
+        );
+        let active_drop_target = state.connection_drop_target.clone();
+        let dragged_id = state.connection_drag_profile_id.clone();
+        let mut rendered_groups = Vec::new();
+
+        for group in groups {
+            let target = folder_from_group(&group.name);
+            let mut header = row()
+                .key(format!("connection-group-header-{}", group.name))
+                .w_full()
+                .h(24.0)
+                .px(8.0)
+                .radius(5.0)
+                .center_y()
+                .gap(5.0);
+            // The root group lives under the sidebar's own "Connections"
+            // header, so its row keeps the drop target and count but repeats
+            // no title.
+            if folder_from_group(&group.name).is_some() {
+                header = header.child(
+                    text(group.name.clone())
+                        .font(kit.ty.text_xsmall_medium)
+                        .color(kit.c.text_muted),
+                );
+            }
+            header = header.child(spacer()).child(
+                text(format!("{}", group.profiles.len()))
+                    .font(kit.ty.text_xsmall_medium)
+                    .color(kit.c.text_faint),
+            );
+            if let Some(hex) = state
+                .folder_colors
+                .get(&group.name)
+                .and_then(|token| crate::profile_editor::color_tag(token))
+            {
+                header = header.fill(kit.alpha(color(hex), 0.14));
+            }
+            if active_drop_target.as_ref() == Some(&target) {
+                header = header
+                    .border(1.5, kit.c.text_accent)
+                    .fill(kit.alpha(kit.c.text_accent, 0.12));
+            }
+            let folder_for_menu = group.name.clone();
+            let header =
+                kit.interactive(header)
+                    .on_secondary_press(move |state: &mut State, _, _| {
+                        profile_actions_host::close_menu(state);
+                        state.folder_color_menu = (state.folder_color_menu.as_deref()
+                            != Some(folder_for_menu.as_str()))
+                        .then_some(folder_for_menu.clone());
+                    });
+            let mut group_column = col()
+                .key(format!("connection-group-{}", group.name))
+                .w_full()
+                .gap(2.0)
+                .child(header);
+            if state.folder_color_menu.as_deref() == Some(group.name.as_str()) {
+                group_column = group_column.child(folder_color_menu(
+                    &group.name,
+                    state.folder_colors.get(&group.name).map(String::as_str),
+                    kit,
+                ));
+            }
+
             let mut rows = Vec::new();
             for profile in group.profiles {
                 let id = profile.id.clone();
@@ -353,8 +667,22 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
                     .role("button")
                     .label(profile_name.clone())
                     .focusable(true)
-                    .focus_selected(selected)
-                    .child(icon(&rune_theme_opencode::icons::MONITOR, 15.0).color(kit.c.icon_muted))
+                    .focus_selected(selected);
+                let display_hex =
+                    connection_display_color(&profile, &state.color_tags, &state.folder_colors)
+                        .and_then(crate::profile_editor::color_tag);
+                if let Some(hex) = display_hex {
+                    profile_row =
+                        profile_row.fill(kit.alpha(color(hex), if selected { 0.26 } else { 0.14 }));
+                    if selected {
+                        profile_row = profile_row.border(1.0, color(hex));
+                    }
+                }
+                profile_row = profile_row
+                    .child(
+                        icon(&rune_theme_opencode::icons::MONITOR, 15.0)
+                            .color(display_hex.map(color).unwrap_or(kit.c.icon_muted)),
+                    )
                     .child(
                         text(profile_name.clone())
                             .font(kit.ty.ui)
@@ -384,6 +712,11 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
                     profile_row =
                         profile_row.child(text("…").font(kit.ty.small).color(kit.c.text_faint));
                 }
+                if dragged_id.as_deref() == Some(id.as_str()) {
+                    profile_row = profile_row.opacity(0.4).cursor(Cursor::Grabbing);
+                } else {
+                    profile_row = profile_row.cursor(Cursor::Grab);
+                }
                 let id_for_press = id.clone();
                 let id_for_context = id.clone();
                 let id_for_key = id.clone();
@@ -394,10 +727,18 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
                         state.quick_connect_pending = None;
                         crate::choose_profile(state, id_for_press.clone());
                     })
-                    .on_secondary_press(move |state: &mut State, _, _| {
-                        profile_actions_host::toggle_menu(state, id_for_context.clone());
+                    .on_secondary_press(move |state: &mut State, point, _| {
+                        profile_actions_host::toggle_menu(
+                            state,
+                            id_for_context.clone(),
+                            [point.x, point.y],
+                        );
                     })
                     .on_key(move |state: &mut State, event, _| {
+                        if event.key == Key::Escape {
+                            clear_connection_drag(state);
+                            return true;
+                        }
                         if event.key != Key::Enter {
                             return false;
                         }
@@ -405,38 +746,41 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
                         state.quick_connect_pending = None;
                         crate::choose_profile(state, id_for_key.clone());
                         true
+                    })
+                    .on_drag({
+                        let id = id.clone();
+                        let bounds = group_bounds.clone();
+                        let root = root_bounds;
+                        move |state: &mut State, drag: &mut Drag, tx: &mut Tx| {
+                            let travelled = drag.dx.abs() >= 4.0 || drag.dy.abs() >= 4.0;
+                            let finished = drag.phase == Phase::Up || drag.cancelled();
+                            if !finished {
+                                if travelled {
+                                    state.connection_drag_profile_id = Some(id.clone());
+                                    state.connection_drag_point = Some(drag.window_point());
+                                    state.connection_drop_target =
+                                        resolve_drop_target(drag.window_point(), &bounds, root);
+                                }
+                                return;
+                            }
+                            let target = resolve_drop_target(drag.window_point(), &bounds, root);
+                            if drag.phase == Phase::Up
+                                && !drag.cancelled()
+                                && travelled
+                                && state.connection_drag_profile_id.as_deref() == Some(id.as_str())
+                            {
+                                if let Some(target) = target {
+                                    crate::profile_actions_host::request_move(
+                                        state, &id, target, tx,
+                                    );
+                                }
+                            }
+                            clear_connection_drag(state);
+                        }
                     });
-                let mut row_content = col().w_full().child(profile_row);
-                if state.profile_action_menu_profile_id.as_deref() == Some(id.as_str()) {
-                    row_content = row_content.child(profile_actions_host::menu(&id, kit).ml(18.0));
-                }
-                rows.push(row_content.w_full());
+                rows.push(col().w_full().child(profile_row).w_full());
             }
-            groups.push(
-                col()
-                    .key(format!("connection-group-{}", group.name))
-                    .w_full()
-                    .gap(2.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .h(24.0)
-                            .px(8.0)
-                            .center_y()
-                            .gap(5.0)
-                            .child(
-                                text(group.name)
-                                    .font(kit.ty.text_xsmall_medium)
-                                    .color(kit.c.text_muted),
-                            )
-                            .child(
-                                text(format!("{}", rows.len()))
-                                    .font(kit.ty.text_xsmall_medium)
-                                    .color(kit.c.text_faint),
-                            ),
-                    )
-                    .children(rows),
-            );
+            rendered_groups.push(group_column.children(rows));
         }
         content = content.child(
             col()
@@ -455,7 +799,7 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
                         .focus_group()
                         .w_full()
                         .gap(8.0)
-                        .children(groups),
+                        .children(rendered_groups),
                 ),
         );
     }
@@ -465,7 +809,6 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
         .as_deref()
         .and_then(|id| state.profiles.iter().find(|profile| profile.id == id))
         .map(|profile| {
-            let access = access_mode_label(profile.access_mode);
             // Dedicated connection health, never derived from the shared
             // `error`/`loading` flags: a copy or query failure must not turn a
             // healthy connection red, nor must an idle app look connected.
@@ -488,7 +831,11 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
                         .min_w(0.0),
                 )
                 .child(spacer())
-                .child(text(access).font(kit.ty.small).color(kit.c.text_faint))
+                .child(crate::overview::access_mode_badge(
+                    profile.access_mode,
+                    kit,
+                    "connection-access-mode",
+                ))
                 .child(
                     row()
                         .key("connection-status-badge")
@@ -549,14 +896,15 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
         .on_press(show_settings);
     let mut sidebar = col()
         .key("connection-sidebar")
-        .w(260.0)
+        .w_full()
+        .min_w(0.0)
         .h_full()
         .fill(if kit.dark {
             color("#191919")
         } else {
             color("#ececec")
         })
-        .child(header.padding(12.0).pt(18.0).pb(12.0))
+        .child(header.padding(8.0).pt(18.0).pb(12.0))
         .child(content.padding(8.0).min_w(0.0));
     if let Some(status_footer) = status_footer {
         sidebar = sidebar.child(status_footer.padding(8.0).min_w(0.0));
@@ -567,11 +915,28 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
     if let Some(status) = action_status {
         sidebar = sidebar.child(status.px(8.0).py(4.0).wrap());
     }
-    sidebar.child(
+    let sidebar = sidebar.child(
         kit.interactive(settings)
             .padding(8.0)
             .border(1.0, kit.c.border_muted),
-    )
+    );
+    if let (Some(point), Some(profile_id)) = (
+        state.connection_drag_point,
+        state.connection_drag_profile_id.as_deref(),
+    ) {
+        if let Some(profile) = state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+        {
+            layer.push(connection_drag_ghost(point, &profile.name, kit));
+        }
+    }
+    if let Some(profile_id) = state.profile_action_menu_profile_id.as_deref() {
+        let point = state.profile_action_menu_point.unwrap_or([12.0, 160.0]);
+        profile_actions_host::menu(profile_id, point, kit, layer);
+    }
+    sidebar
 }
 
 pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
@@ -739,9 +1104,7 @@ pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
                         kit,
                         colors,
                     )
-                    .grow(1.0)
-                    .min_w(255.0)
-                    .max_w(390.0),
+                    .min_w(0.0),
                 );
             }
             recent_content = recent_content.child(cards);
@@ -792,13 +1155,7 @@ pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
         .flex_wrap()
         .center_y()
         .child(choose_database)
-        .child(add_connection)
-        .child(spacer().grow(1.0))
-        .child(
-            text("Double-click a tile to open a fresh table view")
-                .font(kit.ty.small)
-                .color(colors.muted),
-        );
+        .child(add_connection);
     body = body.child(footer);
     body.w_full()
         .h_full()
@@ -828,18 +1185,8 @@ fn destination_card(
     kit: &Kit,
     colors: StartColors,
 ) -> El {
-    let profile_group = profile
-        .folder
-        .as_deref()
-        .map(str::trim)
-        .filter(|folder| !folder.is_empty())
-        .unwrap_or("Connection");
     let read_only = profile.access_mode == ProfileAccessMode::ReadOnly;
-    let badge_color = if read_only {
-        colors.warning
-    } else {
-        colors.accent
-    };
+    let badge_color = crate::theme::access_mode_tone(profile.access_mode, kit);
     let access = if read_only { "Read only" } else { "Read/write" };
     let label = format!(
         "{}, {}, {}",
@@ -847,12 +1194,13 @@ fn destination_card(
     );
     let saved_for_mouse = destination.clone();
     let saved_for_key = destination.clone();
+    let menu_profile_id = profile.id.clone();
     col()
         .key(format!("quick-connect-card-{index}"))
         .w_full()
-        .min_h(190.0)
-        .gap(22.0)
-        .padding(16.0)
+        .h(120.0)
+        .gap(8.0)
+        .padding(12.0)
         .radius(12.0)
         .fill(colors.raised)
         .border(1.0, colors.border)
@@ -863,10 +1211,13 @@ fn destination_card(
         .role("button")
         .label(label)
         .help(quick_connect_help(destination))
-        .on_double_press_tx(move |state: &mut State, _| {
+        .on_press(move |state: &mut State| {
             if state.quick_connect_pending.is_none() {
                 crate::open_quick_connect(state, saved_for_mouse.clone());
             }
+        })
+        .on_secondary_press(move |state: &mut State, point, _| {
+            profile_actions_host::toggle_menu(state, menu_profile_id.clone(), [point.x, point.y]);
         })
         .focusable(true)
         .on_key(move |state: &mut State, event, _| {
@@ -883,34 +1234,44 @@ fn destination_card(
         .child(
             row()
                 .w_full()
-                .gap(10.0)
+                .gap(8.0)
                 .center_y()
                 .child(
                     row()
-                        .w(42.0)
-                        .h(42.0)
+                        .w(30.0)
+                        .h(30.0)
                         .center()
-                        .radius(10.0)
+                        .radius(8.0)
                         .fill(colors.accent_wash)
                         .child(
-                            icon(&rune_theme_opencode::icons::MONITOR, 19.0).color(colors.accent),
+                            icon(&rune_theme_opencode::icons::SERVER, 16.0).color(colors.accent),
                         ),
                 )
                 .child(
                     col()
-                        .gap(3.0)
+                        .gap(2.0)
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(text(profile_group).font(kit.ty.small).color(colors.muted))
                         .child(
                             text(profile.name.clone())
+                                .key(format!("quick-connect-card-{index}-name"))
                                 .font(kit.ty.ui_medium)
                                 .color(colors.text)
-                                .truncate_middle(),
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(
+                            text(profile.host.clone())
+                                .key(format!("quick-connect-card-{index}-host"))
+                                .font(kit.ty.small)
+                                .color(colors.muted)
+                                .min_w(0.0)
+                                .truncate(),
                         ),
                 )
                 .child(
                     text(access)
+                        .key(format!("quick-connect-card-{index}-access"))
                         .font(kit.ty.small)
                         .color(badge_color)
                         .px(7.0)
@@ -920,33 +1281,21 @@ fn destination_card(
                 ),
         )
         .child(
-            col()
-                .gap(7.0)
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(icon(&rune_theme_opencode::icons::CUBE, 13.0).color(colors.muted))
                 .child(
-                    row()
-                        .gap(7.0)
-                        .center_y()
-                        .child(icon(&rune_theme_opencode::icons::CUBE, 14.0).color(colors.accent))
-                        .child(
-                            text(destination.database_name.clone())
-                                .font(kit.ty.ui_medium)
-                                .color(colors.text)
-                                .truncate_middle(),
-                        ),
-                )
-                .child(
-                    row()
-                        .gap(7.0)
-                        .center_y()
-                        .child(
-                            icon(&rune_theme_opencode::icons::GRID_PLUS, 14.0).color(colors.muted),
-                        )
-                        .child(
-                            text(destination.table_name.clone())
-                                .font(kit.ty.small)
-                                .color(colors.muted)
-                                .truncate_middle(),
-                        ),
+                    text(format!(
+                        "Last used: {} · {}",
+                        destination.database_name, destination.table_name
+                    ))
+                    .key(format!("quick-connect-card-{index}-last-used"))
+                    .font(kit.ty.small)
+                    .color(colors.muted)
+                    .min_w(0.0)
+                    .truncate(),
                 ),
         )
 }
@@ -955,16 +1304,9 @@ fn destination_card(
 /// database and table names from the saved record in the tooltip.
 fn quick_connect_help(destination: &RecentQuickConnectRecord) -> String {
     format!(
-        "Double-click to open {}.{} with fresh browse controls",
+        "Open {}.{} with fresh browse controls",
         destination.database_name, destination.table_name
     )
-}
-
-fn access_mode_label(mode: ProfileAccessMode) -> &'static str {
-    match mode {
-        ProfileAccessMode::ReadOnly => "Read only",
-        ProfileAccessMode::ReadWrite => "Read/write",
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1012,7 +1354,7 @@ impl StartColors {
 mod tests {
     use super::*;
     use my_dbms_ffi::{ProfileEngine, ProfileTlsMode};
-    use rune::{Env, Runtime};
+    use rune::{Env, KeyEvent, Runtime};
 
     fn profile(id: &str, name: &str, folder: Option<&str>) -> ConnectionProfileRecord {
         ConnectionProfileRecord {
@@ -1071,6 +1413,32 @@ mod tests {
     }
 
     #[test]
+    fn header_import_and_add_actions_share_one_optical_row() {
+        for size in SIZES {
+            let runtime = mounted(size);
+            let import = rect_of(&runtime, "connection-import");
+            let add = rect_of(&runtime, "connection-add");
+            assert_eq!(import[1], add[1], "header actions start on one line");
+            assert_eq!(import[3], add[3], "header actions share one height");
+            let icons = runtime
+                .elements()
+                .into_iter()
+                .filter(|element| {
+                    element.role == "icon"
+                        && element.rect[0] >= import[0]
+                        && element.rect[0] < add[0] + add[2]
+                        && element.rect[1] >= import[1]
+                        && element.rect[1] < import[1] + import[3]
+                })
+                .map(|element| element.rect)
+                .collect::<Vec<_>>();
+            assert_eq!(icons.len(), 2, "both header glyphs are mounted");
+            assert_eq!(icons[0][1], icons[1][1], "glyph boxes share one center");
+            assert_eq!(icons[0][3], icons[1][3]);
+        }
+    }
+
+    #[test]
     fn recent_card_hover_is_distinct_from_resting_and_pressed_states() {
         for dark in [false, true] {
             let kit = rune_theme_opencode::kit(dark);
@@ -1115,7 +1483,7 @@ mod tests {
         };
         assert_eq!(
             quick_connect_help(&destination),
-            "Double-click to open tenant_07.audit_log with fresh browse controls"
+            "Open tenant_07.audit_log with fresh browse controls"
         );
     }
 
@@ -1255,6 +1623,320 @@ mod tests {
                     "catalog row paints below viewport at {width}x{height}: {last_row:?} {scroll:?}"
                 );
             }
+        }
+    }
+
+    const SIZES: [(f32, f32); 2] = [(900.0, 620.0), (1280.0, 800.0)];
+
+    fn mounted(size: (f32, f32)) -> Runtime<State> {
+        let mut state = fixture_state();
+        state.profile = Some("fixture-profile-01".into());
+        let mut runtime = Runtime::new(state, crate::view, size, Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.frame(0.0);
+        runtime.frame(0.0);
+        runtime
+    }
+
+    fn rect_of(runtime: &Runtime<State>, key: &str) -> [f32; 4] {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("mounted element {key}"))
+            .rect
+    }
+
+    fn fill_of(runtime: &Runtime<State>, key: &str) -> Color {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("mounted element {key}"))
+            .fill
+    }
+
+    fn opacity_of(runtime: &Runtime<State>, key: &str) -> f32 {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("mounted element {key}"))
+            .opacity
+    }
+
+    fn center(rect: [f32; 4]) -> (f32, f32) {
+        (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0)
+    }
+
+    fn secondary_click(runtime: &mut Runtime<State>, key: &str) {
+        let point = center(rect_of(runtime, key));
+        runtime.secondary_down(point.0, point.1);
+        runtime.secondary_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+    }
+
+    fn primary_click(runtime: &mut Runtime<State>, key: &str) {
+        let point = center(rect_of(runtime, key));
+        runtime.pointer_move(point.0, point.1);
+        runtime.frame(0.1);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+    }
+
+    fn start_drag(runtime: &mut Runtime<State>, from_key: &str, to: (f32, f32)) {
+        let start = center(rect_of(runtime, from_key));
+        runtime.pointer_move(start.0, start.1);
+        runtime.pointer_down(start.0, start.1);
+        runtime.pointer_move(to.0, to.1);
+        runtime.frame(0.05);
+    }
+
+    #[test]
+    fn color_inheritance_prefers_own_tag_then_folder_then_none() {
+        let tagged = profile("own", "Own", Some("Staging"));
+        let inherited = profile("inherited", "Inherited", Some("Staging"));
+        let root = profile("root", "Root", None);
+        let mut tags = HashMap::new();
+        tags.insert("own".to_owned(), "red".to_owned());
+        let mut folders = HashMap::new();
+        folders.insert("Staging".to_owned(), "blue".to_owned());
+        folders.insert(ROOT_GROUP.to_owned(), "green".to_owned());
+        assert_eq!(
+            connection_display_color(&tagged, &tags, &folders),
+            Some("red")
+        );
+        assert_eq!(
+            connection_display_color(&inherited, &tags, &folders),
+            Some("blue")
+        );
+        assert_eq!(
+            connection_display_color(&root, &tags, &folders),
+            Some("green")
+        );
+        tags.remove("own");
+        assert_eq!(
+            connection_display_color(&tagged, &tags, &folders),
+            Some("blue"),
+            "clearing the own tag inherits the folder color"
+        );
+        folders.remove("Staging");
+        assert_eq!(connection_display_color(&tagged, &tags, &folders), None);
+        folders.remove(ROOT_GROUP);
+        assert_eq!(connection_display_color(&root, &tags, &folders), None);
+    }
+
+    #[test]
+    fn folder_color_json_round_trip_and_malformed_payload_degrades() {
+        let mut colors = HashMap::new();
+        colors.insert("Staging".to_owned(), "blue".to_owned());
+        colors.insert(ROOT_GROUP.to_owned(), "green".to_owned());
+        let json = encode_folder_colors(&colors);
+        assert_eq!(decode_folder_colors(Some(&json)), colors);
+        assert!(decode_folder_colors(None).is_empty());
+        assert!(decode_folder_colors(Some("not-json")).is_empty());
+        assert!(decode_folder_colors(Some("[1,2]")).is_empty());
+        let partial = decode_folder_colors(Some(r#"{"A":"red","B":7,"C":null}"#));
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial.get("A").map(String::as_str), Some("red"));
+    }
+
+    #[test]
+    fn folder_and_connection_colors_resolve_at_both_sizes() {
+        for size in SIZES {
+            let mut state = fixture_state();
+            state
+                .folder_colors
+                .insert("Staging".to_owned(), "purple".to_owned());
+            state
+                .color_tags
+                .insert("fixture-profile-07".to_owned(), "red".to_owned());
+            let mut runtime = Runtime::new(state, crate::view, size, Env::new(true, 1.0));
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            let fill = |key: &str| {
+                elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("mounted element {key}"))
+                    .fill
+            };
+            assert_eq!(
+                {
+                    let header = fill("connection-group-header-Staging");
+                    (header.r, header.g, header.b)
+                },
+                {
+                    let tint = color("#8E4EC6");
+                    (tint.r, tint.g, tint.b)
+                }
+            );
+            // Connection rows carry the color as a full-row wash, never a dot.
+            for (key, hex) in [
+                ("connection-profile-fixture-profile-05", "#8E4EC6"),
+                ("connection-profile-fixture-profile-07", "#E5484D"),
+            ] {
+                let wash = fill(key);
+                let tint = color(hex);
+                assert_eq!((wash.r, wash.g, wash.b), (tint.r, tint.g, tint.b));
+                assert!(wash.a > 0.0 && wash.a <= 0.14, "{key}: {wash:?}");
+            }
+            assert_eq!(
+                fill("connection-profile-fixture-profile-01"),
+                Color::TRANSPARENT
+            );
+            assert_eq!(
+                fill("connection-group-header-Connections"),
+                Color::TRANSPARENT
+            );
+        }
+    }
+
+    #[test]
+    fn folder_color_menu_sets_and_clears_at_both_sizes() {
+        for size in SIZES {
+            let mut runtime = mounted(size);
+            secondary_click(&mut runtime, "connection-group-header-Connections");
+            assert_eq!(runtime.state.folder_color_menu.as_deref(), Some(ROOT_GROUP));
+            assert!(runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("folder-color-menu-Connections")));
+            primary_click(&mut runtime, "folder-color-option-Connections-5");
+            assert_eq!(
+                runtime
+                    .state
+                    .folder_colors
+                    .get(ROOT_GROUP)
+                    .map(String::as_str),
+                Some("blue")
+            );
+            assert_eq!(runtime.state.folder_color_menu, None);
+            runtime.frame(1.0);
+            runtime.frame(1.0);
+            assert!(!runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("folder-color-menu-Connections")));
+            secondary_click(&mut runtime, "connection-group-header-Connections");
+            primary_click(&mut runtime, "folder-color-option-Connections-0");
+            assert_eq!(runtime.state.folder_colors.get(ROOT_GROUP), None);
+        }
+    }
+
+    #[test]
+    fn drag_into_folder_and_back_to_root_at_both_sizes() {
+        for size in SIZES {
+            crate::profile_actions_host::clear_move_requests();
+            let mut runtime = mounted(size);
+            let header_fill_before = fill_of(&runtime, "connection-group-header-Staging");
+            let target = center(rect_of(&runtime, "connection-group-header-Staging"));
+            start_drag(
+                &mut runtime,
+                "connection-profile-fixture-profile-01",
+                target,
+            );
+            assert_eq!(
+                runtime.state.connection_drag_profile_id.as_deref(),
+                Some("fixture-profile-01")
+            );
+            assert_eq!(
+                runtime.state.connection_drop_target,
+                Some(Some("Staging".to_owned()))
+            );
+            assert_ne!(
+                fill_of(&runtime, "connection-group-header-Staging"),
+                header_fill_before,
+                "the hovered folder must show visible feedback"
+            );
+            assert!(
+                opacity_of(&runtime, "connection-profile-fixture-profile-01") < 1.0,
+                "the dragged row must dim while it is in flight"
+            );
+            let ghost = rect_of(&runtime, "connection-drag-ghost");
+            let root = rect_of(&runtime, "kit-root");
+            let point = runtime.state.connection_drag_point.expect("drag point");
+            assert_eq!(ghost[0], point[0] + 14.0);
+            assert_eq!(ghost[1], root[1] + point[1] + 6.0);
+            runtime.pointer_up(target.0, target.1);
+            runtime.frame(0.1);
+            assert_eq!(runtime.state.connection_drag_profile_id, None);
+            assert_eq!(runtime.state.connection_drop_target, None);
+            assert_eq!(runtime.state.connection_drag_point, None);
+            assert!(!runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some("connection-drag-ghost") && !element.exiting
+            }));
+            assert_eq!(
+                crate::profile_actions_host::move_requests(),
+                vec![("fixture-profile-01".to_owned(), Some("Staging".to_owned()))]
+            );
+
+            crate::profile_actions_host::clear_move_requests();
+            let root = center(rect_of(&runtime, "connection-group-header-Connections"));
+            start_drag(&mut runtime, "connection-profile-fixture-profile-05", root);
+            runtime.pointer_up(root.0, root.1);
+            runtime.frame(0.1);
+            assert_eq!(
+                crate::profile_actions_host::move_requests(),
+                vec![("fixture-profile-05".to_owned(), None)]
+            );
+        }
+    }
+
+    #[test]
+    fn root_header_accepts_a_drop_when_every_connection_is_in_a_folder() {
+        for size in SIZES {
+            crate::profile_actions_host::clear_move_requests();
+            let mut state = fixture_state();
+            for profile in &mut state.profiles {
+                profile.folder = Some("Only folder".into());
+            }
+            state.profile = Some("fixture-profile-01".into());
+            let mut runtime = Runtime::new(state, crate::view, size, Env::new(true, 1.0));
+            for _ in 0..3 {
+                runtime.frame(0.0);
+            }
+            assert!(!runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("connection-group-Connections")));
+            let target = center(rect_of(&runtime, "connection-root-drop"));
+            start_drag(
+                &mut runtime,
+                "connection-profile-fixture-profile-01",
+                target,
+            );
+            runtime.pointer_up(target.0, target.1);
+            runtime.frame(0.1);
+            assert_eq!(
+                crate::profile_actions_host::move_requests(),
+                vec![("fixture-profile-01".to_owned(), None)]
+            );
+        }
+    }
+
+    #[test]
+    fn escape_and_cancelled_drag_clear_state_without_moving() {
+        for size in SIZES {
+            crate::profile_actions_host::clear_move_requests();
+            let mut runtime = mounted(size);
+            let target = center(rect_of(&runtime, "connection-group-header-Staging"));
+            start_drag(
+                &mut runtime,
+                "connection-profile-fixture-profile-01",
+                target,
+            );
+            assert!(runtime.state.connection_drag_profile_id.is_some());
+            runtime.key(KeyEvent {
+                key: Key::Escape,
+                mods: Default::default(),
+            });
+            runtime.pointer_up(target.0, target.1);
+            runtime.frame(0.2);
+            assert_eq!(runtime.state.connection_drag_profile_id, None);
+            assert_eq!(runtime.state.connection_drop_target, None);
+            assert!(crate::profile_actions_host::move_requests().is_empty());
         }
     }
 }

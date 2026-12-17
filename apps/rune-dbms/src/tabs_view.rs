@@ -8,7 +8,7 @@ use rune::{
     col, icon, row, text, Color, Cursor, Cx, Drag, Edge, El, Key, KeyEvent, Phase, Spring,
     SpringPair, TextStyle, Transition, Tx,
 };
-use rune_kit::{Kit, Menu, MenuItem};
+use rune_kit::{IconButton, IconButtonVariant, Kit, Menu, MenuItem};
 
 pub const MAX_VISIBLE_TABS: usize = 8;
 const TAB_MIN_WIDTH: f32 = 84.0;
@@ -50,8 +50,12 @@ pub struct TabPresentation {
     pub id: String,
     pub title: String,
     pub can_duplicate: bool,
-    /// Stored color-token for the profile behind this tab, when one exists.
+    /// Display color-token for the profile behind this tab (its own tag, else
+    /// its folder's color), when one exists.
     pub color_token: Option<String>,
+    /// Database appended to the compact label when another open tab shows the
+    /// same table name, so two "orders" tabs stay distinguishable.
+    pub database_label: Option<String>,
 }
 
 impl TabPresentation {
@@ -61,11 +65,17 @@ impl TabPresentation {
             title: title.into(),
             can_duplicate,
             color_token: None,
+            database_label: None,
         }
     }
 
     pub fn with_color_token(mut self, token: Option<String>) -> Self {
         self.color_token = token;
+        self
+    }
+
+    pub fn with_database_label(mut self, database: Option<String>) -> Self {
+        self.database_label = database;
         self
     }
 
@@ -149,42 +159,43 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
     for item in items.iter().take(MAX_VISIBLE_TABS) {
         let id = item.id.clone();
         let active = id == active_id;
+        // The connection's color owns the tab's accent when it has one; a tab
+        // without a connection color keeps the shell's accent.
+        let tag_color = item
+            .color_token
+            .as_deref()
+            .and_then(crate::profile_editor::color_tag)
+            .and_then(crate::theme::try_color);
+        let tab_accent = tag_color.map_or(accent, |tag| TabsViewAccent {
+            color: tag,
+            wash: kit.alpha(tag, 0.15),
+        });
         let (label, tooltip) = item.label();
-        let label = label.to_owned();
+        let label = match item.database_label.as_deref() {
+            Some(database) => format!("{label} · {database}"),
+            None => label.to_owned(),
+        };
         let help = tooltip.map(str::to_owned).unwrap_or_else(|| label.clone());
         let close_visible =
             active || host.tabs_view_state().hovered_tab_id.as_deref() == Some(&item.id);
         let context_id = item.id.clone();
         let close = if close_visible {
-            row()
-                .key(format!("context-tab-close-{id}"))
-                .size(14.0, 14.0)
-                .center_y()
-                .items_center()
-                .radius(7.0)
-                .hover(kit.c.hover)
-                .cursor(Cursor::Pointer)
-                .role("button")
-                .focusable(true)
-                .on_key(handle_key::<H>)
+            IconButton::new(&rune_theme_opencode::icons::CLOSE)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Mini)
                 .label(format!("Close {label}"))
                 .help(format!("Close {label}"))
-                .on_press_tx(move |host: &mut H, _: &mut Tx| host.tabs_view_close(&id))
-                .child(
-                    text("×")
-                        .font(TextStyle::new(12.0, 600.0))
-                        .color(kit.c.text_muted),
-                )
+                .on_press_tx({
+                    let id = id.clone();
+                    move |host: &mut H, _: &mut Tx| host.tabs_view_close(&id)
+                })
+                .build(kit)
+                .key(format!("context-tab-close-{id}"))
         } else {
             row()
                 .key(format!("context-tab-close-{id}"))
-                .size(14.0, 14.0)
+                .size(16.0, 16.0)
                 .a11y_hidden()
-                .child(
-                    text("×")
-                        .font(TextStyle::new(12.0, 600.0))
-                        .color(Color::TRANSPARENT),
-                )
         };
 
         let tab_id = item.id.clone();
@@ -197,7 +208,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
             .shrink()
             .radius(kit.radius.sm)
             .fill(if active {
-                accent.wash
+                tab_accent.wash
             } else {
                 rune::Color::TRANSPARENT
             })
@@ -262,6 +273,19 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
         if drop_target_id.as_deref() == Some(item.id.as_str()) {
             tab = tab.border(1.5, accent.color);
         }
+        // A 2 px cap in the connection's colour sits over the tab's top edge
+        // without taking layout space from the body or the active rule.
+        if let Some(color) = tag_color {
+            tab = tab.child(
+                row()
+                    .key(format!("context-tab-color-cap-{}", item.id))
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h(2.0)
+                    .radius(1.0)
+                    .fill(color),
+            );
+        }
         let body = row()
             .key(format!("context-tab-body-{}", item.id))
             .h(TAB_HEIGHT - 2.0)
@@ -270,7 +294,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
             .px(8.0)
             .child(
                 icon(&rune_theme_opencode::icons::OUTLINE_PAIR, 12.0).color(if active {
-                    accent.color
+                    tab_accent.color
                 } else {
                     kit.c.icon_muted
                 }),
@@ -289,18 +313,13 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
             .mx(8.0)
             .radius(1.0)
             .fill(if active {
-                accent.color
+                tab_accent.color
             } else {
                 Color::TRANSPARENT
             });
         // F-093: a short tag-colored leading segment on the existing 2px rule.
         // Untagged tabs keep the mark exactly as before and no geometry moves.
-        let active_mark = match item
-            .color_token
-            .as_deref()
-            .and_then(crate::profile_editor::color_tag_hex)
-            .and_then(|hex| rune::color::hex(hex))
-        {
+        let active_mark = match tag_color {
             Some(tag_color) => row()
                 .key(format!("context-tab-tag-mark-{}", item.id))
                 .label(format!(
@@ -321,7 +340,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
                         .fill(tag_color),
                 )
                 .child(row().grow(1.0).h(2.0).fill(if active {
-                    accent.color
+                    tab_accent.color
                 } else {
                     Color::TRANSPARENT
                 })),
@@ -339,7 +358,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
     let add_enabled = host.tabs_view_can_add() && count < MAX_VISIBLE_TABS;
     let add = row()
         .key("add-context-tab")
-        .size(28.0, TAB_HEIGHT)
+        .size(crate::theme::size::control_sm, TAB_HEIGHT)
         .center_y()
         .items_center()
         .radius(kit.radius.sm)
@@ -378,6 +397,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
         .h(TAB_HEIGHT + 8.0)
         .min_w(0.0)
         .items_center()
+        .fill(crate::theme::surface::chrome(kit))
         .role("tablist")
         .label("Context tabs")
         .focusable(true)
@@ -643,7 +663,18 @@ mod tests {
                 .iter()
                 .find(|element| element.key.as_deref() == Some("context-tab-tag-dot-one"))
                 .expect("tagged tab shows a color segment");
-            assert_eq!(mark.fill, rune::color::hex("#E5484D").unwrap());
+            assert_eq!(mark.fill, crate::theme::color("#E5484D"));
+            let tagged_tab_fill = decorated_elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some("context-tab-one"))
+                .expect("tagged tab")
+                .fill;
+            let red = crate::theme::color("#E5484D");
+            assert_eq!(
+                (tagged_tab_fill.r, tagged_tab_fill.g, tagged_tab_fill.b),
+                (red.r, red.g, red.b),
+                "the active tab wash follows the connection color"
+            );
             let plain_tab = plain
                 .elements()
                 .into_iter()
@@ -1085,9 +1116,10 @@ mod tests {
                 || Host {
                     items: vec![
                         TabPresentation::new("one", "Local · tenant › customers", true),
-                        TabPresentation::new("two", "Local · tenant › orders", true),
+                        TabPresentation::new("two", "Prod · tenant › email_audit", true)
+                            .with_color_token(Some("purple".into())),
                     ],
-                    active: "one".into(),
+                    active: "two".into(),
                     add_ok: true,
                     ..Host::default()
                 },

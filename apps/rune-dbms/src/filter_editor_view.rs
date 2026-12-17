@@ -4,11 +4,15 @@
 use super::filter_editor::{
     available_operators, FilterEditorEffect, FilterEditorModel, FilterOperator,
 };
+use crate::theme;
 use my_dbms_ffi::TableColumnRecord;
 use rune::{
     col, el, row, spacer, text, Cx, El, Key, KeyEvent, LoopSpec, ScrollSpec, TextStyle, Tx,
 };
-use rune_kit::{Button, ButtonVariant, Checkbox, Kit, Select, SelectAppearance, TextInput};
+use rune_kit::{
+    Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Keybind, Kit,
+    Select, SelectAppearance, TextInput,
+};
 
 /// The column select never gets narrower than this, nor than its longest option.
 const COLUMN_SELECT_MIN_WIDTH: f32 = 150.0;
@@ -38,6 +42,7 @@ pub fn apply_filter_draft<H: FilterEditorHost>(h: &mut H) {
             .all(|row| row.operator.requires_value() && row.displayed_value().trim().is_empty());
     if every_enabled_value_cleared {
         h.filter_editor_mut().mark_applied(Vec::new());
+        h.set_filter_editor_expanded(false);
         h.filter_editor_effect(FilterEditorEffect::Apply(Vec::new()));
         return;
     }
@@ -48,6 +53,7 @@ pub fn apply_filter_draft<H: FilterEditorHost>(h: &mut H) {
     match prepared {
         Ok(filters) => {
             h.filter_editor_mut().mark_applied(filters.clone());
+            h.set_filter_editor_expanded(false);
             h.filter_editor_effect(FilterEditorEffect::Apply(filters));
         }
         Err(error) => {
@@ -122,6 +128,11 @@ fn value_shortcut<H: FilterEditorHost>(
     tx: &mut Tx,
 ) -> bool {
     let mods = event.mods;
+    if event.key == Key::Escape && mods == Default::default() {
+        h.set_filter_editor_expanded(false);
+        tx.blur();
+        return true;
+    }
     if operator_focus_chord(event) {
         if !tx.key_repeat() {
             // Reuse Rune's focus traversal. "To" passes the "From" input first.
@@ -152,6 +163,12 @@ pub trait FilterEditorHost: 'static {
     fn filter_editor(&self) -> &FilterEditorModel;
     fn filter_editor_mut(&mut self) -> &mut FilterEditorModel;
     fn filter_columns(&self) -> Vec<TableColumnRecord>;
+    /// Whether the full editor is mounted. The host owns this UI-only flag;
+    /// the default keeps a plain host showing the editor as before.
+    fn filter_editor_expanded(&self) -> bool {
+        true
+    }
+    fn set_filter_editor_expanded(&mut self, _expanded: bool) {}
     /// Whether a filter is currently applied. Only an applied filter whose
     /// value was emptied means "clear"; a brand-new empty row reports the
     /// validation error instead.
@@ -178,12 +195,115 @@ pub trait FilterEditorHost: 'static {
     }
 }
 
+fn expand_editor<H: FilterEditorHost>(h: &mut H) {
+    h.set_filter_editor_expanded(true);
+    h.filter_editor_mut().focus_selected_row();
+}
+
+fn remove_applied_chip<H: FilterEditorHost>(h: &mut H, index: usize) {
+    let columns = h.filter_columns().to_vec();
+    if h.filter_editor_mut()
+        .remove_applied(index, &columns)
+        .is_none()
+    {
+        return;
+    }
+    let remaining = h.filter_editor().applied.clone();
+    h.filter_editor_effect(FilterEditorEffect::Apply(remaining));
+}
+
+pub(crate) fn clear_applied_filters<H: FilterEditorHost>(h: &mut H) {
+    let columns = h.filter_columns().to_vec();
+    {
+        let m = h.filter_editor_mut();
+        m.applied.clear();
+        m.reset_default(&columns);
+    }
+    h.filter_editor_effect(FilterEditorEffect::Clear);
+}
+
+/// The resting filter surface: one compact row with the editor opener, one
+/// chip per applied filter, and a bulk clear. The full editor mounts only when
+/// the host says it is expanded, so an unfiltered table keeps a 30 px band.
+fn chip_bar<H: FilterEditorHost>(host: &H, kit: &Kit) -> El {
+    let m = host.filter_editor();
+    let count = m.applied.len();
+    let mut bar = row()
+        .w_full()
+        .center_y()
+        .gap(theme::size::gap_xs)
+        .px(6.0)
+        .child(
+            Button::new("+ Filter")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .help("Add or edit filters (/)")
+                .on_press(|h: &mut H| expand_editor(h))
+                .build(kit)
+                .key("filter-add"),
+        )
+        .child(Keybind::new(&["/"]).build(kit).key("filter-add-keybind"));
+    for chip in m.applied_chips() {
+        let index = chip.index;
+        bar = bar.child(
+            row()
+                .key(format!("filter-chip-{index}"))
+                .center_y()
+                .gap(2.0)
+                .h(22.0)
+                .radius(4.0)
+                .px(4.0)
+                .fill(theme::surface::raised(kit))
+                .opacity(if chip.enabled { 1.0 } else { 0.5 })
+                .child(
+                    Button::new(chip.label)
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .help("Edit filters")
+                        .on_press(|h: &mut H| expand_editor(h))
+                        .build(kit)
+                        .key(format!("filter-chip-label-{index}")),
+                )
+                .child(
+                    IconButton::new(&rune_theme_opencode::icons::CLOSE)
+                        .variant(IconButtonVariant::Ghost)
+                        .label("Remove filter")
+                        .help("Remove this filter")
+                        .on_press(move |h: &mut H| remove_applied_chip(h, index))
+                        .build(kit)
+                        .key(format!("filter-chip-remove-{index}")),
+                ),
+        );
+    }
+    if count > 0 {
+        bar = bar.child(
+            Button::new("Clear all")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Remove every filter")
+                .on_press(|h: &mut H| clear_applied_filters(h))
+                .build(kit)
+                .key("filter-clear-all"),
+        );
+    }
+    col()
+        .key("filter-chip-scroll")
+        .w_full()
+        .h(theme::size::filter_bar)
+        .scroll_x()
+        .scroll_edge_fade(12.0)
+        .child(bar)
+}
+
 pub fn view<H: FilterEditorHost>(
     host: &H,
     cx: &mut Cx<H>,
     kit: &Kit,
     overlays: &mut Vec<El>,
 ) -> El {
+    if !host.filter_editor_expanded() {
+        return chip_bar(host, kit);
+    }
     let m = host.filter_editor();
     let columns = host.filter_columns();
     let popup_max_width = cx
@@ -197,6 +317,12 @@ pub fn view<H: FilterEditorHost>(
     checkbox_kit.c.std_border = c.text_accent;
     checkbox_kit.c.std_icon = c.text_accent;
     let all_enabled = !m.rows.is_empty() && m.rows.iter().all(|r| r.enabled);
+    let enabled_count = m.rows.iter().filter(|r| r.enabled).count();
+    let draft_matches_applied = m
+        .prepare(&columns, |column, value| {
+            host.convert_filter_value(column, value)
+        })
+        .is_ok_and(|filters| filters == m.applied);
     let mut header = row()
         .w_full()
         .center_y()
@@ -204,20 +330,19 @@ pub fn view<H: FilterEditorHost>(
         .child(text("Filters"))
         .child(text("All enabled rows use AND").color(c.text_muted))
         .child(spacer().grow(1.0));
+    let any_enabled = m.rows.iter().any(|r| r.enabled);
     header = header.child(
-        Button::new(if all_enabled {
-            "Uncheck all"
-        } else {
-            "Check all"
-        })
-        .variant(ButtonVariant::Neutral)
-        .disabled(m.rows.is_empty())
-        .on_press(|h: &mut H| {
-            let enabled = !h.filter_editor().rows.iter().all(|r| r.enabled);
-            h.filter_editor_mut().set_all_enabled(enabled);
-        })
-        .build(kit)
-        .key("filter-editor-toggle-all"),
+        Checkbox::new(all_enabled)
+            .label("Enable all filters")
+            .hide_label()
+            .indeterminate(any_enabled && !all_enabled)
+            .disabled(m.rows.is_empty())
+            .on_toggle(|h: &mut H| {
+                let enabled = !h.filter_editor().rows.iter().all(|r| r.enabled);
+                h.filter_editor_mut().set_all_enabled(enabled);
+            })
+            .build(&checkbox_kit)
+            .key("filter-editor-toggle-all"),
     );
     header = header.child(
         Button::new("Add filter")
@@ -234,24 +359,21 @@ pub fn view<H: FilterEditorHost>(
     header = header.child(
         Button::new("Clear filters")
             .variant(ButtonVariant::Neutral)
-            .on_press(|h: &mut H| {
-                let cols = h.filter_columns().to_vec();
-                {
-                    let m = h.filter_editor_mut();
-                    m.applied.clear();
-                    m.reset_default(&cols);
-                }
-                h.filter_editor_effect(FilterEditorEffect::Clear);
-            })
+            .on_press(|h: &mut H| clear_applied_filters(h))
             .build(kit)
             .key("filter-editor-clear"),
     );
     header = header.child(
-        Button::new("Apply filters")
-            .variant(ButtonVariant::Submit)
-            .on_press(|h: &mut H| apply_filter_draft(h))
-            .build(kit)
-            .key("filter-editor-apply"),
+        Button::new(if draft_matches_applied {
+            "Apply".to_owned()
+        } else {
+            format!("Apply ({enabled_count})")
+        })
+        .variant(ButtonVariant::Submit)
+        .disabled(draft_matches_applied)
+        .on_press(|h: &mut H| apply_filter_draft(h))
+        .build(kit)
+        .key("filter-editor-apply"),
     );
 
     let header = col()
@@ -487,8 +609,9 @@ pub fn view<H: FilterEditorHost>(
             }
         }
         line = line.child(
-            Button::new("Remove")
-                .variant(ButtonVariant::Ghost)
+            IconButton::new(&rune_theme_opencode::icons::CLOSE)
+                .variant(IconButtonVariant::Ghost)
+                .label("Remove filter row")
                 .help("Remove this filter row")
                 .on_press(move |h: &mut H| {
                     let cols = h.filter_columns().to_vec();
@@ -528,11 +651,23 @@ mod runtime_tests {
     use rune::tooling::{headless, Args};
     use rune::{App, AppSpec, Env, Key, KeyEvent, Runtime};
 
-    #[derive(Default)]
     struct Host {
         model: FilterEditorModel,
         columns: Vec<TableColumnRecord>,
         effects: Vec<FilterEditorEffect>,
+        expanded: bool,
+    }
+    impl Default for Host {
+        fn default() -> Self {
+            // Existing editor fixtures start expanded; the collapsed-bar tests
+            // opt out explicitly.
+            Self {
+                model: FilterEditorModel::default(),
+                columns: Vec::new(),
+                effects: Vec::new(),
+                expanded: true,
+            }
+        }
     }
     impl FilterEditorHost for Host {
         fn filter_editor(&self) -> &FilterEditorModel {
@@ -543,6 +678,12 @@ mod runtime_tests {
         }
         fn filter_columns(&self) -> Vec<TableColumnRecord> {
             self.columns.clone()
+        }
+        fn filter_editor_expanded(&self) -> bool {
+            self.expanded
+        }
+        fn set_filter_editor_expanded(&mut self, expanded: bool) {
+            self.expanded = expanded;
         }
         fn filter_editor_effect(&mut self, e: FilterEditorEffect) {
             self.effects.push(e)
@@ -729,6 +870,121 @@ mod runtime_tests {
         click(&mut rt, "filter-editor-toggle-all");
         assert!(rt.state.model.rows.iter().all(|row| !row.enabled));
         assert!(rt.state.effects.is_empty());
+    }
+
+    #[test]
+    fn collapsed_bar_expands_applies_and_collapses_again() {
+        let mut host = synthetic_host();
+        host.expanded = false;
+        host.model.rows.truncate(1);
+        host.model.applied.clear();
+        let mut rt = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let has = |rt: &Runtime<Host>, key: &str| {
+            rt.elements().iter().any(|e| e.key.as_deref() == Some(key))
+        };
+        assert!(has(&rt, "filter-add"), "the resting bar shows + Filter");
+        assert!(
+            !has(&rt, "filter-editor-apply"),
+            "the full editor is not mounted while collapsed"
+        );
+
+        click(&mut rt, "filter-add");
+        assert!(rt.state.expanded, "+ Filter expands the editor");
+        assert!(has(&rt, "filter-editor-apply"));
+
+        click(&mut rt, "filter-editor-apply");
+        assert!(!rt.state.expanded, "Apply collapses the editor");
+        assert!(
+            matches!(rt.state.effects.last(), Some(FilterEditorEffect::Apply(v)) if v.len() == 1)
+        );
+        assert!(
+            has(&rt, "filter-chip-0"),
+            "the applied filter becomes a chip in the collapsed bar"
+        );
+    }
+
+    #[test]
+    fn chip_remove_drops_that_filter_and_refetches_the_rest() {
+        let mut host = synthetic_host();
+        host.expanded = false;
+        let filters = vec![
+            my_dbms_ffi::TableFilterInput {
+                column: "amount".into(),
+                operator: my_dbms_ffi::TableFilterOperator::Between,
+                value: Some("10".into()),
+                second_value: Some("20".into()),
+            },
+            my_dbms_ffi::TableFilterInput {
+                column: "email".into(),
+                operator: my_dbms_ffi::TableFilterOperator::Equal,
+                value: Some("example".into()),
+                second_value: None,
+            },
+        ];
+        host.model.install_applied(&host.columns, &filters);
+        host.model.rows[1].enabled = false;
+        let mut rt = Runtime::new(host, runtime_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let opacity = |rt: &Runtime<Host>, key: &str| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key}"))
+                .opacity
+        };
+        assert!(
+            opacity(&rt, "filter-chip-1") < opacity(&rt, "filter-chip-0"),
+            "a disabled filter's chip is dimmed"
+        );
+
+        click(&mut rt, "filter-chip-remove-0");
+        assert_eq!(rt.state.model.applied.len(), 1);
+        assert_eq!(rt.state.model.applied[0].column, "email");
+        assert!(
+            matches!(rt.state.effects.last(), Some(FilterEditorEffect::Apply(v)) if v.len() == 1 && v[0].column == "email")
+        );
+        assert!(
+            !rt.state.expanded,
+            "removing a chip keeps the bar collapsed"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("filter-chip-0") && !e.exiting),
+            "the remaining chip is renumbered from zero"
+        );
+    }
+
+    #[test]
+    fn apply_label_counts_enabled_rows_and_a_clean_draft_is_inert() {
+        let mut host = synthetic_host();
+        host.model.rows.truncate(1);
+        let mut rt = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let apply_label = |rt: &Runtime<Host>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("filter-editor-apply"))
+                .expect("apply button")
+                .label
+        };
+        assert_eq!(apply_label(&rt).as_deref(), Some("Apply (1)"));
+        click(&mut rt, "filter-editor-apply");
+        assert_eq!(rt.state.effects.len(), 1);
+        assert!(!rt.state.expanded);
+        click(&mut rt, "filter-add");
+        assert_eq!(
+            apply_label(&rt).as_deref(),
+            Some("Apply"),
+            "a draft that matches the applied filters is not counted"
+        );
+        click(&mut rt, "filter-editor-apply");
+        assert_eq!(
+            rt.state.effects.len(),
+            1,
+            "the disabled Apply does not dispatch again"
+        );
     }
 
     #[test]
@@ -1139,22 +1395,22 @@ mod runtime_tests {
                     e.rect
                 );
             }
-            let header_y = elements
-                .iter()
-                .find(|e| e.key.as_deref() == Some("filter-editor-add"))
-                .unwrap()
-                .rect[1];
+            let header_center = |key: &str| {
+                let rect = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key}"))
+                    .rect;
+                rect[1] + rect[3] / 2.0
+            };
+            let header_y = header_center("filter-editor-add");
             for key in [
                 "filter-editor-toggle-all",
                 "filter-editor-clear",
                 "filter-editor-apply",
             ] {
-                let button = elements
-                    .iter()
-                    .find(|e| e.key.as_deref() == Some(key))
-                    .expect(key);
                 assert!(
-                    (button.rect[1] - header_y).abs() < 1.0,
+                    (header_center(key) - header_y).abs() < 1.0,
                     "header wrapped at {size:?}"
                 );
             }
@@ -1278,6 +1534,9 @@ mod runtime_tests {
         assert!(
             matches!(rt.state.effects.last(), Some(FilterEditorEffect::Apply(v)) if v.len() == 1)
         );
+        // Apply now collapses the editor; the bar's + Filter reopens it.
+        click(&mut rt, "filter-add");
+        rt.frame(0.1);
         let remove_key = format!("filter-remove-{id}");
         let r = rect(&rt, &remove_key);
         let center = r[0] + r[2] / 2.0;
@@ -1301,6 +1560,7 @@ mod runtime_tests {
         fn fixture() -> crate::State {
             let mut state = crate::State::default();
             crate::fixture_grid_scene(&mut state);
+            state.filter_editor_expanded = true;
             for _ in 0..4 {
                 state.filter_editor.add_row(&state.grid.column_metadata());
             }

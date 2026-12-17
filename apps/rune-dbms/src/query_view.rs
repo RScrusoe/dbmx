@@ -34,7 +34,9 @@ use crate::ai_context::{build_prompt, PromptContext};
 use crate::grid::{inspector::InspectorValueStyle, GridState, HeaderSortScope};
 use crate::query_history::{HistoryEntry, HistoryStatus, QueryHistory, SnippetDraft};
 use rune::{col, el, row, text, Cx, El, Icon, Key, ScrollSpec, TextEdit, TextStyle, Tx};
-use rune_kit::{Button, ButtonVariant, Kit, Select, TextInput};
+use rune_kit::{
+    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Select, TextInput,
+};
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
@@ -84,14 +86,14 @@ pub fn query_sort_label(sort: Option<&my_dbms_ffi::TableSortInput>) -> Option<St
     Some(format!(" · {arrow} {} (page)", sort.column))
 }
 
-fn completion_message(statements: usize, rows: usize, has_more: bool) -> String {
+/// The status line summarizes the run; the row count lives once, in the
+/// results footer, so it is not repeated here.
+fn completion_message(statements: usize, has_more: bool) -> String {
     format!(
-        "{} statement{} complete · {} {}{}",
+        "{} statement{} complete{}",
         statements,
         if statements == 1 { "" } else { "s" },
-        rows,
-        if rows == 1 { "row" } else { "rows" },
-        if has_more { " shown" } else { "" }
+        if has_more { " · more available" } else { "" }
     )
 }
 
@@ -173,6 +175,12 @@ pub struct QueryConsoleModel {
     pub row_limit_select_open: bool,
     /// Open state of the compact editor-tools menu.
     pub editor_tools_open: bool,
+    /// Open state of the Run split-button's menu.
+    pub run_menu_open: bool,
+    /// Open state of the Explain split-button's menu.
+    pub explain_menu_open: bool,
+    /// Open state of the Export split-button's menu.
+    pub export_menu_open: bool,
     /// Set when the installed result has exactly one `result` column.
     pub result_is_status_page: bool,
     /// SQL submitted by the last run. Kept so a cleared editor can still show
@@ -226,6 +234,9 @@ impl Default for QueryConsoleModel {
             row_limit: 200,
             row_limit_select_open: false,
             editor_tools_open: false,
+            run_menu_open: false,
+            explain_menu_open: false,
+            export_menu_open: false,
             result_is_status_page: false,
             last_run_sql: String::new(),
             last_run_from_selection: false,
@@ -298,6 +309,11 @@ pub trait QueryConsoleHost: 'static {
     /// result, prefilled but never run. The default no-op keeps existing hosts
     /// and tests unchanged; the app host routes this through tab creation.
     fn open_sql_in_new_console_tab(&mut self, _sql: String) {}
+
+    /// Open the query-result export panel. `all_rows` exports the whole
+    /// installed result; otherwise only the selected rows. The default no-op
+    /// keeps hosts without an export surface unchanged.
+    fn open_query_export(&mut self, _all_rows: bool) {}
 
     /// Explicit MySQL server-side stop for the active run. The host discovers
     /// the server connection id and issues the engine-owned KILL QUERY on a
@@ -458,11 +474,7 @@ pub fn query_completed<H: QueryConsoleHost>(
             model.result_rows = result.page.row_count as usize;
             model.has_more = result.page.has_more;
             model.message = completion_message_with_timing(
-                completion_message(
-                    result.statements_completed,
-                    model.result_rows,
-                    model.has_more,
-                ),
+                completion_message(result.statements_completed, model.has_more),
                 &result.page,
             );
             model.error = None;
@@ -654,33 +666,61 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
     let explain_available = model.explain_cache.borrow().sql.is_some();
     let explain_enabled =
         current_enabled && explain_available && !model.controller.explain_running();
-    let run_current = Button::new("Run Statement")
+    let run_current = Button::new("Run")
         .variant(ButtonVariant::Submit)
         .icon(&RUN_ICON)
         .shortcut("cmd+return")
+        .help("Run the statement at the cursor")
         .disabled(!current_enabled)
         .on_press(|host: &mut H| run(host, StatementSelection::Current))
         .build(kit)
         .key("query-run-current");
-    let run_all = Button::new("Run Entire File")
-        .variant(ButtonVariant::Neutral)
-        .icon(&RUN_ICON)
-        .disabled(!all_enabled)
-        .on_press(|host: &mut H| run(host, StatementSelection::All))
-        .build(kit)
-        .key("query-run-all");
-    let run_selection_button = Button::new("Run selection")
-        .variant(ButtonVariant::Neutral)
-        .icon(&RUN_ICON)
-        .help("Run the selected SQL as one validated statement")
-        .shortcut("cmd+shift+return")
-        .disabled(!selection_enabled)
-        .on_press(|host: &mut H| run_selection(host))
-        .build(kit)
-        .key("query-run-selection");
+    let run_menu_trigger = IconButton::new(&rune_kit::glyphs::CHEVRON_DOWN)
+        .variant(IconButtonVariant::Submit)
+        .label("Run options")
+        .help("More ways to run the SQL")
+        .expanded(model.run_menu_open)
+        .on_press(|host: &mut H| {
+            let model = host.query_model_mut();
+            model.run_menu_open = !model.run_menu_open;
+        })
+        .build(kit);
+    let run_menu = Menu::new("query-run-menu")
+        .trigger(run_menu_trigger)
+        .open(model.run_menu_open)
+        .min_width(220.0)
+        .item(
+            MenuItem::new("Run statement")
+                .shortcut("⌘↵")
+                .disabled(!current_enabled)
+                .on_select(|host: &mut H| {
+                    host.query_model_mut().run_menu_open = false;
+                    run(host, StatementSelection::Current);
+                }),
+        )
+        .item(
+            MenuItem::new("Run file")
+                .shortcut("⇧⌘↵")
+                .disabled(!all_enabled)
+                .on_select(|host: &mut H| {
+                    host.query_model_mut().run_menu_open = false;
+                    run(host, StatementSelection::All);
+                }),
+        )
+        .item(
+            MenuItem::new("Run selection")
+                .disabled(!selection_enabled)
+                .on_select(|host: &mut H| {
+                    host.query_model_mut().run_menu_open = false;
+                    run_selection(host);
+                }),
+        )
+        .on_close(|host: &mut H| host.query_model_mut().run_menu_open = false)
+        .build(kit, &mut layer);
     let stop = Button::new("Cancel")
         .variant(ButtonVariant::Neutral)
-        .disabled(!running)
+        .shortcut("cmd+period")
+        .help("Cancel the running query")
         .on_press(|host: &mut H| stop(host))
         .build(kit)
         .key("query-stop");
@@ -733,8 +773,8 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
         .build(kit, &mut layer);
     let goto_line = TextInput::new(&model.goto_line)
         .label("Go to line")
-        .placeholder("Line")
-        .width(Some(72.0))
+        .placeholder("Go to line (⌃G)")
+        .width(Some(112.0))
         .plain()
         .on_edit(|host: &mut H| &mut host.query_model_mut().goto_line)
         .on_key(|host: &mut H, event, _| match event.key {
@@ -790,17 +830,82 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
         .on_press(|host: &mut H| run_explain(host))
         .build(kit)
         .key("query-explain");
-    let plan_toggle = Button::new(if model.controller.explain_visible() {
-        "Hide plan"
-    } else {
-        "Show plan"
-    })
-    .variant(ButtonVariant::Neutral)
-    .help("Toggle the EXPLAIN plan section")
-    .disabled(model.controller.explain_plan().is_none())
-    .on_press(|host: &mut H| toggle_plan_visible(host))
-    .build(kit)
-    .key("query-plan-toggle");
+    let plan_visible = model.controller.explain_visible();
+    let plan_available = model.controller.explain_plan().is_some();
+    let explain_menu_trigger = IconButton::new(&rune_kit::glyphs::CHEVRON_DOWN)
+        .variant(IconButtonVariant::Neutral)
+        .label("Explain options")
+        .help("Explain options")
+        .expanded(model.explain_menu_open)
+        .on_press(|host: &mut H| {
+            let model = host.query_model_mut();
+            model.explain_menu_open = !model.explain_menu_open;
+        })
+        .build(kit);
+    let explain_menu = Menu::new("query-explain-menu")
+        .trigger(explain_menu_trigger)
+        .open(model.explain_menu_open)
+        .min_width(180.0)
+        .item(
+            MenuItem::new("Explain")
+                .shortcut("⌥⌘↵")
+                .disabled(!explain_enabled)
+                .on_select(|host: &mut H| {
+                    host.query_model_mut().explain_menu_open = false;
+                    run_explain(host);
+                }),
+        )
+        .item(
+            MenuItem::new(if plan_visible {
+                "Hide plan"
+            } else {
+                "Show plan"
+            })
+            .disabled(!plan_available)
+            .on_select(|host: &mut H| {
+                host.query_model_mut().explain_menu_open = false;
+                toggle_plan_visible(host);
+            }),
+        )
+        .on_close(|host: &mut H| host.query_model_mut().explain_menu_open = false)
+        .build(kit, &mut layer);
+    let export_primary = Button::new("Export")
+        .variant(ButtonVariant::Neutral)
+        .help("Export the query result")
+        .disabled(model.result_rows == 0)
+        .on_press(|host: &mut H| host.open_query_export(true))
+        .build(kit)
+        .key("query-export");
+    let export_menu_trigger = IconButton::new(&rune_kit::glyphs::CHEVRON_DOWN)
+        .variant(IconButtonVariant::Neutral)
+        .label("Export options")
+        .help("Export options")
+        .expanded(model.export_menu_open)
+        .on_press(|host: &mut H| {
+            let model = host.query_model_mut();
+            model.export_menu_open = !model.export_menu_open;
+        })
+        .build(kit);
+    let export_menu = Menu::new("query-export-menu")
+        .trigger(export_menu_trigger)
+        .open(model.export_menu_open)
+        .min_width(200.0)
+        .item(
+            MenuItem::new("Export results…")
+                .disabled(model.result_rows == 0)
+                .on_select(|host: &mut H| {
+                    host.query_model_mut().export_menu_open = false;
+                    host.open_query_export(true);
+                }),
+        )
+        .item(
+            MenuItem::new("Export selected rows…").on_select(|host: &mut H| {
+                host.query_model_mut().export_menu_open = false;
+                host.open_query_export(false);
+            }),
+        )
+        .on_close(|host: &mut H| host.query_model_mut().export_menu_open = false)
+        .build(kit, &mut layer);
     let t = &kit.c;
     let context_label = host
         .query_context()
@@ -841,48 +946,36 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
     let gutter = sql_gutter::view(cx, t.text_faint);
     let current_line = sql_gutter::current_line_band(cx, kit.selection().alpha(0.09));
 
-    let mut primary_actions = row()
+    let run_split = row().center_y().gap(2.0).child(run_current).child(run_menu);
+    let explain_split = row().center_y().gap(2.0).child(explain).child(explain_menu);
+    let export_split = row()
         .center_y()
-        .gap(8.0)
-        .child(run_current)
-        .child(run_all)
-        .child(run_selection_button)
-        .child(stop);
-    if let Some(server_stop) = server_stop {
-        primary_actions = primary_actions.child(server_stop);
+        .gap(2.0)
+        .child(export_primary)
+        .child(export_menu);
+    let mut actions = row().center_y().gap(6.0).child(run_split);
+    if running {
+        actions = actions.child(stop);
     }
-    let secondary_actions = row()
-        .center_y()
-        .gap(8.0)
+    if let Some(server_stop) = server_stop {
+        actions = actions.child(server_stop);
+    }
+    let actions = actions
         .child(format)
+        .child(explain_split)
+        .child(export_split);
+    // One row at every width: the toolbar scrolls horizontally rather than
+    // wrapping, so the action order never jumps between rows.
+    let toolbar = row()
+        .key("query-toolbar")
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .scroll_x()
+        .child(actions)
+        .child(rune::spacer().grow(1.0))
         .child(editor_tools)
-        .child(goto_line)
-        .child(explain)
-        .child(plan_toggle);
-    // At compact widths the single row clips the editor actions and plan
-    // controls even before the window reaches the smallest supported size.
-    // Stack the two action groups early enough that every control remains
-    // inside the viewport at the common 900-point window.
-    let console_width = cx
-        .layout_size("query-console")
-        .map_or(f32::MAX, |size| size[0]);
-    let toolbar = if console_width < 1120.0 {
-        col()
-            .key("query-toolbar")
-            .w_full()
-            .gap(6.0)
-            .child(primary_actions.w_full())
-            .child(secondary_actions.w_full())
-    } else {
-        row()
-            .key("query-toolbar")
-            .w_full()
-            .center_y()
-            .gap(8.0)
-            .child(primary_actions)
-            .child(rune::spacer().grow(1.0))
-            .child(secondary_actions)
-    };
+        .child(goto_line);
 
     let mut console = col()
         .key("query-console")
@@ -913,7 +1006,7 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
                 .child(if let Some(hint) = previous_run_hint(model) {
                     text(hint)
                         .key("query-previous-run-hint")
-                        .font(TextStyle::new(11.0, 430.0))
+                        .font(crate::theme::text::small())
                         .color(t.text_faint)
                 } else {
                     el().key("query-previous-run-hint-hidden").h(0.0)
@@ -926,7 +1019,7 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
                 .key("query-editor-frame")
                 .w_full()
                 .grow(1.0)
-                .min_h(120.0)
+                .min_h(0.0)
                 .padding(2.0)
                 .radius(9.0)
                 .fill(t.layer_01)
@@ -955,7 +1048,7 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
                             .color(t.text_base)
                             .caret(t.text_base, kit.selection())
                             .placeholder(
-                                "SELECT id, email FROM customers WHERE id = 42;",
+                                "-- Write SQL. ⌘↵ runs the statement at the cursor",
                                 t.text_faint,
                             )
                             .on_edit(|host: &mut H| &mut host.query_model_mut().editor)
@@ -1023,7 +1116,7 @@ pub fn status_view<H: QueryConsoleHost + CompletionHost>(
                     .child(
                         text(IDLE_PROMPT_SUGGESTIONS)
                             .key("query-idle-prompt-suggestions")
-                            .font(TextStyle::new(11.0, 430.0))
+                            .font(crate::theme::text::small())
                             .color(t.text_faint),
                     ),
             );
@@ -1054,7 +1147,7 @@ pub fn status_view<H: QueryConsoleHost + CompletionHost>(
     status_row = status_row.child(
         text(model.error.as_deref().unwrap_or(&model.message))
             .key("query-status-copy")
-            .font(TextStyle::new(12.0, 430.0))
+            .font(crate::theme::text::body())
             .color(status_color)
             .w_full()
             .min_w(0.0)
@@ -1064,7 +1157,7 @@ pub fn status_view<H: QueryConsoleHost + CompletionHost>(
         status_row = status_row.child(
             text("Statement completed")
                 .key("query-statement-status")
-                .font(TextStyle::new(11.0, 430.0))
+                .font(crate::theme::text::small())
                 .color(t.text_faint)
                 .padding(3.0)
                 .radius(4.0)
@@ -1268,19 +1361,19 @@ fn snippet_name_modal<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
         .shadow(18.0, 36.0, c.scrim.alpha(0.45))
         .child(
             text("Save as snippet")
-                .font(TextStyle::new(15.0, 620.0))
+                .font(crate::theme::text::heading())
                 .color(c.text_base),
         )
         .child(
             text("Only the name and the exact SQL from history are stored.")
-                .font(TextStyle::new(11.0, 430.0))
+                .font(crate::theme::text::small())
                 .color(c.text_muted),
         )
         .child(input);
     if let Some(error) = host.query_model().snippet_error.clone() {
         card = card.child(
             text(error)
-                .font(TextStyle::new(11.0, 430.0))
+                .font(crate::theme::text::small())
                 .color(c.danger.fg)
                 .label("Snippet was not saved"),
         );
@@ -1340,7 +1433,7 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
         .gap(10.0)
         .child(
             text("Query history")
-                .font(TextStyle::new(15.0, 620.0))
+                .font(crate::theme::text::heading())
                 .color(c.text_base),
         )
         .child(
@@ -1375,7 +1468,7 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                 )
                 .child(
                     text("Completed queries appear here for this profile and database.")
-                        .font(TextStyle::new(11.0, 430.0))
+                        .font(crate::theme::text::small())
                         .color(c.text_muted),
                 ),
         );
@@ -1402,6 +1495,36 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
         let rerun_sql = entry.sql.clone();
         let copy_entry = (*entry).clone();
         let save_sql = entry.sql.clone();
+        let mut details = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .child(
+                text(preview)
+                    .font(TextStyle::new(12.0, 450.0).mono())
+                    .color(c.text_base)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate_fade(),
+            )
+            .child(
+                text(meta)
+                    .font(crate::theme::text::small())
+                    .color(status_color)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate_fade(),
+            );
+        if entry.is_truncated() {
+            details = details.child(
+                text("Long statement shortened for storage.")
+                    .key(format!("query-history-truncated-{index}"))
+                    .font(crate::theme::text::small())
+                    .color(c.text_faint)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate_fade(),
+            );
+        }
         list = list.child(
             row()
                 .key(format!("query-history-row-{index}"))
@@ -1412,27 +1535,7 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                 .radius(6.0)
                 .fill(c.layer_01)
                 .border(1.0, c.border_muted)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(
-                            text(preview)
-                                .font(TextStyle::new(12.0, 450.0).mono())
-                                .color(c.text_base)
-                                .min_w(0.0)
-                                .shrink()
-                                .truncate_fade(),
-                        )
-                        .child(
-                            text(meta)
-                                .font(TextStyle::new(11.0, 430.0))
-                                .color(status_color)
-                                .min_w(0.0)
-                                .shrink()
-                                .truncate_fade(),
-                        ),
-                )
+                .child(details)
                 .child(
                     Button::new("Insert")
                         .variant(ButtonVariant::Ghost)
@@ -1560,14 +1663,14 @@ fn completion_label_color(
     dark: bool,
     primary: rune::Color,
 ) -> rune::Color {
-    let hex = match (kind, dark) {
+    let rgb = match (kind, dark) {
         (my_dbms_ffi::SqlCompletionKind::Keyword, true) => "#FF375F",
         (my_dbms_ffi::SqlCompletionKind::Keyword, false) => "#FF2D55",
         (my_dbms_ffi::SqlCompletionKind::Table, true) => "#0A84FF",
         (my_dbms_ffi::SqlCompletionKind::Table, false) => "#007AFF",
         (my_dbms_ffi::SqlCompletionKind::Column, _) => return primary,
     };
-    rune::color::hex(hex).unwrap_or(primary)
+    crate::theme::try_color(rgb).unwrap_or(primary)
 }
 
 fn completion_popup<H: QueryConsoleHost + CompletionHost>(host: &H, kit: &Kit, dark: bool) -> El {
@@ -1614,7 +1717,7 @@ fn completion_popup<H: QueryConsoleHost + CompletionHost>(host: &H, kit: &Kit, d
                 )
                 .child(
                     text(detail)
-                        .font(TextStyle::new(11.0, 430.0))
+                        .font(crate::theme::text::small())
                         .color(t.text_faint),
                 )
                 .on_press(move |host: &mut H| {
@@ -2136,6 +2239,18 @@ fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
         return true;
     }
     if event.mods.cmd
+        && !event.mods.alt
+        && !event.mods.shift
+        && matches!(&event.key, rune::Key::Command('.'))
+        && matches!(
+            host.query_model().controller.state(),
+            QueryConsoleState::Running { .. }
+        )
+    {
+        stop(host);
+        return true;
+    }
+    if event.mods.cmd
         && !event.mods.shift
         && !event.mods.alt
         && matches!(
@@ -2363,7 +2478,8 @@ pub fn query_inspector_view<H: QueryInspectorHost>(host: &H, kit: &Kit) -> El {
             .w_full()
             .center_y()
             .gap(4.0)
-            .padding(8.0)
+            .px(12.0)
+            .py(8.0)
             .child(
                 col().grow(1.0).min_w(0.0).child(
                     text(format!("Row {}", model.row_number()))
@@ -2374,6 +2490,7 @@ pub fn query_inspector_view<H: QueryInspectorHost>(host: &H, kit: &Kit) -> El {
             .child(
                 Button::new("Previous")
                     .variant(ButtonVariant::Ghost)
+                    .control_size(rune_kit::ControlSize::Small)
                     .disabled(!has_previous)
                     .on_press(|host: &mut H| step_query_inspector(host, -1))
                     .build(kit)
@@ -2382,6 +2499,7 @@ pub fn query_inspector_view<H: QueryInspectorHost>(host: &H, kit: &Kit) -> El {
             .child(
                 Button::new("Next")
                     .variant(ButtonVariant::Ghost)
+                    .control_size(rune_kit::ControlSize::Small)
                     .disabled(!has_next)
                     .on_press(|host: &mut H| step_query_inspector(host, 1))
                     .build(kit)
@@ -2390,6 +2508,7 @@ pub fn query_inspector_view<H: QueryInspectorHost>(host: &H, kit: &Kit) -> El {
             .child(
                 Button::new("Close")
                     .variant(ButtonVariant::Ghost)
+                    .control_size(rune_kit::ControlSize::Small)
                     .on_press(close_query_inspector::<H>)
                     .build(kit)
                     .key("query-inspector-close"),
@@ -2403,16 +2522,21 @@ pub fn query_inspector_view<H: QueryInspectorHost>(host: &H, kit: &Kit) -> El {
         .on_edit(|host: &mut H| host.query_inspector_filter_mut())
         .build(kit)
         .key("query-inspector-filter");
-    panel = panel.child(row().w_full().padding(8.0).child(filter));
+    panel = panel.child(row().w_full().px(12.0).py(7.0).child(filter));
+    panel = panel.child(el().h(1.0).w_full().fill(t.border_muted));
 
     let needle = host.query_inspector_filter().text.trim().to_lowercase();
+    let visible_total = model
+        .fields
+        .iter()
+        .filter(|field| needle.is_empty() || field.column_name.to_lowercase().contains(&needle))
+        .count();
     let mut fields = col()
         .key("query-inspector-fields")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(8.0)
-        .padding(8.0)
+        .gap(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
@@ -2442,11 +2566,9 @@ pub fn query_inspector_view<H: QueryInspectorHost>(host: &H, kit: &Kit) -> El {
         let mut field_el = col()
             .key(format!("query-inspector-field-{column}"))
             .w_full()
-            .gap(4.0)
-            .padding(8.0)
-            .radius(6.0)
-            .fill(t.layer_01)
-            .border(1.0, t.border_muted)
+            .gap(3.0)
+            .px(12.0)
+            .py(7.0)
             .child(
                 row()
                     .w_full()
@@ -2472,7 +2594,7 @@ pub fn query_inspector_view<H: QueryInspectorHost>(host: &H, kit: &Kit) -> El {
             )
             .child(
                 text(value)
-                    .font(TextStyle::new(12.0, 430.0).mono())
+                    .font(crate::theme::text::body().mono())
                     .color(value_color)
                     .w_full()
                     .wrap()
@@ -2481,7 +2603,7 @@ pub fn query_inspector_view<H: QueryInspectorHost>(host: &H, kit: &Kit) -> El {
         if let Some(secondary) = field.secondary_text.as_deref() {
             field_el = field_el.child(
                 text(format!("DB · {secondary}"))
-                    .font(TextStyle::new(11.0, 430.0).mono())
+                    .font(crate::theme::text::mono())
                     .color(t.text_muted)
                     .wrap()
                     .wrap_anywhere(),
@@ -2490,7 +2612,7 @@ pub fn query_inspector_view<H: QueryInspectorHost>(host: &H, kit: &Kit) -> El {
         if let Some(caption) = field.caption.as_deref() {
             field_el = field_el.child(
                 text(caption)
-                    .font(TextStyle::new(11.0, 430.0))
+                    .font(crate::theme::text::small())
                     .color(t.text_muted),
             );
         }
@@ -2498,17 +2620,20 @@ pub fn query_inspector_view<H: QueryInspectorHost>(host: &H, kit: &Kit) -> El {
             field_el = field_el.child(
                 text(QUERY_PREVIEW_NOTE)
                     .key(format!("query-inspector-preview-note-{column}"))
-                    .font(TextStyle::new(11.0, 430.0))
+                    .font(crate::theme::text::small())
                     .color(t.warning.fg)
                     .wrap(),
             );
         }
         fields = fields.child(field_el);
+        if visible < visible_total {
+            fields = fields.child(el().h(1.0).w_full().fill(t.border_muted));
+        }
     }
     if visible == 0 {
         fields = fields.child(
             text("No columns match")
-                .font(TextStyle::new(12.0, 430.0))
+                .font(crate::theme::text::body())
                 .color(t.text_muted),
         );
     }
@@ -2565,28 +2690,17 @@ mod tests {
         assert_eq!(query_sort_label(None), None);
     }
 
+    /// The row count moved to the results footer (DX-18), so the status line
+    /// only pluralizes the statement count and flags a truncated result.
     #[test]
-    fn completion_message_pluralizes_statements_and_rows_independently() {
+    fn completion_message_pluralizes_statements_and_flags_more_available() {
+        assert_eq!(completion_message(1, false), "1 statement complete");
         assert_eq!(
-            completion_message(1, 1, false),
-            "1 statement complete · 1 row"
+            completion_message(1, true),
+            "1 statement complete · more available"
         );
-        assert_eq!(
-            completion_message(1, 1, true),
-            "1 statement complete · 1 row shown"
-        );
-        assert_eq!(
-            completion_message(2, 1, false),
-            "2 statements complete · 1 row"
-        );
-        assert_eq!(
-            completion_message(1, 2, false),
-            "1 statement complete · 2 rows"
-        );
-        assert_eq!(
-            completion_message(0, 0, false),
-            "0 statements complete · 0 rows"
-        );
+        assert_eq!(completion_message(2, false), "2 statements complete");
+        assert_eq!(completion_message(0, false), "0 statements complete");
     }
 
     #[test]
@@ -4125,6 +4239,53 @@ mod tests {
     }
 
     #[test]
+    fn history_row_shows_the_truncation_hint_only_for_capped_sql() {
+        let mut host = history_host();
+        host.history.record(HistoryEntry {
+            sql: "SELECT 1".into(),
+            started_at: Duration::from_millis(1),
+            elapsed_ms: 2,
+            row_count: 1,
+            status: HistoryStatus::Success,
+            database: "db_a".into(),
+            profile_id: "p1".into(),
+        });
+        let oversized = format!(
+            "SELECT '{}'",
+            "é".repeat(crate::query_history::MAX_SQL_BYTES_PER_ENTRY)
+        );
+        host.history.record(HistoryEntry {
+            sql: oversized.into(),
+            started_at: Duration::from_millis(2),
+            elapsed_ms: 3,
+            row_count: 1,
+            status: HistoryStatus::Success,
+            database: "db_a".into(),
+            profile_id: "p1".into(),
+        });
+        let mut runtime = rune::Runtime::new(
+            host,
+            |host, _cx| history_view(host, &Kit::neutral(true)),
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let hint = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("query-history-truncated-0"))
+            .expect("truncation hint on the capped row");
+        assert!(hint.rect[2] > 0.0);
+        assert!(hint.path.contains("query-history-row-0"));
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("query-history-truncated-1")),
+            "an uncapped row shows no hint"
+        );
+    }
+
+    #[test]
     fn running_a_snippet_goes_through_the_single_statement_validator() {
         let mut host = history_host();
         let stored = "  SELECT * FROM orders\n WHERE total > 1000;  ";
@@ -4339,6 +4500,44 @@ mod tests {
             .elements()
             .iter()
             .any(|element| element.key.as_deref() == Some("query-stop-server"))
+    }
+
+    #[test]
+    fn command_period_cancels_a_running_query() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let mut host = stop_host(my_dbms_ffi::ProfileEngine::MySql);
+        start_run(&mut host);
+        host.model.editor.focused = true;
+        let mut runtime = Runtime::new(
+            host,
+            |state, cx| {
+                let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+                view(state, cx, &kit)
+            },
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        assert!(matches!(
+            runtime.state.model.controller.state(),
+            QueryConsoleState::Running { .. }
+        ));
+
+        runtime.key(KeyEvent {
+            key: Key::Command('.'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert!(!matches!(
+            runtime.state.model.controller.state(),
+            QueryConsoleState::Running { .. }
+        ));
+        assert!(runtime.state.model.message.contains("Stop requested"));
     }
 
     #[test]
@@ -5174,28 +5373,46 @@ mod tests {
     }
 
     #[test]
-    fn editor_toolbar_actions_stay_inside_the_viewport_at_compact_width() {
+    fn editor_toolbar_actions_stay_in_one_row_and_fit_at_900() {
+        let controls = [
+            "query-run-current",
+            "query-run-menu-trigger",
+            "query-format",
+            "query-explain",
+            "query-explain-menu-trigger",
+            "query-export",
+            "query-export-menu-trigger",
+            "query-editor-tools-trigger",
+            "query-goto-line",
+        ];
         for size in [(620.0, 620.0), (900.0, 620.0)] {
             let runtime = query_console_runtime(QueryRunHost::default(), size, false);
-            for key in [
-                "query-format",
-                "query-editor-tools-trigger",
-                "query-goto-line",
-                "query-explain",
-                "query-plan-toggle",
-            ] {
-                let element = runtime
-                    .elements()
-                    .into_iter()
+            let elements = runtime.elements();
+            let toolbar = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some("query-toolbar"))
+                .expect("query toolbar");
+            let rect = toolbar.rect;
+            for key in controls {
+                let element = elements
+                    .iter()
                     .find(|element| element.key.as_deref() == Some(key))
                     .unwrap_or_else(|| panic!("missing toolbar element {key} at {size:?}"));
+                // One row at every width: the control sits inside the toolbar's
+                // band, and inside its horizontal span when the row fits.
                 assert!(
-                    element.rect[0] >= -0.01
-                        && element.rect[1] >= -0.01
-                        && element.rect[0] + element.rect[2] <= size.0 + 0.01
-                        && element.rect[1] + element.rect[3] <= size.1 + 0.01,
-                    "{key} escapes {size:?}: {:?}",
-                    element.rect
+                    element.rect[1] >= rect[1] - 0.01
+                        && element.rect[1] + element.rect[3] <= rect[1] + rect[3] + 0.01,
+                    "{key} leaves the toolbar row at {size:?}: {:?} in {:?}",
+                    element.rect,
+                    rect
+                );
+                assert!(
+                    element.rect[0] >= rect[0] - 0.01
+                        && element.rect[0] + element.rect[2] <= rect[0] + rect[2] + 0.01,
+                    "{key} escapes the toolbar at {size:?}: {:?} in {:?}",
+                    element.rect,
+                    rect
                 );
             }
         }
@@ -5533,7 +5750,7 @@ mod tests {
 
     #[test]
     fn completion_label_colors_match_the_native_kind_palette() {
-        let primary = rune::color::hex("#123456").unwrap();
+        let primary = crate::theme::color("#123456");
         for (kind, light, dark) in [
             (
                 my_dbms_ffi::SqlCompletionKind::Keyword,
@@ -5544,11 +5761,11 @@ mod tests {
         ] {
             assert_eq!(
                 completion_label_color(kind, false, primary),
-                rune::color::hex(light).unwrap()
+                crate::theme::color(light)
             );
             assert_eq!(
                 completion_label_color(kind, true, primary),
-                rune::color::hex(dark).unwrap()
+                crate::theme::color(dark)
             );
         }
         assert_eq!(

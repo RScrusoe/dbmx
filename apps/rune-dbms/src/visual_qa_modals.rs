@@ -687,11 +687,16 @@ fn visual_qa_modals_capture() {
 
 #[test]
 fn opening_selected_export_preserves_unrelated_error_in_browse_and_query() {
-    for (init, key) in [
-        (fixture_export_scene as fn(&mut State), "browse-export-open"),
+    for (init, key, menu_label) in [
+        (
+            fixture_export_scene as fn(&mut State),
+            "browse-actions-trigger",
+            Some("Export selected…"),
+        ),
         (
             fixture_query_export_scene as fn(&mut State),
             "query-export-open",
+            None,
         ),
     ] {
         let mut state = State::default();
@@ -713,6 +718,16 @@ fn opening_selected_export_preserves_unrelated_error_in_browse_and_query() {
         rt.pointer_down(button.rect[0] + 4.0, button.rect[1] + 4.0);
         rt.pointer_up(button.rect[0] + 4.0, button.rect[1] + 4.0);
         rt.frame(0.1);
+        if let Some(label) = menu_label {
+            let item = rt
+                .elements()
+                .into_iter()
+                .find(|node| node.role == "menuitem" && node.label.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("missing menu item {label}"));
+            rt.pointer_down(item.rect[0] + 4.0, item.rect[1] + 4.0);
+            rt.pointer_up(item.rect[0] + 4.0, item.rect[1] + 4.0);
+            rt.frame(0.1);
+        }
         assert!(rt.state.export_open);
         assert_eq!(rt.state.error.as_deref(), Some("Unrelated earlier error"));
         assert!(!rt

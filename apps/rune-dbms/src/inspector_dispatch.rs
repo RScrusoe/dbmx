@@ -1,12 +1,9 @@
 //! Selected-row full values are private to the inspector, never installed into
 //! the immutable browse page. The poll hook reconciles every ownership change.
 use crate::*;
-use grid::inspector::json::{build_json_tree_model, JsonTreeNode};
 use grid::inspector::value_host::{
     self, InspectorValueCancellation, InspectorValueCompletion, InspectorValueContext,
 };
-use rune_kit::TreeModel;
-use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct HostState {
@@ -14,67 +11,6 @@ pub struct HostState {
     cancellation: InspectorValueCancellation,
     generation: u64,
     values: Vec<(usize, Option<String>)>,
-    /// Per-column virtualized JSON trees. Kept here so no FFI or `State` layout change
-    /// is needed: the row detail already owns this host for full-value reads.
-    pub json_trees: HashMap<usize, TreeModel<JsonTreeNode>>,
-    json_tree_signatures: HashMap<usize, String>,
-}
-
-/// Mirrors the presentation rule in the shell so the tree and raw views cannot
-/// disagree without depending on a private helper there.
-fn shows_raw(s: &State, column: &str) -> bool {
-    let presentation = &s.inspector_presentation;
-    presentation
-        .row_identity
-        .as_deref()
-        .zip(s.inspector.as_ref().map(|row| row.row_identity.as_str()))
-        .is_some_and(|(owner, current)| owner == current)
-        && presentation.raw_columns.contains(column)
-}
-
-/// Rebuild only trees whose source cell changed. Row identity, raw toggle, data type,
-/// truncation, value and column all take part in the signature, so a stale row or a
-/// resolved full value can never leave an old tree mounted. Closing the inspector or
-/// switching rows clears the trees with the rest of the row-scoped presentation state.
-pub fn sync_json_trees(s: &mut State) {
-    let Some(inspector) = s.inspector.as_ref() else {
-        s.inspector_values.json_trees.clear();
-        s.inspector_values.json_tree_signatures.clear();
-        return;
-    };
-    let row_identity = inspector.row_identity.as_str();
-    let mut trees = HashMap::new();
-    let mut signatures = HashMap::new();
-    for (column, cell) in inspector.cells.iter().enumerate() {
-        let tree = cell.cached_json_tree.as_ref();
-        let raw = shows_raw(s, &cell.column_name);
-        if tree.is_none() || raw {
-            continue;
-        }
-        let signature = format!(
-            "{row_identity}|{column}|{raw}|{}|{}|{:?}",
-            cell.data_type, cell.truncated, cell.value
-        );
-        if s.inspector_values.json_tree_signatures.get(&column) == Some(&signature) {
-            if let Some(model) = s.inspector_values.json_trees.remove(&column) {
-                trees.insert(column, model);
-            }
-        } else {
-            let key = format!("row-inspector-json-tree-{column}");
-            trees.insert(column, build_json_tree_model(tree.unwrap(), key));
-        }
-        signatures.insert(column, signature);
-    }
-    s.inspector_values.json_trees = trees;
-    s.inspector_values.json_tree_signatures = signatures;
-}
-
-/// Toggle one JSON path without touching the signature, so an explicit
-/// expand/collapse survives the view's poll hook until the cell itself changes.
-pub fn toggle_json_node(s: &mut State, column: usize, node_id: &str) {
-    if let Some(model) = s.inspector_values.json_trees.get_mut(&column) {
-        model.toggle(node_id);
-    }
 }
 
 fn context(s: &State) -> Option<InspectorValueContext> {
@@ -136,9 +72,7 @@ pub fn complete(s: &mut State, completion: InspectorValueCompletion) -> bool {
         return false;
     }
     s.inspector_values.values = completion.values;
-    if apply_values(s) {
-        sync_json_trees(s);
-    }
+    apply_values(s);
     true
 }
 
@@ -146,10 +80,8 @@ pub fn poll(s: &mut State) -> bool {
     let next = context(s);
     if next == s.inspector_values.context {
         apply_values(s);
-        sync_json_trees(s);
         return false;
     }
-    sync_json_trees(s);
     s.inspector_values.cancellation.cancel();
     s.inspector_values.values.clear();
     s.inspector_values.context = next.clone();
@@ -193,6 +125,7 @@ pub fn poll(s: &mut State) -> bool {
 mod tests {
     use super::*;
     use crate::cell_editor::{CellEditorApi, CellEditorError, CellTarget};
+    use rune_kit::Kit;
     struct Api {
         value: Result<Option<String>, CellEditorError>,
         cancel: Option<InspectorValueCancellation>,
@@ -266,7 +199,7 @@ mod tests {
         }
     }
     #[test]
-    fn resolved_json_full_read_auto_builds_the_virtualized_tree() {
+    fn resolved_json_full_read_is_auto_detected_and_formats() {
         let (mut s, request) = setup();
         let json = r#"{"background_tracing_id":42,"changed_at":"2026-11-20"}"#;
         let result = value_host::run(
@@ -283,19 +216,14 @@ mod tests {
             cell.cached_json_tree.is_some(),
             "the resolved full value must be auto-detected as JSON"
         );
-        let model = s
-            .inspector_values
-            .json_trees
-            .get(&4)
-            .expect("tree model built from the resolved value");
-        let ids = (0..model.visible_len())
-            .filter_map(|row| model.visible_id(row).map(str::to_owned))
-            .collect::<Vec<_>>();
-        assert!(ids.contains(&grid::inspector::json::json_node_id("$")));
-        assert!(ids.contains(&grid::inspector::json::json_node_id(
-            "$/background_tracing_id"
-        )));
-        assert!(ids.contains(&grid::inspector::json::json_node_id("$/changed_at")));
+        let (pretty, spans) = grid::inspector::json::formatted_json(
+            cell.value.as_deref().unwrap(),
+            &Kit::neutral(true),
+        )
+        .expect("the resolved value formats as highlighted JSON");
+        assert!(pretty.contains("background_tracing_id"));
+        assert!(pretty.contains('\n'));
+        assert!(!spans.is_empty());
         assert_eq!(
             cell.value.as_deref(),
             Some(json),
@@ -410,6 +338,9 @@ mod tests {
                 .find(|e| e.key.as_deref() == Some("row-inspector-copy-2-4"))
                 .unwrap()
                 .rect;
+            // The field actions are hover-revealed; hover before pressing.
+            runtime.pointer_move(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+            runtime.frame(0.0);
             runtime.pointer_down(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
             runtime.frame(0.0);
             runtime.pointer_up(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);

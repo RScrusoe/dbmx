@@ -151,6 +151,20 @@ fn state_query_results() -> State {
     state
 }
 
+fn state_query_run_menu() -> State {
+    let mut state = state_query_results();
+    state.query_model.run_menu_open = true;
+    state
+}
+
+/// The editor dragged to its minimum height, so the results pane owns most of
+/// the workspace.
+fn state_query_editor_min() -> State {
+    let mut state = state_query_results();
+    state.query_editor_height = theme::size::query_editor_min;
+    state
+}
+
 fn state_query_completion() -> State {
     let mut state = state_query_results();
     state.query_model.editor = TextEdit::new("SELECT id, email FROM customers WHERE id = 42;");
@@ -491,6 +505,29 @@ fn state_overview() -> State {
     state
 }
 
+/// Two open tabs showing the same table name from different databases, so the
+/// tab strip appends each database and draws the profile colour cap.
+fn state_tabs_name_clash() -> State {
+    let mut state = State::default();
+    crate::fixture_grid_scene(&mut state);
+    state
+        .color_tags
+        .insert("fixture-profile".into(), "blue".into());
+    if let Some(workspace) = state.tabs.as_mut() {
+        workspace
+            .add_blank(|| ("rune-tab-clash".into(), "rune-tab-clash-session".into()))
+            .expect("a second context tab fits under the cap");
+        workspace.active_mut().identity = tabs::TabIdentity {
+            profile_id: Some("fixture-profile".into()),
+            database: Some("second_database".into()),
+            table: Some("fixture_events".into()),
+        };
+        let _ = workspace.select(0);
+    }
+    tabs_host::refresh_presentations(&mut state);
+    state
+}
+
 fn state_scratchpad() -> State {
     let mut state = State::default();
     crate::fixture_scratchpad_scene(&mut state);
@@ -501,6 +538,15 @@ fn state_command_palette() -> State {
     let mut state = State::default();
     crate::fixture_grid_scene(&mut state);
     crate::navigation_host::show_palette(&mut state);
+    state
+}
+
+/// The actions layer, so the grouped action list (Navigate · Table · Query ·
+/// Connection · Diagnostics · App) is mounted.
+fn state_command_palette_actions() -> State {
+    let mut state = state_command_palette();
+    state.palette_layer = command_palette::Layer::Actions;
+    command_palette_view::CommandPaletteHost::palette_query_changed(&mut state);
     state
 }
 
@@ -604,15 +650,35 @@ fn visual_qa_tree_query_toolbar_has_exactly_its_keyed_controls() {
         vec![
             "query-editor-tools-trigger",
             "query-explain",
+            "query-explain-menu-trigger",
+            "query-export",
+            "query-export-menu-trigger",
             "query-format",
             "query-goto-line",
-            "query-plan-toggle",
-            "query-run-all",
             "query-run-current",
-            "query-run-selection",
-            "query-stop",
+            "query-run-menu-trigger",
         ]
     );
+}
+
+#[test]
+fn visual_qa_tree_query_toolbar_shows_cancel_only_while_running() {
+    let keys = |state: State| {
+        let runtime = mount_snapshot_runtime(state);
+        let mut keys = runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.key)
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys
+    };
+    assert!(!keys(state_query_idle())
+        .iter()
+        .any(|key| key == "query-stop"));
+    assert!(keys(state_query_running())
+        .iter()
+        .any(|key| key == "query-stop"));
 }
 
 #[test]
@@ -832,6 +898,59 @@ fn explain_plan_is_a_bounded_sibling_that_never_overlaps_the_grid() {
 }
 
 #[test]
+fn visual_qa_tree_query_results_get_half_height_at_900() {
+    for (label, state) in [
+        ("remembered height", state_query_results()),
+        ("dragged to minimum", state_query_editor_min()),
+    ] {
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let find = |key: &str| {
+            elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key} ({label})"))
+                .rect
+        };
+        let workspace = find("sql-workspace");
+        let editor = find("query-console");
+        let splitter = find("sql-results-splitter");
+        let results = find("sql-results");
+        let toolbar = find("query-toolbar");
+        assert!(
+            editor[3] >= theme::size::query_editor_min - 1.0,
+            "the editor keeps its minimum height ({label}): {editor:?}"
+        );
+        assert!(
+            toolbar[1] + toolbar[3] <= editor[1] + editor[3] + 1.0,
+            "the toolbar stays inside the editor pane ({label}): toolbar {toolbar:?}, editor {editor:?}"
+        );
+        assert!(
+            editor[1] + editor[3] <= splitter[1] + 1.0,
+            "the splitter follows the editor ({label}): editor {editor:?}, splitter {splitter:?}"
+        );
+        assert!(
+            splitter[1] + splitter[3] <= results[1] + 1.0,
+            "the results start below the splitter ({label}): splitter {splitter:?}, results {results:?}"
+        );
+        assert!(
+            results[3] >= workspace[3] * 0.5 - 1.0,
+            "the results keep at least half the workspace height ({label}): results {results:?}, workspace {workspace:?}"
+        );
+        assert!(
+            results[1] + results[3] <= workspace[1] + workspace[3] + 1.0,
+            "the results stay inside the workspace ({label}): results {results:?}, workspace {workspace:?}"
+        );
+    }
+}
+
+#[test]
 fn visual_qa_workspace_capture() {
     use rune::tooling::{headless, Args};
 
@@ -842,6 +961,7 @@ fn visual_qa_workspace_capture() {
         ("query-idle", state_query_idle),
         ("query-multi-statement", state_query_multi_statement),
         ("query-results", state_query_results),
+        ("query-run-menu", state_query_run_menu),
         ("query-large-find", state_query_large_find),
         ("query-completion", state_query_completion),
         ("query-error", state_query_error),
@@ -853,8 +973,10 @@ fn visual_qa_workspace_capture() {
         ("settings-loading", state_settings_loading),
         ("settings-save-failure", state_settings_save_failure),
         ("overview", state_overview),
+        ("tabs-name-clash", state_tabs_name_clash),
         ("scratchpad", state_scratchpad),
         ("command-palette", state_command_palette),
+        ("command-palette-actions", state_command_palette_actions),
         ("database-chooser-loading", state_database_chooser_loading),
         ("database-chooser-error", state_database_chooser_error),
         ("database-chooser-ready", state_database_chooser_ready),
@@ -880,6 +1002,7 @@ fn visual_qa_workspace_capture() {
                 "query-idle"
                 | "query-multi-statement"
                 | "query-results"
+                | "query-run-menu"
                 | "query-large-find"
                 | "query-completion"
                 | "query-error"
@@ -922,6 +1045,33 @@ fn visual_qa_workspace_capture() {
                         .expect("overview refresh control");
                     assert!(node.rect[2] > 0.0);
                 }
+                "tabs-name-clash" => {
+                    let labels: Vec<&str> =
+                        elements.iter().filter_map(|e| e.label.as_deref()).collect();
+                    for suffix in [
+                        "fixture_events · fixture_database",
+                        "fixture_events · second_database",
+                    ] {
+                        assert!(
+                            labels.iter().any(|label| label.contains(suffix)),
+                            "the clashing tab labels carry their database ({suffix}): {labels:?}"
+                        );
+                    }
+                    for id in ["rune-tab-1", "rune-tab-clash"] {
+                        let cap = format!("context-tab-color-cap-{id}");
+                        assert!(
+                            elements
+                                .iter()
+                                .any(|e| e.key.as_deref() == Some(cap.as_str())),
+                            "the profile colour cap is mounted for {id}"
+                        );
+                    }
+                    let active_close = elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some("context-tab-close-rune-tab-1"))
+                        .expect("active tab close button");
+                    assert!(active_close.focusable);
+                }
                 "scratchpad" => {
                     let node = elements
                         .iter()
@@ -929,12 +1079,52 @@ fn visual_qa_workspace_capture() {
                         .expect("scratchpad panel");
                     assert!(node.rect[2] > 0.0 && node.rect[3] > 0.0);
                 }
-                "command-palette" => {
+                "command-palette" | "command-palette-actions" => {
                     let node = elements
                         .iter()
                         .find(|e| e.key.as_deref() == Some("command-palette-card"))
                         .expect("command palette card");
                     assert!(node.rect[2] > 0.0 && node.rect[3] > 0.0);
+                    if *slug == "command-palette-actions" {
+                        for group in [
+                            "navigate",
+                            "table",
+                            "query",
+                            "connection",
+                            "diagnostics",
+                            "app",
+                        ] {
+                            let prefix = format!("command-palette-group-{group}-");
+                            assert!(
+                                elements.iter().any(|e| e
+                                    .key
+                                    .as_deref()
+                                    .is_some_and(|key| key.starts_with(&prefix))),
+                                "missing group header {group}"
+                            );
+                        }
+                    }
+                    if *slug == "command-palette" && width == 1280 {
+                        let viewport = elements
+                            .iter()
+                            .find(|e| e.key.as_deref() == Some("command-palette-results"))
+                            .expect("command palette results viewport")
+                            .rect;
+                        let visible = elements
+                            .iter()
+                            .filter(|e| {
+                                e.key
+                                    .as_deref()
+                                    .is_some_and(|key| key.starts_with("command-palette-result:"))
+                                    && e.rect[1] >= viewport[1] - 1.0
+                                    && e.rect[1] + e.rect[3] <= viewport[1] + viewport[3] + 1.0
+                            })
+                            .count();
+                        assert!(
+                            visible >= 12,
+                            "only {visible} palette rows fit at {width}x{height}"
+                        );
+                    }
                 }
                 "database-chooser-loading" => {
                     let node = elements

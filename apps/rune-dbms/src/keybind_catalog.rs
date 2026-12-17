@@ -100,6 +100,7 @@ fn display_key(key: &str) -> String {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum Route {
     Global,
+    Diagnostics,
     TableBrowse,
     SqlConsole,
     Palette,
@@ -110,6 +111,7 @@ impl Route {
     pub fn label(self) -> &'static str {
         match self {
             Self::Global => "Global",
+            Self::Diagnostics => "Diagnostics",
             Self::TableBrowse => "Table browse",
             Self::SqlConsole => "SQL console",
             Self::Palette => "Command palette",
@@ -120,6 +122,7 @@ impl Route {
     pub fn key(self) -> &'static str {
         match self {
             Self::Global => "global",
+            Self::Diagnostics => "diagnostics",
             Self::TableBrowse => "table-browse",
             Self::SqlConsole => "sql-console",
             Self::Palette => "palette",
@@ -257,9 +260,30 @@ pub static CATALOG: &[Keybind] = &[
         probe: "open_diagnostics(s);",
     },
     Keybind {
+        action: "Switch route",
+        chords: &[
+            Chord {
+                alt: true,
+                ..Chord::cmd("1")
+            },
+            Chord {
+                alt: true,
+                ..Chord::cmd("2")
+            },
+            Chord {
+                alt: true,
+                ..Chord::cmd("3")
+            },
+        ],
+        route: Route::Global,
+        detail: "Jump to Browse, Query or Overview without leaving the keyboard.",
+        source: "main.rs",
+        probe: "fn route_shortcut",
+    },
+    Keybind {
         action: "Diagnostics: pause or resume",
         chords: &[Chord::cmd_shift("p")],
-        route: Route::Global,
+        route: Route::Diagnostics,
         detail: "Toggle capture while Diagnostics is open.",
         source: "diagnostics_host.rs",
         probe: "\"p\" => ShortcutIntent::TogglePause",
@@ -267,7 +291,7 @@ pub static CATALOG: &[Keybind] = &[
     Keybind {
         action: "Diagnostics: clear capture",
         chords: &[Chord::cmd_shift("k")],
-        route: Route::Global,
+        route: Route::Diagnostics,
         detail: "Request clear confirmation while Diagnostics is open.",
         source: "diagnostics_host.rs",
         probe: "\"k\" => ShortcutIntent::RequestClearConfirmation",
@@ -275,7 +299,7 @@ pub static CATALOG: &[Keybind] = &[
     Keybind {
         action: "Diagnostics: toggle failures",
         chords: &[Chord::cmd_shift("f")],
-        route: Route::Global,
+        route: Route::Diagnostics,
         detail: "Show only failed events while Diagnostics is open.",
         source: "diagnostics_host.rs",
         probe: "\"f\" => ShortcutIntent::ToggleFailures",
@@ -283,7 +307,7 @@ pub static CATALOG: &[Keybind] = &[
     Keybind {
         action: "Diagnostics: slow only",
         chords: &[Chord::cmd_shift("s")],
-        route: Route::Global,
+        route: Route::Diagnostics,
         detail: "Show only events slower than 500 ms while Diagnostics is open.",
         source: "diagnostics_host.rs",
         probe: "\"s\" => ShortcutIntent::ToggleSlow",
@@ -291,7 +315,7 @@ pub static CATALOG: &[Keybind] = &[
     Keybind {
         action: "Diagnostics: all operations",
         chords: &[Chord::cmd_shift("a")],
-        route: Route::Global,
+        route: Route::Diagnostics,
         detail: "Clear the operation filter while Diagnostics is open.",
         source: "diagnostics_host.rs",
         probe: "\"a\" => ShortcutIntent::ShowAllOperations",
@@ -304,7 +328,7 @@ pub static CATALOG: &[Keybind] = &[
             Chord::plain("k"),
             Chord::plain("j"),
         ],
-        route: Route::Global,
+        route: Route::Diagnostics,
         detail: "Walk the filtered timeline: Up/K is newer, Down/J is older.",
         source: "diagnostics_host.rs",
         probe: "Key::Up => move_cursor::<H>(host, false)",
@@ -312,7 +336,7 @@ pub static CATALOG: &[Keybind] = &[
     Keybind {
         action: "Diagnostics: open event detail",
         chords: &[Chord::plain("enter")],
-        route: Route::Global,
+        route: Route::Diagnostics,
         detail: "Open the detail pane for the selected event.",
         source: "diagnostics_host.rs",
         probe: "Key::Enter => open_detail::<H>(host)",
@@ -320,7 +344,7 @@ pub static CATALOG: &[Keybind] = &[
     Keybind {
         action: "Diagnostics: copy event SQL",
         chords: &[Chord::cmd("c")],
-        route: Route::Global,
+        route: Route::Diagnostics,
         detail: "Copy the selected event's SQL after confirmation.",
         source: "diagnostics_host.rs",
         probe: "event.is_command('c') && event.mods.cmd",
@@ -333,6 +357,30 @@ pub static CATALOG: &[Keybind] = &[
         detail: "Validate and apply the filter draft, then refetch the first page (same as Apply filters). The Refresh page button remains the explicit unchanged-filters refetch.",
         source: "main.rs",
         probe: "is_command('r')",
+    },
+    Keybind {
+        action: "Add filter",
+        chords: &[Chord::plain("/")],
+        route: Route::TableBrowse,
+        detail: "Expand the filter editor and focus its selected row.",
+        source: "main.rs",
+        probe: "rune::Key::Text(key) if key == \"/\"",
+    },
+    Keybind {
+        action: "Toggle filter editor",
+        chords: &[Chord::cmd_shift("l")],
+        route: Route::TableBrowse,
+        detail: "Expand the filter editor without leaving the grid.",
+        source: "main.rs",
+        probe: "&& event.is_command('l')",
+    },
+    Keybind {
+        action: "Clear all filters",
+        chords: &[Chord::cmd("backspace")],
+        route: Route::TableBrowse,
+        detail: "Drop every applied filter and refetch the first page.",
+        source: "main.rs",
+        probe: "matches!(event.key, rune::Key::Backspace)",
     },
     Keybind {
         action: "Find in results",
@@ -392,7 +440,12 @@ pub static CATALOG: &[Keybind] = &[
     },
     Keybind {
         action: "Back / forward through table history",
-        chords: &[Chord::ctrl("-"), Chord::ctrl("+")],
+        chords: &[
+            Chord::ctrl("-"),
+            Chord::ctrl("+"),
+            Chord::cmd("["),
+            Chord::cmd("]"),
+        ],
         route: Route::TableBrowse,
         detail: "Step through recently visited tables.",
         source: "navigation_host.rs",
@@ -421,6 +474,14 @@ pub static CATALOG: &[Keybind] = &[
         detail: "Activate the selected sidebar table.",
         source: "table_sidebar_navigation.rs",
         probe: "Key::Enter",
+    },
+    Keybind {
+        action: "Toggle row inspector",
+        chords: &[Chord::plain("space"), Chord::cmd("i")],
+        route: Route::TableBrowse,
+        detail: "Open or close the row detail inspector for the selected row.",
+        source: "main.rs",
+        probe: "fn toggle_row_inspector",
     },
     // SQL console
     Keybind {
@@ -481,7 +542,7 @@ pub static CATALOG: &[Keybind] = &[
     },
     Keybind {
         action: "Cancel running query",
-        chords: &[Chord::plain("escape")],
+        chords: &[Chord::plain("escape"), Chord::cmd(".")],
         route: Route::SqlConsole,
         detail: "Stop the query when no popup owns Escape.",
         source: "query_view.rs",
@@ -623,6 +684,15 @@ pub static CATALOG: &[Keybind] = &[
     },
 ];
 
+/// Keycap labels for a catalog action, or `None` when the action is unknown.
+/// Views use this so a hint can never drift from the dispatched chord.
+pub fn chord_labels(action: &str) -> Option<Vec<String>> {
+    CATALOG
+        .iter()
+        .find(|entry| entry.action == action)
+        .map(|entry| entry.chords.iter().map(|chord| chord.display()).collect())
+}
+
 pub fn all() -> &'static [Keybind] {
     CATALOG
 }
@@ -630,6 +700,7 @@ pub fn all() -> &'static [Keybind] {
 pub fn grouped() -> Vec<(Route, Vec<&'static Keybind>)> {
     [
         Route::Global,
+        Route::Diagnostics,
         Route::TableBrowse,
         Route::SqlConsole,
         Route::Palette,
@@ -767,6 +838,7 @@ mod tests {
         let groups = grouped();
         let expected = [
             Route::Global,
+            Route::Diagnostics,
             Route::TableBrowse,
             Route::SqlConsole,
             Route::Palette,
@@ -806,6 +878,7 @@ mod tests {
     fn every_route_has_at_least_one_documented_shortcut() {
         for route in [
             Route::Global,
+            Route::Diagnostics,
             Route::TableBrowse,
             Route::SqlConsole,
             Route::Palette,

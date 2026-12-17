@@ -6,11 +6,11 @@
 //! stable item id plus occurrence so duplicate ids remain separate render rows.
 
 use super::{
-    command_palette::{Destination, Item, Layer, RankedResults},
+    command_palette::{Destination, Group, Item, Layer, RankedResults},
     palette_highlight::PaletteHighlight,
 };
 use rune::{col, row, spacer, text, Cx, El, Key, ScrollSpec, TextEdit, TextStyle, Transition, Tx};
-use rune_kit::{Button, ButtonVariant, Kit, TextInput};
+use rune_kit::{Button, ButtonVariant, Keybind, KeybindVariant, Kit, TextInput};
 use std::collections::HashMap;
 
 const LIST_KEY: &str = "command-palette-results";
@@ -99,12 +99,6 @@ pub fn view<H: CommandPaletteHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
     } else {
         None
     };
-    let close = Button::new("Close")
-        .variant(ButtonVariant::Neutral)
-        .on_press(|host: &mut H| host.palette_dismiss())
-        .build(kit)
-        .key("command-palette-close");
-
     let mut header = row()
         .w_full()
         .center_y()
@@ -126,12 +120,20 @@ pub fn view<H: CommandPaletteHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
     if let Some(refresh) = refresh {
         header = header.child(refresh);
     }
-    header = header.child(close);
 
+    let grouped = matches!(layer, Layer::Actions);
     let results = if !items.is_empty() {
         let mut occurrences: HashMap<&str, usize> = HashMap::new();
         let mut rows = Vec::with_capacity(items.len() + 1);
+        let mut last_group: Option<Group> = None;
         for (index, item) in items.iter().enumerate() {
+            if grouped {
+                let group = item_group(item);
+                if last_group != Some(group) {
+                    rows.push(group_header(group, index, kit));
+                    last_group = Some(group);
+                }
+            }
             let occurrence = occurrences.entry(item.id.as_str()).or_default();
             let key = row_key(&item.id, *occurrence);
             *occurrence += 1;
@@ -198,8 +200,8 @@ pub fn view<H: CommandPaletteHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
         .description("Search cached destinations and actions.")
         .w(620.0)
         .max_w(620.0)
-        .h(480.0)
-        .max_h(480.0)
+        .h_full()
+        .max_h(720.0)
         .min_h(0.0)
         .padding(14.0)
         .gap(10.0)
@@ -373,7 +375,7 @@ fn result_row<H: CommandPaletteHost>(
     let mut item_row = row()
         .key(key)
         .w_full()
-        .h(40.0)
+        .h(36.0)
         .center_y()
         .gap(10.0)
         .pl(14.0)
@@ -402,27 +404,19 @@ fn result_row<H: CommandPaletteHost>(
             .color(c.text_muted)
             .label(row_kind(item)),
     );
-    let mut copy = col().grow(1.0).min_w(0.0).gap(1.0).child(
+    item_row = item_row.child(
         text(title)
             .font(TextStyle::new(13.0, 470.0))
             .color(c.text_base)
-            .truncate_fade(),
+            .truncate_fade()
+            .grow(1.0)
+            .min_w(0.0),
     );
-    if !subtitle.is_empty() {
-        copy = copy.child(
-            text(subtitle)
-                .font(TextStyle::new(11.0, 430.0))
-                .color(c.text_muted)
-                .truncate_fade(),
-        );
-    }
-    item_row = item_row.child(copy);
-    if chosen {
+    if let Some(chords) = item_chords(item) {
         item_row = item_row.child(
-            text("↩")
-                .font(TextStyle::new(12.0, 500.0))
-                .color(c.text_muted)
-                .label("Selected result"),
+            Keybind::new(&chords)
+                .variant(KeybindVariant::Ghost)
+                .build(kit),
         );
     }
     item_row
@@ -441,6 +435,44 @@ fn result_row<H: CommandPaletteHost>(
                 .hover(index as i64, count);
             host.palette_select(item_copy.clone(), false);
         })
+}
+
+/// Catalog chords for a palette action, so the row hint cannot drift from the
+/// dispatched shortcut.
+fn item_chords(item: &Item) -> Option<Vec<String>> {
+    let Destination::Action(action) = &item.destination else {
+        return None;
+    };
+    crate::keybind_catalog::chord_labels(action.catalog_action()?)
+}
+
+fn item_group(item: &Item) -> Group {
+    match &item.destination {
+        Destination::Action(action) => action.group(),
+        Destination::Connection(_)
+        | Destination::Database(_)
+        | Destination::LoadDatabaseCatalog { .. } => Group::Connection,
+        Destination::Table(_)
+        | Destination::RecentDestination { .. }
+        | Destination::LoadTableCatalog(_) => Group::Table,
+        Destination::SavedSnippet { .. } => Group::Query,
+        Destination::Tab { .. } => Group::Navigate,
+    }
+}
+
+fn group_header(group: Group, index: usize, kit: &Kit) -> El {
+    row()
+        .key(format!("command-palette-group-{}-{index}", group.slug()))
+        .w_full()
+        .h(20.0)
+        .center_y()
+        .px(14.0)
+        .child(
+            text(group.label())
+                .font(TextStyle::new(10.0, 640.0))
+                .color(kit.c.text_faint)
+                .label(group.label()),
+        )
 }
 
 fn empty_state<H: CommandPaletteHost>(host: &H, layer: &Layer, kit: &Kit) -> El {
@@ -717,19 +749,25 @@ mod tests {
                 .find(|e| e.key.as_deref() == Some(&row_key("long:1", 0)))
                 .unwrap()
                 .rect;
-            for text in [long_title, long_subtitle] {
-                let element = elements
-                    .iter()
-                    .find(|e| e.text.as_deref() == Some(text))
-                    .expect("a faded palette row keeps its whole text");
-                assert!(
-                    element.rect[0] >= row_rect[0] - 0.1
-                        && element.rect[0] + element.rect[2] <= row_rect[0] + row_rect[2] + 0.1,
-                    "faded palette text escaped its row: {:?} / {:?}",
-                    element.rect,
-                    row_rect
-                );
-            }
+            // Rows are single line now: the title is the only visible text, and
+            // the subtitle stays reachable through the row's accessibility label.
+            let element = elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some(long_title))
+                .expect("a faded palette row keeps its whole title");
+            assert!(
+                element.rect[0] >= row_rect[0] - 0.1
+                    && element.rect[0] + element.rect[2] <= row_rect[0] + row_rect[2] + 0.1,
+                "faded palette text escaped its row: {:?} / {:?}",
+                element.rect,
+                row_rect
+            );
+            let row_label = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(&row_key("long:1", 0)))
+                .and_then(|e| e.label.as_deref())
+                .expect("the row keeps an accessibility label");
+            assert!(row_label.contains(long_subtitle));
             runtime.key(rune::KeyEvent {
                 key: Key::Down,
                 mods: Default::default(),
@@ -836,6 +874,59 @@ mod tests {
             self.dismissed = true;
         }
         fn palette_refresh(&mut self) {}
+    }
+
+    #[test]
+    fn every_action_with_a_catalog_chord_renders_it() {
+        let items = Action::ALL
+            .iter()
+            .map(|action| Item::action(*action))
+            .collect();
+        let host = TestHost {
+            ui: CommandPaletteViewState::default(),
+            layer: Layer::Actions,
+            results: RankedResults {
+                items,
+                is_truncated: false,
+            },
+            selected: vec![],
+            dismissed: false,
+            back_handled: false,
+            query_changed_calls: 0,
+        };
+        let mut runtime = rune::Runtime::new(
+            host,
+            |host, cx| view(host, cx, &Kit::neutral(true)),
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let texts = elements
+            .iter()
+            .filter_map(|element| element.text.clone())
+            .collect::<Vec<_>>();
+        let mut checked = 0;
+        for action in Action::ALL {
+            let Some(name) = action.catalog_action() else {
+                continue;
+            };
+            for chord in crate::keybind_catalog::chord_labels(name).unwrap() {
+                assert!(
+                    texts.iter().any(|text| text == &chord),
+                    "{name} has catalog chord {chord} but the row does not render it"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "no catalogued palette action was checked");
+        // The actions list is grouped; the first header precedes Navigate rows.
+        assert!(elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some("command-palette-group-navigate-0")));
+        assert!(elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some("command-palette-group-app-22")));
     }
 
     #[test]

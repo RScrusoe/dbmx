@@ -1,8 +1,5 @@
-|group||true|false
-|button|Diagnostics|true|false
 |icon||true|false
 |icon||true|false
-|text||true|false
 |text||true|false
 |group||true|false
 |button|Set NULL|true|false
@@ -12,7 +9,7 @@
 |button|Cancel|true|false
 |group||true|false
 |group||true|false
-|button|Copy All|true|false
+|button|Copy all|true|false
 |button|Previous|true|false
 |button|Next|true|false
 |group||true|false
@@ -29,133 +26,79 @@
 |text||true|false
 |group||false|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
 |group||true|false
-|text||true|false
+|group||true|false
+|group||true|false
 |group||false|false
 |group||false|false
 |group||true|false
+|group||true|false
+|group||true|false
+|text||true|false
 |text||true|false
 |text||true|false
 |text||true|false
 |group||true|false
 |text||true|false
+|group||true|false
 |group||true|false
 |text||true|false
 |text||true|false
@@ -165,12 +108,12 @@
 |text||true|false
 |text||true|false
 |text||true|false
-|group||true|false
-|group||true|false
 |text||true|false
+|text||true|false
+|group||true|false
+|group||true|false
 |group||true|false
 |button|Refresh tables|true|false
-|icon||true|false
 |group||false|false
 |text||true|false
 15:fixture-profile16:fixture_database14:fixture_events:pk:0f8860f4b5ca33e4|row||true|false
@@ -250,15 +193,14 @@
 54\|schema:15:fixture-profile16:fixture_database14:fixture_events\|column:1:state|gridcell||true|false
 54\|schema:15:fixture-profile16:fixture_database14:fixture_events\|column:1:state|gridcell||true|false
 54\|schema:15:fixture-profile16:fixture_database14:fixture_events\|column:1:state|gridcell||true|false
+access-mode-badge|group||true|false
 add-context-tab|button|New tab|true|false
 app-mounted-overlays|group||true|false
 autofit-flush|none||false|false
-back-to-connections|button|Connections|true|false
+browse-actions-menu-trigger|group||true|false
+browse-actions-trigger|button|Copy / export|true|false
 browse-auto-refresh|button|Auto: Off|true|false
-browse-copy-selected|button|Copy rows|true|false
-browse-copy-sql|button|Copy SQL|true|false
-browse-export-full-table|button|Export full table…|true|false
-browse-export-open|button|Export selected…|true|false
+browse-auto-refresh-menu-trigger|group||true|false
 browse-filter-editor|group||true|false
 browse-find-toggle|button|Find in page|true|false
 browse-grid|grid|Database table rows|true|false
@@ -266,11 +208,11 @@ browse-grid-inspector|group||true|false
 browse-main-column|group||true|false
 browse-page-cluster|group||true|false
 browse-page-first|button|First page|true|false
+browse-page-last|button|Last page|true|false
 browse-page-next|button|Next page|true|false
 browse-page-previous|button|Previous page|true|false
 browse-page-refresh|button|Refresh page|true|false
 browse-status-footer|group||true|false
-browse-stop-loading|button|Stop loading|true|false
 browse-table-heading|heading||true|false
 cell-editor-find|textbox||true|false
 cell-editor-find-field|group||true|false
@@ -291,6 +233,7 @@ chevron|icon||true|false
 chevron|icon||true|false
 connection-edit|button|Edit connection|true|false
 content|group||false|false
+content|group||false|false
 content|group||true|false
 context-tab-active-mark-rune-tab-1|group||true|false
 context-tab-body-rune-tab-1|group||true|false
@@ -301,25 +244,88 @@ context-tab-strip|tablist|Context tabs|true|false
 context-tab-strip-items|group||true|false
 context-tab-strip-scroll|group||true|false
 control|group||true|false
+control|group||true|false
 database-name-trigger|button|fixture_database|true|false
 database-select-trigger|button|Change…|true|false
 filter-column-#-trigger|combobox|Column|true|false
 filter-column-trigger|group||true|false
 filter-editor-add|button|Add filter|true|false
-filter-editor-apply|button|Apply filters|true|false
+filter-editor-apply|button|Apply|true|false
 filter-editor-clear|button|Clear filters|true|false
-filter-editor-toggle-all|button|Check all|true|false
+filter-editor-toggle-all|checkbox|Enable all filters|true|false
 filter-enabled-#|checkbox|Filter enabled|true|false
 filter-header-scroll|group||true|false
 filter-operator-#-trigger|combobox|Operator|true|false
-filter-remove-#|button|Remove|true|false
+filter-remove-#|button|Remove filter row|true|false
 filter-row-#|group||true|false
 filter-row-scroll-#|group||true|false
 filter-value|group||true|false
 filter-value-#|textbox||true|false
 fixture_events|listitem|fixture_events|true|false
+grid-cell-0-0|text||true|false
+grid-cell-0-1|text||true|false
+grid-cell-0-2|text||true|false
+grid-cell-0-3|text||true|false
+grid-cell-0-4|text||true|false
+grid-cell-1-0|text||true|false
+grid-cell-1-1|text||true|false
+grid-cell-1-2|text||true|false
+grid-cell-1-3|text||true|false
+grid-cell-1-4|text||true|false
+grid-cell-10-0|text||true|false
+grid-cell-10-1|text||true|false
+grid-cell-10-2|text||true|false
+grid-cell-10-3|text||true|false
+grid-cell-10-4|text||true|false
+grid-cell-11-0|text||true|false
+grid-cell-11-1|text||true|false
+grid-cell-11-2|text||true|false
+grid-cell-11-3|text||true|false
+grid-cell-11-4|text||true|false
+grid-cell-2-0|text||true|false
+grid-cell-2-1|text||true|false
+grid-cell-2-2|text||true|false
+grid-cell-2-3|text||true|false
+grid-cell-2-4|text||true|false
+grid-cell-3-0|text||true|false
+grid-cell-3-1|text||true|false
+grid-cell-3-2|text||true|false
+grid-cell-3-3|text||true|false
+grid-cell-3-4|text||true|false
+grid-cell-4-0|text||true|false
+grid-cell-4-1|text||true|false
+grid-cell-4-2|text||true|false
+grid-cell-4-3|text||true|false
+grid-cell-4-4|text||true|false
+grid-cell-5-0|text||true|false
+grid-cell-5-1|text||true|false
+grid-cell-5-2|text||true|false
+grid-cell-5-3|text||true|false
+grid-cell-5-4|text||true|false
+grid-cell-6-0|text||true|false
+grid-cell-6-1|text||true|false
+grid-cell-6-2|text||true|false
+grid-cell-6-3|text||true|false
+grid-cell-6-4|text||true|false
+grid-cell-7-0|text||true|false
+grid-cell-7-1|text||true|false
+grid-cell-7-2|text||true|false
+grid-cell-7-3|text||true|false
+grid-cell-7-4|text||true|false
+grid-cell-8-0|text||true|false
+grid-cell-8-1|text||true|false
+grid-cell-8-2|text||true|false
+grid-cell-8-3|text||true|false
+grid-cell-8-4|text||true|false
+grid-cell-9-0|text||true|false
+grid-cell-9-1|text||true|false
+grid-cell-9-2|text||true|false
+grid-cell-9-3|text||true|false
+grid-cell-9-4|text||true|false
 header|row||true|false
 horizontal|group||true|false
+icon|icon||true|false
+icon|icon||true|false
 icon|icon||true|false
 icon|icon||true|false
 icon|icon||true|false
@@ -356,15 +362,12 @@ label|text||true|false
 label|text||true|false
 label|text||true|false
 label|text||true|false
-label|text||true|false
-label|text||true|false
-label|text||true|false
-label|text||true|false
 line|group||true|false
 line|group||true|false
 line|group||true|false
 line|group||false|false
 line|group||true|false
+mark|icon||true|false
 mark|icon||true|false
 page-size-trigger|combobox|Rows|true|false
 resize|separator|Resize created_at|true|false
@@ -374,7 +377,7 @@ resize|separator|Resize payload|false|false
 resize|separator|Resize state|true|false
 route-browse|button|Browse|true|false
 route-overview|button|Overview|true|false
-route-settings|button|Settings|true|false
+route-settings|listitem|Settings|true|false
 route-sql|button|Query|true|false
 rows|group||true|false
 rule|group||true|false
@@ -391,13 +394,16 @@ start-shell|group||true|false
 start-sidebar|group||true|false
 status-bar|group||true|false
 status-bar-count|text||true|false
+status-bar-diagnostics|button|Diagnostics|true|false
 table-context|group||true|false
 table-context-count|text||true|false
 table-context-database|text||true|false
 table-context-divider|group||true|false
 table-context-profile|text||true|false
 table-context-status|text||true|false
+table-context-status-dot|group||true|false
 table-context-status-row|group||true|false
+table-reconnect|button|Reconnect|true|false
 table-search|textbox||true|false
 table-section-all|group||true|false
 table-sidebar-list|group||true|false

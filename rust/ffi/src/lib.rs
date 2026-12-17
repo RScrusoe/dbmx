@@ -2236,6 +2236,39 @@ impl ExplorerEngine {
         )
     }
 
+    /// Moves one profile between folders. The credential, transport settings,
+    /// access mode and cached explorer state are deliberately untouched.
+    ///
+    /// # Errors
+    /// Returns `ExplorerError::InvalidProfile` for an invalid ID or folder and
+    /// `ExplorerError::Persistence` when the store update fails.
+    pub fn set_profile_folder(
+        &self,
+        profile_id: String,
+        folder: Option<String>,
+    ) -> Result<bool, ExplorerError> {
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_profile_id(&profile_id)?;
+                if let Some(folder) = folder.as_deref() {
+                    if folder.is_empty()
+                        || folder.len() > 128
+                        || folder.contains('\0')
+                        || folder.trim() != folder
+                    {
+                        return Err(ExplorerError::InvalidProfile);
+                    }
+                }
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                store
+                    .connection_profiles()
+                    .set_folder(&ConnectionProfileId::new(profile_id), folder.as_deref())
+                    .map_err(|_| ExplorerError::Persistence)
+            }),
+            ExplorerError::Initialization,
+        )
+    }
+
     /// Deletes a profile and its credential atomically.
     pub fn delete_profile(&self, profile_id: String) -> Result<bool, ExplorerError> {
         catch_export_panic(
@@ -10416,6 +10449,54 @@ mod tests {
         assert!(engine
             .write_app_setting(String::new(), "v".to_owned())
             .is_err());
+    }
+
+    #[test]
+    fn set_profile_folder_moves_only_the_folder() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let saved = engine
+            .save_profile(ConnectionProfileInput {
+                id: "moving-profile".into(),
+                name: "Moving".into(),
+                host: "db.example.test".into(),
+                port: 3306,
+                username: "reader".into(),
+                password: "secret".into(),
+                replace_saved_password: true,
+                access_mode: ProfileAccessMode::ReadWrite,
+                tls_mode: ProfileTlsMode::Required,
+                default_database: None,
+                folder: None,
+                engine: ProfileEngine::MySql,
+                d1_account_id: None,
+            })
+            .expect("profile saves");
+
+        assert!(engine
+            .set_profile_folder(saved.id.clone(), Some("Staging".into()))
+            .expect("folder move succeeds"));
+        let moved = engine
+            .list_profiles()
+            .expect("profiles list")
+            .into_iter()
+            .find(|profile| profile.id == saved.id)
+            .expect("moved profile");
+        assert_eq!(moved.folder.as_deref(), Some("Staging"));
+        assert_eq!(moved.access_mode, ProfileAccessMode::ReadWrite);
+        assert_eq!(moved.host, "db.example.test");
+
+        assert!(engine
+            .set_profile_folder(saved.id.clone(), Some(" Stage ".into()))
+            .is_err());
+        assert!(engine.set_profile_folder(String::new(), None).is_err());
     }
 
     #[test]

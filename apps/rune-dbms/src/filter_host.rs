@@ -62,6 +62,14 @@ impl FilterEditorHost for State {
         self.grid.column_metadata()
     }
 
+    fn filter_editor_expanded(&self) -> bool {
+        self.filter_editor_expanded
+    }
+
+    fn set_filter_editor_expanded(&mut self, expanded: bool) {
+        self.filter_editor_expanded = expanded;
+    }
+
     fn has_applied_filters(&self) -> bool {
         !self.browse.filters.is_empty()
     }

@@ -42,7 +42,9 @@ use my_dbms_ffi::{
     ColumnChunk, ColumnKind, TableColumnRecord, TablePageRecord, TableSortDirection,
 };
 use rune::{el, text, Align, El, Tx};
-use rune_kit::{Cell, Menu, MenuEntry, MenuItem, SortDir, Table, TableColumn, TableState};
+use rune_kit::{
+    Cell, Menu, MenuEntry, MenuItem, SortDir, Table, TableColumn, TableState, TableStyle,
+};
 
 #[path = "grid_cell_menu.rs"]
 pub mod cell_menu;
@@ -64,6 +66,38 @@ static DIFF_WASH_FADE: &[rune::Beat] = &[
     rune::Beat::new(0.16).opacity(1.0),
 ];
 
+/// Solid triangles for the header's sort direction, so ascending and
+/// descending read at a glance. The kit's chevrons stay elsewhere.
+static SORT_ASCENDING: rune::Icon = rune::Icon {
+    name: "dbmx-sort-ascending",
+    view: 16.0,
+    body: r#"<path d="M8 4.5L12 10.5H4L8 4.5Z" fill="currentColor"/>"#,
+};
+static SORT_DESCENDING: rune::Icon = rune::Icon {
+    name: "dbmx-sort-descending",
+    view: 16.0,
+    body: r#"<path d="M4 5.5H12L8 11.5L4 5.5Z" fill="currentColor"/>"#,
+};
+
+/// The grid's table style: header rules from the shared border token and a
+/// selection wash from the grid tokens. Everything else is the kit default.
+fn table_style(kit: &rune_kit::Kit) -> TableStyle {
+    TableStyle {
+        selected: kit.alpha(kit.c.text_accent, crate::theme::grid::SELECTED_ALPHA),
+        rule: kit.c.border_weak,
+        ..TableStyle::from_kit(kit)
+    }
+}
+
+/// Same kit, with the table header's sort chevrons replaced by solid
+/// triangles. Only the table build sees this copy.
+fn sort_glyph_kit(kit: &rune_kit::Kit) -> rune_kit::Kit {
+    let mut sorted = kit.clone();
+    sorted.glyph.chevron_up = &SORT_ASCENDING;
+    sorted.glyph.chevron_down = &SORT_DESCENDING;
+    sorted
+}
+
 #[derive(Clone, Debug)]
 struct GridColumn {
     id: String,
@@ -78,6 +112,10 @@ struct GridColumn {
 struct GridRow {
     id: String,
     values: Vec<String>,
+    /// Render-only projection of `values` with embedded line breaks flattened.
+    /// `None` when the display text is already single-line, so the common case
+    /// costs no extra allocation; the exact `values` text is never mutated.
+    render_values: Vec<Option<String>>,
     raw_values: Vec<Option<String>>,
     truncated: Vec<bool>,
     nulls: Vec<bool>,
@@ -705,6 +743,12 @@ impl GridState {
     pub fn take_pending_cell_activation(&mut self) -> Option<(usize, usize)> {
         self.pending_cell_activation.take()
     }
+    /// The typed menu target for the cell under the pointer, if any. Used by
+    /// the ⌥-click shortcut so it shares the context menu's exact identity.
+    pub fn hovered_cell_target(&self) -> Option<cell_menu::CellTarget> {
+        let (row, column) = self.hovered_cell?;
+        cell_menu::target_at(self, row, column)
+    }
     pub fn find_count_text(&self) -> String {
         grid_find::count_text(self.find_current, self.find_matches.len(), &self.find_query)
     }
@@ -859,7 +903,10 @@ impl GridState {
     fn cell_view(&self, visible_row: usize, column: usize) -> Option<CellView<'_>> {
         let source_row = self.visible_source_row(visible_row)?;
         let row = self.rows.get(source_row)?;
-        let value = row.values.get(column)?.as_str();
+        let value = match row.render_values.get(column).and_then(Option::as_deref) {
+            Some(flattened) => flattened,
+            None => row.values.get(column)?.as_str(),
+        };
         let is_null = row.nulls.get(column).copied().unwrap_or(false);
         let changed = self.diff.as_ref().is_some_and(|diff| {
             diff.changed_cell_set
@@ -932,6 +979,43 @@ impl GridState {
             .and_then(|item| item.truncated.get(column))
             .copied()
             .unwrap_or(false)
+    }
+
+    /// Truncated cells inside `rows`, limited to the export column scope, so a
+    /// caller can fetch exactly the values a copy or export would reject.
+    pub fn truncated_cells_in_rows(&self, rows: &[usize]) -> Vec<(usize, usize)> {
+        let columns = self
+            .export_column_scope()
+            .unwrap_or_else(|| (0..self.column_count()).collect());
+        let mut cells = Vec::new();
+        for &row in rows {
+            for &column in &columns {
+                if self.cell_is_truncated(row, column) {
+                    cells.push((row, column));
+                }
+            }
+        }
+        cells
+    }
+
+    /// Installs a complete value fetched for a truncated preview. Only this
+    /// cell stops being a preview; the page keeps its identity and every other
+    /// cell stays byte-identical.
+    pub fn install_full_cell_value(&mut self, row: usize, column: usize, value: Option<String>) {
+        let Some(item) = self.rows.get_mut(row) else {
+            return;
+        };
+        if column >= item.values.len() {
+            return;
+        }
+        let text = value.clone().unwrap_or_default();
+        item.render_values[column] = match flatten_cell_display(&text) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(flattened) => Some(flattened),
+        };
+        item.raw_values[column] = value;
+        item.values[column] = text;
+        item.truncated[column] = false;
     }
 
     /// Selected bounded page rows, in canonical ascending page-index order.
@@ -1312,10 +1396,18 @@ pub fn prepare_page_with_timestamps(
             let raw_values = decoded.iter().map(|(raw, _)| raw.clone()).collect();
             let truncated = decoded.iter().map(|(_, truncated)| *truncated).collect();
             let nulls = decoded.iter().map(|(raw, _)| raw.is_none()).collect();
+            let render_values = values
+                .iter()
+                .map(|value| match flatten_cell_display(value) {
+                    Cow::Borrowed(_) => None,
+                    Cow::Owned(flattened) => Some(flattened),
+                })
+                .collect();
             let id = row_identity(&table_key, page, row, &primary_keys, &columns, &row_to_slot);
             GridRow {
                 id,
                 values,
+                render_values,
                 raw_values,
                 truncated,
                 nulls,
@@ -1498,13 +1590,37 @@ fn flatten_cell_display(value: &str) -> Cow<'_, str> {
     )
 }
 
+/// Paint-only highlights over the matched substring inside a cell. The current
+/// match cell is stronger; every other hit keeps a light accent wash.
+fn find_match_highlights(
+    value: &str,
+    query: &str,
+    current_cell: bool,
+    accent: rune::Color,
+    text_color: rune::Color,
+) -> Vec<rune::TextHighlight> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let background = accent.alpha(if current_cell { 0.45 } else { 0.22 });
+    grid_find::match_ranges(value, query)
+        .into_iter()
+        .enumerate()
+        .map(|(index, range)| {
+            rune::TextHighlight::new(range, background)
+                .color(text_color)
+                .key(format!("grid-find-match-{index}"))
+        })
+        .collect()
+}
+
 fn refresh_highlight_colors(dark: bool) -> (rune::Color, rune::Color, rune::Color) {
     let colors = if dark {
         ["#194632", "#245E41", "#A7F3C2"]
     } else {
         ["#D4F2DF", "#A8E7BC", "#0D482A"]
     };
-    let [row, cell, text] = colors.map(|color| rune::color::hex(color).expect("valid diff color"));
+    let [row, cell, text] = colors.map(crate::theme::color);
     (row.alpha(0.94), cell, text)
 }
 
@@ -1528,10 +1644,10 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
     let cell_font = kit.ty.mono.features("'tnum' 1");
     let cell_text = kit.c.text_base;
     let muted_text = kit.c.text_muted;
-    let find_wash = kit.c.text_accent.alpha(0.30);
+    let find_accent = kit.c.text_accent;
     let (new_row_fill, diff_wash, diff_text) = refresh_highlight_colors(kit.dark);
     // Keep the cell wash behind the value so only the fill animates.
-    let with_wash = move |base: El, changed: bool, hit: bool| {
+    let with_wash = move |base: El, changed: bool| {
         if changed {
             el().w_full()
                 .h_full()
@@ -1541,15 +1657,6 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                         .radius(3.0)
                         .sequence(rune::Sequence::new(DIFF_WASH_FADE))
                         .key("diff-wash"),
-                )
-                .child(base)
-        } else if hit {
-            el().w_full()
-                .h_full()
-                .child(
-                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .fill(find_wash)
-                        .key("find-wash"),
                 )
                 .child(base)
         } else {
@@ -1621,8 +1728,13 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
         })
         .collect::<Vec<_>>();
 
+    let grid_style = table_style(kit);
+    let cell_pad = grid_style.cell_pad;
+    let selected_accent = kit.c.text_accent;
+    let sort_kit = sort_glyph_kit(kit);
     let mut table = Table::new(table_state, table_state_mut, row_count, row_id::<S>)
         .name("Database table rows")
+        .style(grid_style)
         .row_drag_select(true)
         .zebra(true)
         .row_highlight(
@@ -1650,57 +1762,113 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                 changed,
                 hit,
             } = view;
-            let display = flatten_cell_display(value);
-            let value = display.as_ref();
+            let numeric = state
+                .grid_state()
+                .columns
+                .get(column_index)
+                .is_some_and(|column| is_numeric_type(&column.data_type));
+            let selected = column_index == 0
+                && state
+                    .grid_state()
+                    .table_state()
+                    .is_selected(row_id(state, row).as_ref());
+            let cell_key = format!("grid-cell-{row}-{column_index}");
+            // Header and cells share one alignment: numeric columns sit at the
+            // end, everything else at the start. A selected row also carries a
+            // leading accent bar, pinned so it never shifts the text.
+            let decorate = |line: El| {
+                let mut line = line;
+                if numeric {
+                    line = line.justify_end();
+                }
+                if selected {
+                    line = line.child(
+                        el().pin(Some(-cell_pad), Some(0.0), None, Some(0.0))
+                            .w(crate::theme::grid::SELECTED_BAR)
+                            .fill(selected_accent),
+                    );
+                }
+                line
+            };
+            // NULL and the empty string are different facts, so they never
+            // share the blank look: NULL is an italic "NULL", "" a "''" marker.
+            let missing = is_null || value.is_empty();
+            let display_value = if is_null && value != "—" {
+                "NULL"
+            } else if value.is_empty() {
+                "\"\""
+            } else {
+                value
+            };
+            let value_font = if missing {
+                cell_font.italic()
+            } else if changed {
+                changed_font
+            } else {
+                cell_font
+            };
+            let value_color = if missing {
+                muted_text
+            } else if changed {
+                diff_text
+            } else {
+                cell_text
+            };
+            let highlights = if hit {
+                let grid = state.grid_state();
+                let current_cell = grid
+                    .find_matches
+                    .get(grid.find_current)
+                    .is_some_and(|m| m.row == source_row && m.column == column_index);
+                find_match_highlights(
+                    display_value,
+                    &grid.find_query,
+                    current_cell,
+                    find_accent,
+                    cell_text,
+                )
+            } else {
+                Vec::new()
+            };
             if on_cell_open.is_some() || on_cell_intent.is_some() {
-                let value = value.to_owned();
-                let content = text(value.clone())
-                    .font(if changed { changed_font } else { cell_font })
-                    .color(if changed {
-                        diff_text
-                    } else if is_null {
-                        muted_text
-                    } else {
-                        cell_text
-                    })
+                let raw_value = value.to_owned();
+                let content = text(display_value.to_owned())
+                    .key(cell_key)
+                    .font(value_font)
+                    .color(value_color)
                     .truncate()
                     .shrink()
                     .min_w(0.0)
-                    .help_when_truncated(value);
+                    .help_when_truncated(raw_value)
+                    .text_highlights(highlights.clone());
                 let row_index = source_row;
                 let column = column_index;
-                let content = el()
-                    .w_full()
-                    .h_full()
-                    .center_y()
-                    .child(content)
-                    .on_hover_change(move |state: &mut S, inside, _| {
-                        let grid = state.grid_state_mut();
-                        if inside {
-                            grid.hovered_cell = Some((row_index, column));
-                        } else if grid.hovered_cell == Some((row_index, column)) {
-                            grid.hovered_cell = None;
-                        }
-                    });
-                Cell::el(with_wash(content, changed, hit))
-            } else if is_null {
-                let content = text(value)
-                    .font(if changed { changed_font } else { cell_font })
-                    .color(if changed { diff_text } else { muted_text })
-                    .truncate()
-                    .shrink()
-                    .min_w(0.0);
-                let cell = el().w_full().h_full().center_y().child(content);
-                Cell::el(with_wash(cell, changed, hit))
+                let content = decorate(
+                    el().w_full()
+                        .h_full()
+                        .center_y()
+                        .child(content)
+                        .on_hover_change(move |state: &mut S, inside, _| {
+                            let grid = state.grid_state_mut();
+                            if inside {
+                                grid.hovered_cell = Some((row_index, column));
+                            } else if grid.hovered_cell == Some((row_index, column)) {
+                                grid.hovered_cell = None;
+                            }
+                        }),
+                );
+                Cell::el(with_wash(content, changed))
             } else {
-                let content = text(value)
-                    .font(if changed { changed_font } else { cell_font })
-                    .color(if changed { diff_text } else { cell_text })
+                let content = text(display_value)
+                    .key(cell_key)
+                    .font(value_font)
+                    .color(value_color)
                     .truncate()
                     .shrink()
-                    .min_w(0.0);
-                let cell = el().w_full().h_full().center_y().child(content);
-                Cell::el(with_wash(cell, changed, hit))
+                    .min_w(0.0)
+                    .text_highlights(highlights);
+                let cell = decorate(el().w_full().h_full().center_y().child(content));
+                Cell::el(with_wash(cell, changed))
             }
         })
         .on_sort(move |state, id, direction, tx| {
@@ -1776,7 +1944,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
     let flush_pending = autofit_enabled && !state.grid_state().autofit_pending.borrow().is_empty();
     let table = table
         .horizontal_scroll(true)
-        .build(state, kit)
+        .build(state, &sort_kit)
         // The table owns x, so its header and vertical body move together.
         // Keep the focusable table as the root (callers assign browse-grid).
         .on_layout_tx(|state: &mut S, [x, y, _, _], tx| {
@@ -2146,38 +2314,83 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                 let count = state.grid_state().selected_row_indices().len().max(1);
                 actions.push(cell_menu::CellMenuIntent::DeleteRow(count));
             }
-            // Same typed serializer, visible-column scope and truncation gate
-            // as the export chooser. Render once while the menu is built so a
-            // truncated preview disables the item instead of copying a lie.
-            let markdown_copy = state
-                .grid_state()
-                .selected_rows_typed(
-                    state.grid_state().table_key.as_str(),
-                    TypedExportFormat::Markdown,
-                    &ExportOptions::default(),
-                )
-                .ok();
-            for action in actions {
+            let layout = cell_menu::layout(&actions);
+            let item = |action: cell_menu::CellMenuIntent| {
                 let item_target = target.clone();
-                if action == cell_menu::CellMenuIntent::CopyValue {
-                    let copied_markdown = markdown_copy.clone();
-                    menu = menu.item(
-                        MenuItem::new("Copy as Markdown")
-                            .disabled(copied_markdown.is_none())
-                            .on_select_tx(move |state: &mut S, tx| {
-                                if let Some(text) = &copied_markdown {
-                                    tx.copy(text.clone());
-                                }
-                                state.grid_state_mut().cell_menu = None;
-                            }),
-                    );
+                let mut item = MenuItem::new(action.label());
+                if let Some(shortcut) = action.shortcut() {
+                    item = item.shortcut(shortcut);
                 }
-                menu = menu.item(MenuItem::new(action.label()).on_select_tx(
-                    move |state: &mut S, tx| {
-                        callback(state, item_target.clone(), action, tx);
-                        state.grid_state_mut().cell_menu = None;
-                    },
-                ));
+                item.on_select_tx(move |state: &mut S, tx| {
+                    callback(state, item_target.clone(), action, tx);
+                    state.grid_state_mut().cell_menu = None;
+                })
+            };
+            if layout.copy_value {
+                menu = menu.item(item(cell_menu::CellMenuIntent::CopyValue));
+            }
+            if let Some(operator) = layout.primary_filter {
+                menu = menu.item(item(cell_menu::CellMenuIntent::Filter(operator)));
+            }
+            if let Some(operator) = layout.secondary_filter {
+                menu = menu.item(item(cell_menu::CellMenuIntent::Filter(operator)));
+            }
+            if !layout.filter_overflow.is_empty() {
+                let entries = layout
+                    .filter_overflow
+                    .iter()
+                    .map(|operator| {
+                        MenuEntry::item(item(cell_menu::CellMenuIntent::Filter(*operator)))
+                    })
+                    .collect();
+                menu = menu.item(MenuItem::new("Filter by value").submenu(entries, true));
+            }
+            menu = menu.separator();
+            if layout.open {
+                menu = menu.item(item(cell_menu::CellMenuIntent::Open));
+            }
+            if layout.inspect {
+                menu = menu.item(item(cell_menu::CellMenuIntent::InspectRow));
+            }
+            if layout.copy_value || !layout.more.is_empty() {
+                let mut entries = Vec::new();
+                if layout.copy_value {
+                    let copy_entries = [
+                        TypedExportFormat::Json,
+                        TypedExportFormat::Markdown,
+                        TypedExportFormat::Csv,
+                        TypedExportFormat::JsonLines,
+                        TypedExportFormat::InsertSql,
+                    ]
+                    .into_iter()
+                    .map(|format| {
+                        let row_target = target.clone();
+                        MenuEntry::item(
+                            MenuItem::new(cell_menu::format_label(format)).on_select_tx(
+                                move |state: &mut S, tx| {
+                                    callback(
+                                        state,
+                                        row_target.clone(),
+                                        cell_menu::CellMenuIntent::CopyRowAs(format),
+                                        tx,
+                                    );
+                                    state.grid_state_mut().cell_menu = None;
+                                },
+                            ),
+                        )
+                    })
+                    .collect();
+                    entries.push(MenuEntry::item(
+                        MenuItem::new("Copy row as").submenu(copy_entries, true),
+                    ));
+                }
+                entries.extend(
+                    layout
+                        .more
+                        .iter()
+                        .map(|action| MenuEntry::item(item(*action))),
+                );
+                menu = menu.item(MenuItem::new("More").submenu(entries, true));
             }
             let anchor = menu
                 .on_close(|state: &mut S| state.grid_state_mut().cell_menu = None)
@@ -2449,6 +2662,22 @@ mod tests {
     use super::*;
     use my_dbms_ffi::{ColumnChunk, ColumnKind, TableSortInput};
 
+    #[test]
+    fn table_style_selected_fill_uses_the_alpha_token() {
+        let kit = rune_theme_opencode::kit(true);
+        let style = table_style(&kit);
+        assert_eq!(
+            style.selected,
+            kit.alpha(kit.c.text_accent, crate::theme::grid::SELECTED_ALPHA),
+            "the selected row reads its wash from theme::grid::SELECTED_ALPHA"
+        );
+        assert_eq!(style.selected.a, crate::theme::grid::SELECTED_ALPHA);
+        assert_ne!(
+            style.selected, style.stripe,
+            "selection is not the zebra tint"
+        );
+    }
+
     fn page(values: &[i64]) -> TablePageRecord {
         TablePageRecord {
             columns: Some(vec![TableColumnRecord {
@@ -2634,7 +2863,7 @@ mod tests {
     }
 
     #[test]
-    fn local_sort_source_decodes_bytes_and_rejects_malformed_hex() {
+    fn local_sort_source_decodes_bytes_and_rejects_malformed_color() {
         let source = LocalSortSource {
             table_key: "profile/db/blob_table".into(),
             column: 0,
@@ -2943,6 +3172,22 @@ mod tests {
     }
 
     #[test]
+    fn multiline_cell_text_is_flattened_for_render_only() {
+        let mut state = GridState::default();
+        let page = text_page(&[Some("line one\nline two\r\nline three")], &[], 0);
+        state.install_page(prepare_page("profile/db/table", &page, None).unwrap());
+
+        assert_eq!(
+            state.display_cell_value(0, 0),
+            Some("line one\nline two\r\nline three")
+        );
+        assert_eq!(
+            state.cell_view(0, 0).map(|view| view.value),
+            Some("line one line two line three")
+        );
+    }
+
+    #[test]
     fn selected_csv_uses_schema_order_and_rejects_truncated_preview() {
         let mut state = GridState::default();
         let page = text_page(&[None, Some("NULL"), Some("preview")], &[0b0000_0010], 0);
@@ -2992,10 +3237,10 @@ mod tests {
         assert_eq!(state.selected_row_indices(), vec![1]);
         state.find_next(); // wrap to second match
         assert_eq!(state.selected_row_indices(), vec![3]);
-        assert_eq!(state.find_count_text(), "2 of 2");
+        assert_eq!(state.find_count_text(), "2 / 2");
         state.find_previous();
         assert_eq!(state.selected_row_indices(), vec![1]);
-        assert_eq!(state.find_count_text(), "1 of 2");
+        assert_eq!(state.find_count_text(), "1 / 2");
 
         state.set_find_query(String::new());
         assert_eq!(state.visible_row_count(), 4);
@@ -3965,7 +4210,7 @@ mod tests {
     }
 
     #[test]
-    fn cell_menu_copy_as_markdown_copies_an_escaped_gfm_table() {
+    fn cell_menu_offers_every_row_copy_format() {
         let mut page = activation_page();
         if let Some(chunk) = page.column_chunks.get_mut(0) {
             chunk.null_bitmap = vec![0b10];
@@ -3990,21 +4235,36 @@ mod tests {
         let clipboard = rune::clipboard::memory();
         runtime.use_clipboard(&clipboard);
         let elements = open_cell_menu(&mut runtime, &column_id);
-        assert!(
-            elements.iter().any(|element| {
-                element.role == "menuitem" && element.label.as_deref() == Some("Copy as Markdown")
-            }),
-            "Copy as Markdown is mounted in the cell menu"
-        );
-        choose_menu_item(&mut runtime, "Copy as Markdown");
+        for label in [
+            "Copy row as",
+            "JSON",
+            "Markdown",
+            "CSV",
+            "JSON Lines",
+            "SQL INSERT",
+        ] {
+            assert!(
+                elements
+                    .iter()
+                    .any(|element| element.role == "menuitem"
+                        && element.label.as_deref() == Some(label)),
+                "the cell menu offers {label}"
+            );
+        }
+        choose_menu_item(&mut runtime, "Markdown");
         assert_eq!(
-            clipboard.text().as_deref().map(String::as_str),
-            Some("| id | note |\n| --- | --- |\n| NULL | a\\|b\\\\c<br>x<br>y |\n")
+            runtime
+                .state
+                .intents
+                .iter()
+                .map(|(_, intent)| *intent)
+                .collect::<Vec<_>>(),
+            vec![cell_menu::CellMenuIntent::CopyRowAs(
+                TypedExportFormat::Markdown
+            )],
+            "the host owns the row copy"
         );
-        assert!(
-            runtime.state.intents.is_empty(),
-            "no host intent is dispatched"
-        );
+        assert_eq!(clipboard.text().as_deref(), None);
     }
 
     fn activation_page() -> TablePageRecord {
@@ -4185,20 +4445,20 @@ mod tests {
         assert_eq!(state.find_count(), 1);
         assert_eq!(state.visible_row_count(), 1);
         assert!(state.find_hit(0, 1));
-        assert_eq!(state.find_count_text(), "1 of 1");
+        assert_eq!(state.find_count_text(), "1 / 1");
 
         state.toggle_column_hidden("note");
         assert_eq!(state.find_count(), 0);
         assert_eq!(state.visible_row_count(), 0);
         assert!(!state.find_hit(0, 1), "a hidden cell cannot be highlighted");
-        assert_eq!(state.find_count_text(), "No matches");
+        assert_eq!(state.find_count_text(), "0 / 0");
         assert!(state.visible_to_source.is_empty());
 
         state.show_all_columns();
         assert_eq!(state.find_count(), 1);
         assert_eq!(state.visible_row_count(), 1);
         assert!(state.find_hit(0, 1));
-        assert_eq!(state.find_count_text(), "1 of 1");
+        assert_eq!(state.find_count_text(), "1 / 1");
     }
 
     #[test]
@@ -4261,6 +4521,31 @@ mod tests {
         assert_eq!(
             state.selected_rows_pasteboard_forms().unwrap_err(),
             ExportError::TruncatedPreview
+        );
+    }
+
+    #[test]
+    fn installing_a_fetched_full_value_clears_only_that_preview() {
+        let mut fixture = activation_page();
+        fixture.column_chunks[0].truncated_bitmap = vec![0b10];
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/table", &fixture, None).unwrap());
+        let row = state.row_identity_at(1).unwrap().to_owned();
+        state.table_state_mut().select(row);
+        assert_eq!(state.truncated_cells_in_rows(&[1]), vec![(1, 0)]);
+        assert_eq!(
+            state.selected_rows_csv().unwrap_err(),
+            ExportError::TruncatedPreview
+        );
+
+        state.install_full_cell_value(1, 0, Some("29".into()));
+
+        assert!(state.truncated_cells_in_rows(&[1]).is_empty());
+        assert!(!state.cell_is_truncated(1, 0));
+        assert_eq!(state.raw_cell_value(1, 0), Some("29"));
+        assert_eq!(
+            state.selected_rows_csv().unwrap(),
+            "id,note\r\n29,second row\r\n"
         );
     }
 
@@ -4369,7 +4654,7 @@ mod tests {
             rune::Env::new(false, 1.0),
         );
         open_cell_menu(&mut runtime, &column_id);
-        choose_menu_item(&mut runtime, "Filter = this value");
+        choose_menu_item(&mut runtime, "Filter = value");
         let (target, intent) = &runtime.state.intents[0];
         assert_eq!(target.source_row, 1);
         assert_eq!(target.schema_column, 1);
@@ -5751,10 +6036,8 @@ mod tests {
             );
             runtime.frame(0.0);
             runtime.frame(1.0);
-            let kit = rune_theme_opencode::kit(dark);
             let elements = runtime.elements();
             let (row_fill, diff_fill, diff_text) = refresh_highlight_colors(dark);
-            let find_fill = kit.c.text_accent.alpha(0.30);
             let band = elements
                 .iter()
                 .find(|e| e.fill == row_fill)
@@ -5765,7 +6048,17 @@ mod tests {
                 .expect("the band spans the full row");
             let row_id = added_row.key.clone().unwrap();
             assert_eq!(elements.iter().filter(|e| e.fill == diff_fill).count(), 1);
-            assert!(elements.iter().any(|e| e.fill == find_fill));
+            // Find is now a run highlight on the matched substring: the mark
+            // carries the run text, and the old full-cell wash is gone.
+            assert!(
+                elements
+                    .iter()
+                    .any(|e| e.role == "mark" && e.text.as_deref() == Some("row")),
+                "the matched substring is highlighted"
+            );
+            assert!(!elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("find-wash")));
             let (a, b) = (diff_fill.luminance(), diff_text.luminance());
             assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
 

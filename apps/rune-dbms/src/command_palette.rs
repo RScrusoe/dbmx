@@ -43,60 +43,166 @@ impl Table {
     }
 }
 
+/// Section a palette row belongs to. The actions list renders a header when
+/// the section changes, in this fixed order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Group {
+    Navigate,
+    Table,
+    Query,
+    Connection,
+    Diagnostics,
+    App,
+}
+
+impl Group {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Navigate => "Navigate",
+            Self::Table => "Table",
+            Self::Query => "Query",
+            Self::Connection => "Connection",
+            Self::Diagnostics => "Diagnostics",
+            Self::App => "App",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Navigate => "navigate",
+            Self::Table => "table",
+            Self::Query => "query",
+            Self::Connection => "connection",
+            Self::Diagnostics => "diagnostics",
+            Self::App => "app",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
     BrowseTable,
     RecentTables,
-    ChangeDatabase,
+    OpenDatabaseChooser,
+    NewTab,
+    DuplicateTab,
+    Back,
+    Forward,
     ChangeTable,
     RefreshPage,
     ReloadTables,
-    RefreshDatabaseCatalog,
-    DuplicateTab,
-    NewTab,
+    AddFilter,
     ClearFilters,
     ExportTable,
+    ToggleInspector,
     ProfileColumnData,
-    OpenSettings,
-    OpenDiagnostics,
     RefreshObjectCatalog,
+    ChangeDatabase,
+    Reconnect,
+    RefreshDatabaseCatalog,
+    CompareDatabases,
+    OpenDiagnostics,
+    ScanSchema,
+    OpenSettings,
+    OpenCheatSheet,
 }
 
 impl Action {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 24] = [
         Self::BrowseTable,
         Self::RecentTables,
-        Self::ChangeDatabase,
+        Self::OpenDatabaseChooser,
+        Self::NewTab,
+        Self::DuplicateTab,
+        Self::Back,
+        Self::Forward,
         Self::ChangeTable,
         Self::RefreshPage,
         Self::ReloadTables,
-        Self::RefreshDatabaseCatalog,
-        Self::DuplicateTab,
-        Self::NewTab,
+        Self::AddFilter,
         Self::ClearFilters,
         Self::ExportTable,
+        Self::ToggleInspector,
         Self::ProfileColumnData,
-        Self::OpenSettings,
+        Self::RefreshObjectCatalog,
+        Self::ChangeDatabase,
+        Self::Reconnect,
+        Self::RefreshDatabaseCatalog,
+        Self::CompareDatabases,
         Self::OpenDiagnostics,
+        Self::ScanSchema,
+        Self::OpenSettings,
+        Self::OpenCheatSheet,
     ];
+
+    pub fn group(self) -> Group {
+        match self {
+            Self::BrowseTable
+            | Self::RecentTables
+            | Self::OpenDatabaseChooser
+            | Self::NewTab
+            | Self::DuplicateTab
+            | Self::Back
+            | Self::Forward => Group::Navigate,
+            Self::ChangeTable
+            | Self::RefreshPage
+            | Self::ReloadTables
+            | Self::AddFilter
+            | Self::ClearFilters
+            | Self::ExportTable
+            | Self::ToggleInspector => Group::Table,
+            Self::ProfileColumnData | Self::RefreshObjectCatalog => Group::Query,
+            Self::ChangeDatabase
+            | Self::Reconnect
+            | Self::RefreshDatabaseCatalog
+            | Self::CompareDatabases => Group::Connection,
+            Self::OpenDiagnostics | Self::ScanSchema => Group::Diagnostics,
+            Self::OpenSettings | Self::OpenCheatSheet => Group::App,
+        }
+    }
+
+    /// The matching `keybind_catalog.rs` action name, when this palette action
+    /// is backed by a catalogued chord.
+    pub fn catalog_action(self) -> Option<&'static str> {
+        match self {
+            Self::NewTab => Some("New tab"),
+            Self::DuplicateTab => Some("Duplicate tab"),
+            Self::AddFilter => Some("Add filter"),
+            Self::ClearFilters => Some("Clear all filters"),
+            Self::ToggleInspector => Some("Toggle row inspector"),
+            Self::Back | Self::Forward => Some("Back / forward through table history"),
+            Self::OpenDiagnostics => Some("Toggle diagnostics"),
+            Self::OpenCheatSheet => Some("Show keyboard shortcuts"),
+            _ => None,
+        }
+    }
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::BrowseTable => "Quick Jump…",
-            Self::RecentTables => "Recent Tables…",
-            Self::ChangeDatabase => "Change database…",
+            Self::BrowseTable => "Quick jump…",
+            Self::RecentTables => "Recent tables…",
+            Self::OpenDatabaseChooser => "Open database chooser",
+            Self::NewTab => "New tab",
+            Self::DuplicateTab => "Duplicate tab",
+            Self::Back => "Back",
+            Self::Forward => "Forward",
             Self::ChangeTable => "Change table…",
             Self::RefreshPage => "Refresh page",
             Self::ReloadTables => "Reload tables",
-            Self::RefreshDatabaseCatalog => "Refresh database catalog",
-            Self::DuplicateTab => "Duplicate tab",
-            Self::NewTab => "New tab",
+            Self::AddFilter => "Add filter",
             Self::ClearFilters => "Clear filters",
             Self::ExportTable => "Export full table…",
+            Self::ToggleInspector => "Toggle inspector",
             Self::ProfileColumnData => "Profile column data…",
-            Self::OpenSettings => "Open Settings",
-            Self::OpenDiagnostics => "Open Diagnostics",
             Self::RefreshObjectCatalog => "Refresh object catalog",
+            Self::ChangeDatabase => "Change database…",
+            Self::Reconnect => "Reconnect",
+            Self::RefreshDatabaseCatalog => "Refresh database catalog",
+            Self::CompareDatabases => "Compare databases",
+            Self::OpenDiagnostics => "Open diagnostics",
+            Self::ScanSchema => "Scan schema",
+            Self::OpenSettings => "Open settings",
+            Self::OpenCheatSheet => "Keyboard shortcuts",
         }
     }
 
@@ -104,21 +210,30 @@ impl Action {
         match self {
             Self::BrowseTable => "Open a connection, database, and table in a new tab",
             Self::RecentTables => "Reopen a recently visited table in a new tab",
-            Self::ChangeDatabase => "Switch this tab to another database on the current connection",
+            Self::OpenDatabaseChooser => "Choose a database on the current connection",
+            Self::NewTab => "Open an empty tab",
+            Self::DuplicateTab => "Open this connection and database in a new tab",
+            Self::Back => "Return to the previous table in this tab",
+            Self::Forward => "Return to the next table in this tab",
             Self::ChangeTable => "Choose another table in the current database",
             Self::RefreshPage => "Refetch the current page with diff highlighting",
             Self::ReloadTables => "Refetch this database's table catalog",
-            Self::RefreshDatabaseCatalog => "Refetch the profile's database catalog",
-            Self::DuplicateTab => "Open this connection and database in a new tab",
-            Self::NewTab => "Open an empty tab",
+            Self::AddFilter => "Open the filter editor for this table",
             Self::ClearFilters => "Remove all filter rows from this table",
             Self::ExportTable => "Save every row of this table to a file",
+            Self::ToggleInspector => "Show or hide details for the selected row",
             Self::ProfileColumnData => {
                 "Profile a column of the current table over a bounded MySQL sample"
             }
-            Self::OpenSettings => "Show application settings",
-            Self::OpenDiagnostics => "Inspect SQL, latency, cache, and connection activity",
             Self::RefreshObjectCatalog => "Refetch this database's object-name catalog",
+            Self::ChangeDatabase => "Switch this tab to another database on the current connection",
+            Self::Reconnect => "Reconnect the current connection profile",
+            Self::RefreshDatabaseCatalog => "Refetch the profile's database catalog",
+            Self::CompareDatabases => "Compare this database's structure and rows with another",
+            Self::OpenDiagnostics => "Inspect SQL, latency, cache, and connection activity",
+            Self::ScanSchema => "Scan the current table's schema for problems",
+            Self::OpenSettings => "Show application settings",
+            Self::OpenCheatSheet => "Show every keyboard shortcut",
         }
     }
 
@@ -126,19 +241,28 @@ impl Action {
         match self {
             Self::BrowseTable => "browseTable",
             Self::RecentTables => "recentTables",
-            Self::ChangeDatabase => "changeDatabase",
+            Self::OpenDatabaseChooser => "openDatabaseChooser",
+            Self::NewTab => "newTab",
+            Self::DuplicateTab => "duplicateTab",
+            Self::Back => "back",
+            Self::Forward => "forward",
             Self::ChangeTable => "changeTable",
             Self::RefreshPage => "refreshPage",
             Self::ReloadTables => "reloadTables",
-            Self::RefreshDatabaseCatalog => "refreshDatabaseCatalog",
-            Self::DuplicateTab => "duplicateTab",
-            Self::NewTab => "newTab",
+            Self::AddFilter => "addFilter",
             Self::ClearFilters => "clearFilters",
             Self::ExportTable => "exportTable",
+            Self::ToggleInspector => "toggleInspector",
             Self::ProfileColumnData => "profileColumnData",
-            Self::OpenSettings => "openSettings",
-            Self::OpenDiagnostics => "openDiagnostics",
             Self::RefreshObjectCatalog => "refreshObjectCatalog",
+            Self::ChangeDatabase => "changeDatabase",
+            Self::Reconnect => "reconnect",
+            Self::RefreshDatabaseCatalog => "refreshDatabaseCatalog",
+            Self::CompareDatabases => "compareDatabases",
+            Self::OpenDiagnostics => "openDiagnostics",
+            Self::ScanSchema => "scanSchema",
+            Self::OpenSettings => "openSettings",
+            Self::OpenCheatSheet => "cheatSheet",
         }
     }
 }
@@ -346,7 +470,7 @@ impl Layer {
             Self::Connections => "Browse · Connection".into(),
             Self::BrowseDatabases { .. } => "Browse · Database".into(),
             Self::BrowseTables { .. } => "Browse · Table".into(),
-            Self::RecentTables => "Recent Tables".into(),
+            Self::RecentTables => "Recent tables".into(),
             Self::Databases => "Databases".into(),
             Self::Tables { .. } => "Tables".into(),
             Self::Actions => "Actions".into(),
@@ -910,7 +1034,7 @@ mod tests {
         a.id = "same-id".into();
         let r = Model.rank(&[a, b], "prod");
         assert_eq!(r.items.len(), 2);
-        assert_eq!(Action::ALL.len(), 14);
+        assert_eq!(Action::ALL.len(), 24);
         assert_eq!(Item::action(Action::RefreshPage).id, "action:refreshPage");
         assert_eq!(
             Item::action(Action::ProfileColumnData).id,
@@ -934,6 +1058,22 @@ mod tests {
             Item::table(table, "browse-table:", None).id,
             "browse-table:p:tenant:events"
         );
+    }
+
+    #[test]
+    fn actions_are_ordered_by_group_and_catalogued_chords_resolve() {
+        let groups: Vec<Group> = Action::ALL.iter().map(|action| action.group()).collect();
+        let mut sorted = groups.clone();
+        sorted.sort();
+        assert_eq!(groups, sorted, "Action::ALL keeps the fixed group order");
+        for action in Action::ALL {
+            if let Some(name) = action.catalog_action() {
+                assert!(
+                    crate::keybind_catalog::chord_labels(name).is_some(),
+                    "{name} is listed as a palette chord but missing from the catalog"
+                );
+            }
+        }
     }
 
     #[test]

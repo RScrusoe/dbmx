@@ -4,12 +4,12 @@
 //! stay meaningful; only the composition and visual weight change.
 
 use my_dbms_ffi::{TableFilterInput, TableFilterOperator};
-use rune::{col, icon, row, text, El, Icon, TextStyle};
+use rune::{col, icon, row, text, El, Icon, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, Kit};
 
 use crate::{
-    cancel_and_load_without_filters, request_table_page, retry_without_filters, State,
-    SLOW_LOAD_ESCAPE_SECS,
+    cancel_and_load_without_filters, profile_actions_host, request_table_page,
+    retry_without_filters, ConnectionStatus, State, SLOW_LOAD_ESCAPE_SECS,
 };
 
 const CARD_MAX_WIDTH: f32 = 560.0;
@@ -94,6 +94,8 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
                         .font(k.ty.body)
                         .color(k.c.text_base)
                         .wrap()
+                        .selectable(true)
+                        .selection_color(k.selection())
                         .key("browse-page-error"),
                 ),
         );
@@ -132,6 +134,37 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
                     .key("browse-page-retry-without-filters"),
             );
         }
+    }
+    if s.error.is_some() {
+        actions = actions.child(
+            Button::new("Copy error")
+                .variant(ButtonVariant::Neutral)
+                .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                    if let Some(error) = state.error.clone() {
+                        tx.copy(error);
+                        state.status = "Error copied".into();
+                    }
+                })
+                .build(k)
+                .key("browse-page-copy-error"),
+        );
+    }
+    if matches!(
+        s.connection_status,
+        ConnectionStatus::Disconnected | ConnectionStatus::Failed
+    ) {
+        actions = actions.child(
+            Button::new("Reconnect")
+                .variant(ButtonVariant::Neutral)
+                .help("Reconnect this profile")
+                .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                    if let Some(profile) = state.profile.clone() {
+                        profile_actions_host::request_reconnect(state, &profile, tx);
+                    }
+                })
+                .build(k)
+                .key("browse-page-reconnect"),
+        );
     }
     body = body.child(actions);
 
@@ -176,6 +209,74 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
                         .child(body),
                 ),
         )
+}
+
+/// The browse pane with no table chosen: recent tables as one-press chips and
+/// the shortcuts that reach the sidebar and the palette.
+pub(crate) fn no_table_selected(s: &State, k: &Kit) -> El {
+    let recents = crate::table_sidebar_navigation::recent_names(s);
+    let mut body = col()
+        .key("no-table-selected")
+        .w_full()
+        .grow(1.0)
+        .center()
+        .padding(24.0)
+        .gap(10.0)
+        .child(
+            text("No table selected")
+                .key("no-table-selected-title")
+                .font(crate::theme::text::heading())
+                .color(k.c.text_base),
+        )
+        .child(
+            text("Pick a table from the sidebar, or use a shortcut below.")
+                .key("no-table-selected-detail")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    if !recents.is_empty() {
+        let mut chips = row().gap(6.0).flex_wrap().justify_center();
+        for name in recents {
+            let target = name.clone();
+            chips = chips.child(
+                Button::new(name.clone())
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(rune_kit::ControlSize::Small)
+                    .help(format!("Open {name}"))
+                    .on_press(move |state: &mut State| {
+                        crate::choose_table(state, target.clone(), true)
+                    })
+                    .build(k)
+                    .key(format!("no-table-recent-{name}")),
+            );
+        }
+        body = body.child(
+            col()
+                .gap(6.0)
+                .child(text("Recent").font(k.ty.small).color(k.c.text_faint))
+                .child(chips),
+        );
+    }
+    let hints = [
+        ("Command palette", "Every action"),
+        ("Focus table search", "Search the sidebar"),
+        ("Move table selection", "Move through tables"),
+        ("Open highlighted table", "Open the highlighted table"),
+    ];
+    let mut hint_list = col().gap(4.0);
+    for (action, label) in hints {
+        let Some(chords) = crate::keybind_catalog::chord_labels(action) else {
+            continue;
+        };
+        hint_list = hint_list.child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(rune_kit::Keybind::new(&chords).build(k))
+                .child(text(label).font(k.ty.small).color(k.c.text_muted)),
+        );
+    }
+    body.child(hint_list)
 }
 
 fn applied_filters(s: &State, k: &Kit, slow: bool) -> El {

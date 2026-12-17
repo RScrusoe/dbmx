@@ -15,6 +15,7 @@ pub mod keys {
     pub const RECENT_TABLES: &str = "navigation.recentTables";
     pub const DEFAULT_TIMESTAMP_MODE: &str = "display.defaultTimestampMode";
     pub const THEME_MODE: &str = "display.themeMode";
+    pub const FOLDER_COLORS: &str = "display.folderColors";
 }
 
 /// Startup behavior chosen in Settings.

@@ -1,8 +1,5 @@
-|group||true|false
-|button|Diagnostics|true|false
 |icon||true|false
 |icon||true|false
-|text||true|false
 |text||true|false
 |group||true|false
 |group||true|false
@@ -12,10 +9,17 @@
 |group||false|false
 |group||true|false
 |group||true|false
+|button|Run options|true|false
+|group||true|false
+|button|Explain options|true|false
+|group||true|false
+|button|Export options|true|false
+|group||false|false
 |group||false|false
 |group||true|false
 |group||true|false
 |text||true|false
+|group||true|false
 |group||true|false
 |text||true|false
 |text||true|false
@@ -25,17 +29,17 @@
 |text||true|false
 |text||true|false
 |text||true|false
-|group||true|false
-|group||true|false
 |text||true|false
+|text||true|false
+|group||true|false
+|group||true|false
 |group||true|false
 |button|Refresh tables|true|false
-|icon||true|false
 |group||false|false
 |text||true|false
+access-mode-badge|group||true|false
 add-context-tab|button|New tab|true|false
 app-mounted-overlays|group||true|false
-back-to-connections|button|Connections|true|false
 browse-table-heading|heading||true|false
 chevron|icon||true|false
 chevron|icon||true|false
@@ -58,13 +62,13 @@ icon|icon||true|false
 icon|icon||true|false
 icon|icon||true|false
 icon|icon||true|false
+icon|icon||true|false
+icon|icon||true|false
+icon|icon||true|false
 input|textbox|Go to line|true|false
 input|textbox|Filter tables|true|false
 kit-root|group||true|false
 kit-root|group||true|false
-label|text||true|false
-label|text||true|false
-label|text||true|false
 label|text||true|false
 label|text||true|false
 label|text||true|false
@@ -80,22 +84,22 @@ query-console|group||true|false
 query-editor-frame|group||true|false
 query-editor-tools-trigger|combobox|Editor tools|true|false
 query-explain|button|Explain|true|false
+query-explain-menu-trigger|group||true|false
+query-export|button|Export|true|false
+query-export-menu-trigger|group||true|false
 query-format|button|Format|true|false
 query-goto-line|textbox||true|false
 query-history-open|button|History|true|false
 query-idle-prompt|group||true|false
 query-idle-prompt-suggestions|text||true|false
-query-plan-toggle|button|Show plan|true|false
 query-previous-run-hint-hidden|group||false|false
 query-row-limit-trigger|combobox|Query row limit|true|false
-query-run-all|button|Run Entire File|true|false
-query-run-current|button|Run Statement|true|false
-query-run-selection|button|Run selection|true|false
-query-stop|button|Cancel|true|false
+query-run-current|button|Run|true|false
+query-run-menu-trigger|group||true|false
 query-toolbar|group||true|false
 route-browse|button|Browse|true|false
 route-overview|button|Overview|true|false
-route-settings|button|Settings|true|false
+route-settings|listitem|Settings|true|false
 route-sql|button|Query|true|false
 sidebar-divider|group||true|false
 sidebar-list|list|Tables|true|false
@@ -120,7 +124,9 @@ table-context-database|text||true|false
 table-context-divider|group||true|false
 table-context-profile|text||true|false
 table-context-status|text||true|false
+table-context-status-dot|group||true|false
 table-context-status-row|group||true|false
+table-reconnect|button|Reconnect|true|false
 table-search|textbox||true|false
 table-section-all|group||true|false
 table-sidebar-list|group||true|false

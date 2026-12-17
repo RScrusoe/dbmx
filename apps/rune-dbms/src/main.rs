@@ -25,6 +25,7 @@ mod e2e_flows_b;
 mod e2e_flows_c;
 #[cfg(test)]
 mod e2e_harness;
+mod full_value_copy;
 #[cfg(test)]
 mod visual_qa_browse;
 #[cfg(test)]
@@ -111,8 +112,9 @@ use rune::{
     TextEdit, TextStyle, Titlebar, Transition, Tx,
 };
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, Select, SelectAppearance, Sidebar,
-    SidebarRow, SortDir, TableState, TextInput,
+    Badge, Button, ButtonVariant, Checkbox, IconButton, IconButtonVariant, Menu, MenuItem,
+    Placement, SegmentedControl, Select, SelectAppearance, Sidebar, SidebarRow, SortDir,
+    TableState, TextInput,
 };
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -325,6 +327,13 @@ struct State {
     cell_editor: Option<cell_editor_view::CellEditorModel>,
     cell_editor_session: u64,
     pending_cell_menu_read: Option<cell_menu_host::PendingRead>,
+    /// A copy waiting on complete values for truncated cells.
+    full_copy: Option<full_value_copy::Pending>,
+    full_copy_generation: u64,
+    /// Whether the browse actions menu (copy/export) is open.
+    browse_actions_menu: bool,
+    /// Whether the auto-refresh cadence menu is open.
+    auto_refresh_menu_open: bool,
     row_delete_preview: Option<row_delete_host::PendingPreview>,
     row_delete_confirmation: Option<row_delete_host::Confirmation>,
     row_delete_pending_delete: Option<row_delete_host::PendingDelete>,
@@ -359,6 +368,9 @@ struct State {
     table_search: TextEdit,
     filter_value: TextEdit,
     filter_editor: filter_editor::FilterEditorModel,
+    /// UI-only: the full filter editor is mounted only while this is true.
+    /// Applied filters stay readable as chips in the collapsed bar.
+    filter_editor_expanded: bool,
     filter_editor_key: Option<String>,
     grid_find_text: TextEdit,
     grid_find_visible: bool,
@@ -401,6 +413,7 @@ struct State {
     query_local_sort_generation: u64,
     query_context_key: Option<(String, String)>,
     query_editor_height: f32,
+    query_plan_height: f32,
     settings: settings_view::SettingsViewState,
     settings_loaded: bool,
     timestamp_generation: u64,
@@ -455,6 +468,7 @@ struct State {
     profile_editor_session_id: u64,
     profile_id_sequence: u64,
     profile_action_menu_profile_id: Option<String>,
+    profile_action_menu_point: Option<[f32; 2]>,
     profile_action_status: profile_actions_host::Status,
     profile_action_generation: u64,
     profile_revisions: HashMap<String, u64>,
@@ -467,6 +481,19 @@ struct State {
     snippet_id_sequence: u64,
     color_tags: HashMap<String, String>,
     environment_labels: HashMap<String, String>,
+    /// Folder name -> palette token, inherited by connections without their own tag.
+    folder_colors: HashMap<String, String>,
+    /// Folder whose inline color menu is open.
+    folder_color_menu: Option<String>,
+    /// Profile currently being dragged in the Connections sidebar.
+    connection_drag_profile_id: Option<String>,
+    /// Pointer during a connection drag, in window points, so the dragged row
+    /// can follow it.
+    connection_drag_point: Option<[f32; 2]>,
+    /// Hovered drop target: `Some(None)` is the root/Connections group.
+    connection_drop_target: Option<Option<String>>,
+    /// Per-profile generation fencing folder-move completions.
+    profile_move_generation: HashMap<String, u64>,
     palette_ui: command_palette_view::CommandPaletteViewState,
     palette_layer: command_palette::Layer,
     palette_results: command_palette::RankedResults,
@@ -556,6 +583,11 @@ impl profile_editor::ProfileEditorHost for State {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
         format!("rune-profile-{nanos}-{}", self.profile_id_sequence)
+    }
+
+    fn dismiss_profile_editor(&mut self) {
+        self.profile_editor = None;
+        next_generation(&mut self.profile_editor_session_id);
     }
 
     fn dispatch_profile_editor_action(
@@ -742,6 +774,18 @@ impl status_bar::Host for State {
     fn request_exact_count(&mut self, _tx: &mut Tx) {
         browse_refresh_host::dispatch_count(self, true);
     }
+
+    fn diagnostics_label(&self) -> Option<&'static str> {
+        Some(match self.diagnostics.model.state {
+            diagnostics::CaptureState::Off => "Diagnostics",
+            diagnostics::CaptureState::Capturing => "Capturing",
+            diagnostics::CaptureState::Paused => "Capture paused",
+        })
+    }
+
+    fn show_diagnostics(&mut self) {
+        open_diagnostics(self);
+    }
 }
 
 impl query::query_view::QueryConsoleHost for State {
@@ -883,6 +927,12 @@ impl query::query_view::QueryConsoleHost for State {
     }
     fn open_sql_in_new_console_tab(&mut self, sql: String) {
         tabs_host::open_sql_console_with_sql(self, sql);
+    }
+    fn open_query_export(&mut self, all_rows: bool) {
+        self.export_open = true;
+        self.export_all_rows = all_rows;
+        self.export_include_headers = true;
+        self.selected_export_error = None;
     }
     fn dispatch_stop_server_query(&mut self, profile_id: String, generation: u64) {
         let Some(engine) = self.engine.clone() else {
@@ -1846,6 +1896,26 @@ fn show_settings(s: &mut State) {
     }
 }
 
+/// ⌘⌥1/2/3 jump straight to the three workspace routes (Browse, Query, Overview).
+fn route_shortcut(s: &mut State, event: &rune::KeyEvent) -> bool {
+    if !event.mods.cmd || !event.mods.alt || event.mods.shift || event.mods.ctrl {
+        return false;
+    }
+    let index = match &event.key {
+        rune::Key::Command('1') => 1,
+        rune::Key::Command('2') => 2,
+        rune::Key::Command('3') => 3,
+        _ => return false,
+    };
+    match index {
+        1 => show_browse(s),
+        2 => show_sql(s),
+        3 if s.table.is_some() => overview::request(s),
+        _ => {}
+    }
+    true
+}
+
 fn page_completion_is_current(
     state: &State,
     profile: &str,
@@ -1924,6 +1994,19 @@ fn open_edit_profile(s: &mut State) {
 fn populate_profile_editor(state: &mut State, profile: &ConnectionProfileRecord) {
     next_generation(&mut state.profile_editor_session_id);
     let mut editor = profile_editor::ProfileEditorState::from_saved_profile(profile);
+    editor.set_color_tag(state.color_tags.get(&profile.id).cloned());
+    editor.set_environment(profile_form::ProfileEnvironment::from_token(
+        state
+            .environment_labels
+            .get(&profile.id)
+            .map(String::as_str),
+    ));
+    state.profile_editor = Some(editor);
+}
+
+fn populate_duplicate_profile_editor(state: &mut State, profile: &ConnectionProfileRecord) {
+    next_generation(&mut state.profile_editor_session_id);
+    let mut editor = profile_editor::ProfileEditorState::from_duplicated_profile(profile);
     editor.set_color_tag(state.color_tags.get(&profile.id).cloned());
     editor.set_environment(profile_form::ProfileEnvironment::from_token(
         state
@@ -2105,6 +2188,7 @@ fn initial_state() -> State {
         status: "Loading profiles".into(),
         startup_generation: 1,
         query_editor_height: 340.0,
+        query_plan_height: theme::size::query_plan_default,
         clipboard_mode: if cfg!(test) {
             ClipboardMode::Memory
         } else {
@@ -2133,7 +2217,7 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
             let preferences = settings_view::appearance::AccentPreferences::new(
                 settings_view::appearance::NativeAccentPreferenceStore::default(),
             );
-            let accent = preferences.stored_hex();
+            let accent = preferences.stored_color();
             handle.update(move |state, _| {
                 apply_startup_accent(state, startup_generation, accent.as_deref())
             });
@@ -2189,6 +2273,13 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
                 .into_iter()
                 .map(|label| (label.profile_id, label.environment))
                 .collect();
+            let folder_colors = connections::decode_folder_colors(
+                engine
+                    .read_app_setting(settings::keys::FOLDER_COLORS.to_owned())
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+            );
             (
                 engine,
                 profiles,
@@ -2200,6 +2291,7 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
                 saved_snippets,
                 color_tags,
                 environment_labels,
+                folder_colors,
             )
         });
         handle.update(move |state, _| {
@@ -2218,6 +2310,7 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
                     saved_snippets,
                     color_tags,
                     environment_labels,
+                    folder_colors,
                 )) => {
                     if recent_revision == 0
                         && state.recent_table_history_revision == recent_revision
@@ -2234,6 +2327,7 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
                     state.saved_snippets = saved_snippets;
                     state.color_tags = color_tags;
                     state.environment_labels = environment_labels;
+                    state.folder_colors = folder_colors;
                     state.engine = Some(engine);
                     apply_startup_theme(state, theme_mode.as_deref());
                     state.settings.settings.default_timestamp_mode = timestamp_mode;
@@ -2497,6 +2591,12 @@ fn complete_database_catalog_load(
 
 thread_local! { static ACTIVE_HANDLE: std::sync::Mutex<Option<rune::AppHandle<State>>> = const { std::sync::Mutex::new(None) }; }
 
+/// Bounded accessor for the UI handle so worker-backed profile mutations can
+/// land their completion on the app thread without exposing the thread_local.
+pub(crate) fn active_handle() -> Option<rune::AppHandle<State>> {
+    ACTIVE_HANDLE.with(|handle| handle.lock().ok().and_then(|handle| handle.clone()))
+}
+
 fn choose_database(s: &mut State, name: String) {
     s.auto_refresh_pending = None;
     reset_row_detail_state(s);
@@ -2658,6 +2758,9 @@ fn reset_row_detail_state(s: &mut State) {
 fn choose_table(s: &mut State, name: String, refresh: bool) {
     s.auto_refresh_pending = None;
     s.table_sidebar_highlight = None;
+    // Picking a table ends the sidebar search: its query would otherwise keep
+    // hiding the table the user just opened.
+    s.table_search.replace_text(String::new());
     overview::invalidate_overview(s);
     reset_row_detail_state(s);
     if let Some(model) = s.cell_editor.as_mut() {
@@ -2691,6 +2794,7 @@ fn choose_table(s: &mut State, name: String, refresh: bool) {
         };
         s.filter_editor
             .restore(&[], &s.browse.filters, &s.browse.filter_draft);
+        s.filter_editor_expanded = false;
         s.filter_value.replace_text(
             s.browse
                 .filters
@@ -3144,11 +3248,33 @@ struct PageCompletion {
     refresh_status: Option<String>,
 }
 
+/// Reveal the full filter editor and put the caret in its selected row.
+fn expand_filter_editor(s: &mut State) {
+    s.filter_editor_expanded = true;
+    s.filter_editor.focus_selected_row();
+}
+
+/// Drop every applied filter, reseed the default row and refetch.
+fn clear_filter_editor(s: &mut State) {
+    s.browse.filters.clear();
+    s.filter_editor
+        .install_applied(&s.grid.column_metadata(), &[]);
+    s.browse.filter_draft = s.filter_editor.draft_rows();
+    s.filter_value.replace_text("");
+    s.filter_column = None;
+    s.filter_editor_expanded = false;
+    s.browse.offset = 0;
+    if s.table.is_some() {
+        request_filter_page(s);
+    }
+}
+
 /// A fresh page install focuses the selected filter value, as Swift does on a
 /// fresh tab, cached context switch or same-tab table change. Same-table
 /// refreshes and any other focused text surface keep their own focus.
 fn focus_filter_after_page_install(s: &mut State) {
-    if any_overlay_open(s)
+    if !s.filter_editor_expanded
+        || any_overlay_open(s)
         || s.grid_find_visible
         || s.query_find_visible
         || s.table_search.focused
@@ -3654,6 +3780,35 @@ fn select_page_size(s: &mut State, value: &str, _tx: &mut Tx) {
     }
 }
 
+/// Title and explanation for a loaded page with no rows. Filters win over the
+/// offset: a filtered page that is also past the end is best explained by the
+/// filters the person can clear.
+fn empty_browse_copy(filter_count: usize, offset: u64) -> (String, String) {
+    if filter_count > 0 {
+        (
+            format!(
+                "No rows match {} filter{}",
+                filter_count,
+                if filter_count == 1 { "" } else { "s" }
+            ),
+            "Change or clear the filters, then refresh to try again.".to_owned(),
+        )
+    } else if offset > 0 {
+        (
+            "Nothing on this page".to_owned(),
+            format!(
+                "This page starts at row {} and the table ends before it.",
+                offset + 1
+            ),
+        )
+    } else {
+        (
+            "This table has no rows".to_owned(),
+            "Nothing has been written to this table yet. Refresh to check again.".to_owned(),
+        )
+    }
+}
+
 fn first_page(s: &mut State) {
     s.browse.offset = 0;
     if s.table.is_some() {
@@ -3695,9 +3850,47 @@ fn copy_grid_selection(s: &mut State, tx: &mut Tx) {
             s.error = Some("Select one or more rows to copy".into());
         }
         Err(grid::ExportError::TruncatedPreview) => {
-            s.error = Some("Copy blocked: selected rows contain truncated values".into());
+            if !full_value_copy::begin(s, full_value_copy::Request::Selection) {
+                s.error = Some("Copy blocked: selected rows contain truncated values".into());
+            }
         }
         Err(_) => s.error = Some("Selected rows could not be copied".into()),
+    }
+}
+
+/// Copies the selected rows in one typed format. A truncated preview loads its
+/// complete value first instead of refusing the copy.
+fn copy_selection_as(s: &mut State, format: grid::TypedExportFormat, tx: &mut Tx) {
+    let table = s.grid.table_key().to_owned();
+    match s
+        .grid
+        .selected_rows_typed(&table, format, &grid::ExportOptions::default())
+    {
+        Ok(text) => {
+            tx.copy(text);
+            s.status = format!("Selected rows copied as {}", typed_format_label(format));
+            s.error = None;
+            toast_copy_done(s, "Rows copied");
+        }
+        Err(grid::ExportError::EmptySelection) => {
+            s.error = Some("Select one or more rows to copy".into());
+        }
+        Err(grid::ExportError::TruncatedPreview) => {
+            if !full_value_copy::begin(s, full_value_copy::Request::Typed(format)) {
+                s.error = Some("Copy blocked: selected rows contain truncated values".into());
+            }
+        }
+        Err(_) => s.error = Some("Selected rows could not be copied".into()),
+    }
+}
+
+fn typed_format_label(format: grid::TypedExportFormat) -> &'static str {
+    match format {
+        grid::TypedExportFormat::Csv => "CSV",
+        grid::TypedExportFormat::Json => "JSON",
+        grid::TypedExportFormat::JsonLines => "JSON Lines",
+        grid::TypedExportFormat::InsertSql => "SQL INSERT",
+        grid::TypedExportFormat::Markdown => "Markdown",
     }
 }
 
@@ -3705,8 +3898,31 @@ fn inspect_grid_row(s: &mut State, row: usize, _tx: &mut Tx) {
     s.inspector = grid::inspector::inspect_row(&s.grid, row);
 }
 
-fn select_grid_row(s: &mut State, row: usize, _tx: &mut Tx) {
+/// Space / ⌘I toggle the browse row-detail inspector for the selected row.
+fn toggle_row_inspector(s: &mut State) {
+    if s.inspector.is_some() {
+        s.inspector = None;
+        s.inspector_filter.replace_text(String::new());
+        return;
+    }
+    if let Some(row) = s.grid.selected_row_indices().first().copied() {
+        s.inspector = grid::inspector::inspect_row(&s.grid, row);
+    }
+}
+
+fn select_grid_row(s: &mut State, row: usize, tx: &mut Tx) {
     s.grid.remember_hovered_cell_for_row(row);
+    if tx.mods().alt {
+        if let Some(target) = s.grid.hovered_cell_target() {
+            cell_menu_host::dispatch(
+                s,
+                target,
+                grid::cell_menu::CellMenuIntent::Filter(filter_editor::FilterOperator::Equal),
+                tx,
+            );
+            return;
+        }
+    }
     s.inspector = grid::inspector::inspect_row(&s.grid, row);
 }
 
@@ -3964,6 +4180,24 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
+    if s.route == Route::Browse && !modal_open && !text_input_owns_focus(s, tx) {
+        let grid_focused = matches!(tx.focused(), None | Some("browse-grid"));
+        let space = !event.mods.cmd
+            && !event.mods.ctrl
+            && !event.mods.alt
+            && !event.mods.shift
+            && matches!(&event.key, rune::Key::Text(key) if key == " ")
+            && grid_focused;
+        let command_i = event.mods.cmd
+            && !event.mods.ctrl
+            && !event.mods.alt
+            && !event.mods.shift
+            && event.is_command('i');
+        if space || command_i {
+            toggle_row_inspector(s);
+            return true;
+        }
+    }
     if event.mods.shift
         && !modal_open
         && (event.is_command('d')
@@ -3979,7 +4213,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if navigation_host::history_shortcut(event, tx.focused()) {
-        let forward = matches!(&event.key, rune::Key::Text(key) if key == "+");
+        let forward = matches!(&event.key, rune::Key::Text(key) if key == "+" || key == "]");
         navigation_host::step_table_history(s, forward);
         return true;
     }
@@ -4016,6 +4250,42 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     let typing_in_text_input = text_input_owns_focus(s, tx);
+    // Slash is free in the browse grid context, so it opens the filter editor.
+    if s.route == Route::Browse
+        && s.table.is_some()
+        && !modal_open
+        && !typing_in_text_input
+        && !event.mods.cmd
+        && !event.mods.ctrl
+        && !event.mods.alt
+        && matches!(&event.key, rune::Key::Text(key) if key == "/")
+    {
+        expand_filter_editor(s);
+        return true;
+    }
+    // Shift keeps Cmd-L (table search) intact; the shifted chord edits filters.
+    if s.route == Route::Browse
+        && s.table.is_some()
+        && !modal_open
+        && event.mods.shift
+        && event.is_command('l')
+    {
+        expand_filter_editor(s);
+        return true;
+    }
+    // Cmd-Backspace clears every filter. Inside a filter field it still wins,
+    // like Cmd-R applies there; elsewhere typing keeps its text editing.
+    if s.route == Route::Browse
+        && s.table.is_some()
+        && !modal_open
+        && event.mods.cmd
+        && !event.mods.shift
+        && matches!(event.key, rune::Key::Backspace)
+        && (!typing_in_text_input || filter_editor_focused(s))
+    {
+        clear_filter_editor(s);
+        return true;
+    }
     if s.route == Route::Sql
         && event.mods.cmd
         && matches!(event.key, rune::Key::Enter)
@@ -4082,6 +4352,9 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         && s.table.is_some()
     {
         status_bar::Host::request_exact_count(s, tx);
+        return true;
+    }
+    if !modal_open && route_shortcut(s, event) {
         return true;
     }
     for index in 1..=8usize {
@@ -4264,6 +4537,32 @@ fn open_diagnostics(s: &mut State) {
 
 fn next_page(s: &mut State) {
     s.browse.offset = s.browse.offset.saturating_add(s.browse.page_size_value());
+    s.browse.fetch_mode = if s.browse.sort.is_none() {
+        browse::PageFetchMode::Keyset
+    } else {
+        browse::PageFetchMode::Offset
+    };
+    if s.table.is_some() {
+        request_table_page(s, false, None);
+    }
+}
+
+/// Offset of the final page for a known total: the last page always starts on
+/// a page-size boundary so it is reachable with the same offset fetch.
+fn last_page_offset(page_size: u64, total: u64) -> u64 {
+    if page_size == 0 {
+        return 0;
+    }
+    total.saturating_sub(1) / page_size * page_size
+}
+
+fn last_page(s: &mut State) {
+    let row_count_host::RowCountState::Available(total) =
+        row_count_host::Host::row_count_host(s).state()
+    else {
+        return;
+    };
+    s.browse.offset = last_page_offset(s.browse.page_size_value(), total.value);
     s.browse.fetch_mode = if s.browse.sort.is_none() {
         browse::PageFetchMode::Keyset
     } else {
@@ -4507,6 +4806,9 @@ fn fixture_grid_scene(s: &mut State) {
     let columns = s.grid.column_metadata();
     s.filter_editor
         .restore(&columns, &s.browse.filters, &s.browse.filter_draft);
+    // Fixtures that exercise filter controls start with the editor open; the
+    // product default is collapsed and the visual captures opt back in.
+    s.filter_editor_expanded = true;
     s.filter_editor_key = Some(table_key);
     s.has_page = true;
     s.status = "Fixture · synthetic rows only".into();
@@ -4922,26 +5224,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
         })
         .child(base);
-    if s.route != Route::Diagnostics {
-        root = root.child(
-            row()
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h(40.0)
-                .padding(4.0)
-                .justify_end()
-                .child(
-                    Button::new(match s.diagnostics.model.state {
-                        diagnostics::CaptureState::Off => "Diagnostics",
-                        diagnostics::CaptureState::Capturing => "Capturing",
-                        diagnostics::CaptureState::Paused => "Capture paused",
-                    })
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(open_diagnostics)
-                    .build(&kit),
-                ),
-        );
-    }
     for overlay in tab_overlays {
         root = root.child(overlay);
     }
@@ -4982,6 +5264,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         root
     };
+    let root = if s.profile_editor.is_some() {
+        let mut editor_overlays = Vec::new();
+        let editor = profile_editor::view(s, &kit, &mut editor_overlays);
+        let mut root = root.child(editor.absolute(0.0, 0.0));
+        for overlay in editor_overlays {
+            root = root.child(overlay);
+        }
+        root
+    } else {
+        root
+    };
     let root = if let Some(toasts) = toast_host::view(s, &kit, cx.is_reduced_motion()) {
         root.child(toasts)
     } else {
@@ -4996,6 +5289,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
 }
 
+/// The footer's quiet actions want 40% when disabled. A neutral button already
+/// paints at 50%, so one extra dim lands on the design's 40% without touching
+/// the kit or the enabled state.
+fn footer_action(el: El, disabled: bool) -> El {
+    if disabled {
+        el.dim(theme::size::footer_disabled_dim)
+    } else {
+        el
+    }
+}
+
 fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> El {
     let k = app_kit(s, cx.system_dark());
     let mut content = col()
@@ -5005,12 +5309,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0);
-    if s.profile_editor.is_some() {
-        content = profile_editor::view(s, &k, overlays)
-            .grow(1.0)
-            .min_w(0.0)
-            .min_h(0.0);
-    } else if s.route == Route::Settings {
+    if s.route == Route::Settings {
         content = settings_view::view(s, cx, &k, overlays)
             .grow(1.0)
             .min_w(0.0)
@@ -5018,32 +5317,42 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
     } else if s.route == Route::Overview {
         content = overview::view(s, &k).grow(1.0).min_h(0.0);
     } else if s.route == Route::Sql {
+        // The results pane keeps at least half the workspace at small window
+        // heights, so a short window never leaves the grid a sliver.
+        let workspace_height = cx
+            .layout_size("sql-workspace")
+            .map_or(f32::MAX, |size| size[1]);
+        let editor_ceiling =
+            (workspace_height * 0.5 - theme::size::splitter).max(theme::size::query_editor_min);
+        let editor_height = s
+            .query_editor_height
+            .clamp(theme::size::query_editor_min, theme::size::query_editor_max)
+            .min(editor_ceiling);
         let query_editor = query::query_view::editor_view(s, cx, &k)
-            .h(s.query_editor_height.max(320.0))
-            .min_h(320.0)
+            .h(editor_height)
+            .min_h(theme::size::query_editor_min)
             .min_w(0.0);
         let split_handle = rune::row()
             .key("sql-results-splitter")
-            .h(9.0)
+            .h(theme::size::splitter)
             .w_full()
             .center()
             .cursor(Cursor::ResizeRow)
             .fill(k.c.layer_01)
             .help("Drag to resize the SQL editor and results")
             .child(rune::el().w(36.0).h(3.0).radius(2.0).fill(k.c.border_muted))
-            .on_drag(|s: &mut State, drag: &mut Drag, tx: &mut Tx| {
+            .on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
                 tx.instant();
                 match drag.phase {
                     Phase::Down => drag.data = s.query_editor_height,
                     Phase::Move => {
-                        s.query_editor_height = (drag.data + drag.dy).clamp(320.0, 620.0)
+                        s.query_editor_height = (drag.data + drag.dy)
+                            .clamp(theme::size::query_editor_min, theme::size::query_editor_max)
+                            .min(editor_ceiling)
                     }
                     _ => {}
                 }
             });
-        let sort_suffix = query::query_view::query_sort_label(s.query_local_sort.as_ref())
-            .filter(|_| s.query_grid.local_sort_enabled())
-            .unwrap_or_default();
         let query_find_input = TextInput::new(&s.query_find_text)
             .placeholder("Find in results")
             .label("Find in results")
@@ -5154,21 +5463,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .child(status_view)
                 .child(query::query_view::result_sql_view(s, &k).mb(2.0))
                 .child(
-                    text(format!(
-                        "Results · {} {}{}",
-                        s.query_grid.row_count(),
-                        if s.query_grid.row_count() == 1 {
-                            "row"
-                        } else {
-                            "rows"
-                        },
-                        sort_suffix
-                    ))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .pt(2.0),
-                )
-                .child(
                     grid::build_with_header_menu_layer(
                         s,
                         &k,
@@ -5195,11 +5489,12 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .px(8.0)
                 .py(3.0)
                 .child(
-                    text(if s.query_grid.row_count() == 0 {
-                        "No matching rows".to_owned()
-                    } else {
-                        format!("Rows 1–{}", s.query_grid.row_count())
+                    text(match s.query_grid.row_count() {
+                        0 => "No matching rows".to_owned(),
+                        1 => "1 row".to_owned(),
+                        rows => format!("Rows 1–{rows}"),
                     })
+                    .key("query-results-count")
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .min_w(0.0)
@@ -5245,15 +5540,16 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     .py(4.0)
                     .radius(8.0)
                     .fill(k.c.layer_01)
-                    .child(
+                    .child(footer_action(
                         Button::new("Copy rows")
                             .variant(ButtonVariant::Neutral)
                             .disabled(selected_count == 0)
                             .on_press_tx(copy_grid_selection)
                             .build(&k)
                             .key("query-copy-selected"),
-                    )
-                    .child(
+                        selected_count == 0,
+                    ))
+                    .child(footer_action(
                         Button::new("Export selected…")
                             .variant(ButtonVariant::Neutral)
                             .disabled(selected_count == 0)
@@ -5265,8 +5561,9 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                             })
                             .build(&k)
                             .key("query-export-open"),
-                    )
-                    .child(
+                        selected_count == 0,
+                    ))
+                    .child(footer_action(
                         Button::new("Export results…")
                             .variant(ButtonVariant::Neutral)
                             .disabled(s.query_grid.row_count() == 0)
@@ -5279,7 +5576,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                             })
                             .build(&k)
                             .key("query-export-results-open"),
-                    )
+                        s.query_grid.row_count() == 0,
+                    ))
                     .child(
                         Button::new("Scratchpad")
                             .variant(ButtonVariant::Neutral)
@@ -5321,6 +5619,35 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             || (s.query_model.controller.explain_plan().is_some()
                 && s.query_model.controller.explain_visible());
         let results = if plan_present {
+            // State::default() (the test and capture fixture) leaves the height
+            // unset at 0; treat that as the product default rather than the
+            // smallest allowed pane.
+            let plan_height = if s.query_plan_height > 0.0 {
+                s.query_plan_height
+            } else {
+                theme::size::query_plan_default
+            }
+            .clamp(theme::size::query_plan_min, theme::size::query_plan_max);
+            let plan_splitter = rune::row()
+                .key("query-plan-splitter")
+                .h(theme::size::splitter)
+                .w_full()
+                .center()
+                .cursor(Cursor::ResizeRow)
+                .fill(k.c.layer_01)
+                .help("Drag to resize the Explain plan")
+                .child(rune::el().w(36.0).h(3.0).radius(2.0).fill(k.c.border_muted))
+                .on_drag(|s: &mut State, drag: &mut Drag, tx: &mut Tx| {
+                    tx.instant();
+                    match drag.phase {
+                        Phase::Down => drag.data = s.query_plan_height,
+                        Phase::Move => {
+                            s.query_plan_height = (drag.data - drag.dy)
+                                .clamp(theme::size::query_plan_min, theme::size::query_plan_max)
+                        }
+                        _ => {}
+                    }
+                });
             col()
                 .key("sql-results-with-plan")
                 .w_full()
@@ -5329,13 +5656,14 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .min_h(0.0)
                 .gap(6.0)
                 .child(results)
+                .child(plan_splitter)
                 .child(
                     col()
                         .key("query-plan-pane")
                         .w_full()
-                        .h(180.0)
-                        .max_h(180.0)
-                        .min_h(0.0)
+                        .h(plan_height)
+                        .max_h(theme::size::query_plan_max)
+                        .min_h(theme::size::query_plan_min)
                         .child(query::explain_view::plan_view::<State>(s, &k))
                         .child(
                             row()
@@ -5411,7 +5739,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .on_choose(select_page_size)
             .build(&k, overlays);
         let first_page_button = Button::new("First page")
-            .variant(ButtonVariant::Neutral)
+            .variant(ButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Small)
             .label_with(|font, ink| text("«").font(font).color(ink))
             .help("First page")
@@ -5420,7 +5748,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .build(&k)
             .key("browse-page-first");
         let previous = Button::new("Previous page")
-            .variant(ButtonVariant::Neutral)
+            .variant(ButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Small)
             .label_with(|font, ink| text("‹").font(font).color(ink))
             .help("Previous page (⌘←)")
@@ -5429,7 +5757,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .build(&k)
             .key("browse-page-previous");
         let next = Button::new("Next page")
-            .variant(ButtonVariant::Neutral)
+            .variant(ButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Small)
             .label_with(|font, ink| text("›").font(font).color(ink))
             .help("Next page (⌘→)")
@@ -5437,20 +5765,41 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .on_press(next_page)
             .build(&k)
             .key("browse-page-next");
+        let bar_total = match row_count_host::Host::row_count_host(s).state() {
+            row_count_host::RowCountState::Available(count) => Some(count),
+            _ => None,
+        };
+        let last = Button::new("Last page")
+            .variant(ButtonVariant::Ghost)
+            .control_size(rune_kit::ControlSize::Small)
+            .label_with(|font, ink| text("⇥").font(font).color(ink))
+            .help("Last page (⇧⌘→)")
+            .disabled(s.loading || bar_total.is_none())
+            .on_press(last_page)
+            .build(&k)
+            .key("browse-page-last");
         let paging_cluster = row()
             .key("browse-page-cluster")
             .gap(2.0)
             .center_y()
             .child(first_page_button)
             .child(previous)
-            .child(next);
-        let filter_height =
-            (56.0 + s.filter_editor.rows.len().min(3) as f32 * 34.0).clamp(90.0, 192.0);
+            .child(next)
+            .child(last);
+        let filter_height = if s.filter_editor_expanded {
+            (56.0 + s.filter_editor.rows.len().min(3) as f32 * 34.0).clamp(90.0, 192.0)
+        } else {
+            theme::size::filter_bar
+        };
         let filter_editor = filter_editor_view::view(s, cx, &k, overlays)
             .key("browse-filter-editor")
             .w_full()
-            .h(filter_height)
-            .min_h(90.0);
+            .h(filter_height);
+        let filter_editor = if s.filter_editor_expanded {
+            filter_editor.min_h(90.0)
+        } else {
+            filter_editor
+        };
         let find_input = TextInput::new(&s.grid_find_text)
             .placeholder("Find on page")
             .label("Find on page")
@@ -5519,7 +5868,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             row()
                 .gap(6.0)
                 .center_y()
-                .child(find_input)
+                .child(find_input.focus_return("browse-grid"))
                 .child(
                     text(s.grid.find_count_text())
                         .font(k.ty.small)
@@ -5528,6 +5877,20 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .child(find_previous)
                 .child(find_next)
                 .child(clear_find)
+                .child({
+                    let matches = s.grid.find_count();
+                    if s.grid_find_text.text.trim().is_empty() {
+                        rune::el()
+                    } else {
+                        text(format!(
+                            "{matches} match{} on this page",
+                            if matches == 1 { "" } else { "es" }
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .key("browse-find-match-summary")
+                    }
+                })
         } else {
             rune::el()
         };
@@ -5557,24 +5920,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     ),
             );
         }
-        let copy = Button::new("Copy rows")
-            .variant(ButtonVariant::Neutral)
-            .control_size(rune_kit::ControlSize::Small)
-            .on_press_tx(copy_grid_selection)
-            .build(&k)
-            .key("browse-copy-selected");
-        let export = Button::new("Export selected…")
-            .variant(ButtonVariant::Neutral)
-            .control_size(rune_kit::ControlSize::Small)
-            .disabled(s.grid.selected_row_indices().is_empty())
-            .on_press(|state: &mut State| {
-                state.export_open = true;
-                state.export_all_rows = false;
-                state.export_include_headers = true;
-                state.selected_export_error = None;
-            })
-            .build(&k)
-            .key("browse-export-open");
         let scratchpad_toggle = Button::new("Scratchpad")
             .variant(ButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Small)
@@ -5582,12 +5927,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .on_press(|state: &mut State| state.scratchpad_open = !state.scratchpad_open)
             .build(&k)
             .key("toggle-scratchpad");
-        let export_full_table = Button::new("Export full table…")
-            .variant(ButtonVariant::Neutral)
-            .control_size(rune_kit::ControlSize::Small)
-            .on_press(complete_table_export_dispatch::open)
-            .build(&k)
-            .key("browse-export-full-table");
         let show_empty_state = s.grid.row_count() == 0 && !s.loading && s.error.is_none();
         let browse_grid = grid::build_with_header_menu_layer(
             s,
@@ -5653,6 +5992,29 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             browse_grid.grow(1.0)
         });
         if show_empty_state {
+            let filter_count = s.browse.filters.len();
+            let (title, detail) = empty_browse_copy(filter_count, s.browse.offset);
+            let mut actions = row().gap(8.0);
+            if filter_count > 0 {
+                actions = actions.child(
+                    Button::new("Clear filters")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|state: &mut State| {
+                            filter_editor_view::clear_applied_filters(state)
+                        })
+                        .build(&k)
+                        .key("browse-empty-state-clear-filters"),
+                );
+            }
+            if s.browse.offset > 0 {
+                actions = actions.child(
+                    Button::new("First page")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(first_page)
+                        .build(&k)
+                        .key("browse-empty-state-first-page"),
+                );
+            }
             browse = browse.child(
                 col()
                     .key("browse-empty-state")
@@ -5662,23 +6024,18 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     .center()
                     .gap(8.0)
                     .child(
-                        text(if s.browse.filters.is_empty() {
-                            "This table has no rows"
-                        } else {
-                            "No rows match these filters"
-                        })
-                        .font(TextStyle::new(15.0, 620.0))
-                        .color(k.c.text_base),
+                        text(title)
+                            .key("browse-empty-state-title")
+                            .font(theme::text::heading())
+                            .color(k.c.text_base),
                     )
                     .child(
-                        text(if s.browse.filters.is_empty() {
-                            "No rows loaded for this page. Adjust the filters or refresh to try again."
-                        } else {
-                            "Change or clear the filters, then refresh to try again."
-                        })
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                    ),
+                        text(detail)
+                            .key("browse-empty-state-detail")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    )
+                    .child(actions),
             );
         }
         let mut workspace = row()
@@ -5703,17 +6060,56 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         }
         content = content.child(workspace);
         let auto_paused = s.browse_refresh.pause_help();
-        let mut auto_controls = row().gap(4.0).center_y().child(
-            Button::new(s.browse_refresh.label())
-                .variant(ButtonVariant::Ghost)
-                .control_size(rune_kit::ControlSize::Small)
-                .help(auto_paused.clone().unwrap_or_else(|| {
-                    "Refresh this table automatically every 5, 10, or 30 seconds".into()
-                }))
-                .on_press(|state: &mut State| state.browse_refresh.set_interval_next())
-                .build(&k)
-                .key("browse-auto-refresh"),
-        );
+        let auto_trigger = Button::new(s.browse_refresh.label())
+            .variant(ButtonVariant::Ghost)
+            .control_size(rune_kit::ControlSize::Small)
+            .help(auto_paused.clone().unwrap_or_else(|| {
+                "Refresh this table automatically every 5, 10, or 30 seconds".into()
+            }))
+            .build(&k)
+            .key("browse-auto-refresh");
+        let mut auto_menu = Menu::new("browse-auto-refresh-menu")
+            .trigger(auto_trigger)
+            .open(s.auto_refresh_menu_open)
+            .min_width(160.0)
+            .placement(Placement::TopStart);
+        for (interval, label) in [
+            (None, "Off"),
+            (
+                Some(auto_refresh::AutoRefreshInterval::FiveSeconds),
+                "5 seconds",
+            ),
+            (
+                Some(auto_refresh::AutoRefreshInterval::TenSeconds),
+                "10 seconds",
+            ),
+            (
+                Some(auto_refresh::AutoRefreshInterval::ThirtySeconds),
+                "30 seconds",
+            ),
+        ] {
+            auto_menu = auto_menu.item(
+                MenuItem::new(label)
+                    .checked(s.browse_refresh.interval() == interval)
+                    .on_select(move |state: &mut State| {
+                        state.auto_refresh_menu_open = false;
+                        state.browse_refresh.set_interval(interval);
+                    }),
+            );
+        }
+        let auto_menu = auto_menu
+            .on_close(|state: &mut State| state.auto_refresh_menu_open = false)
+            .build(&k, overlays);
+        let mut auto_controls = row().gap(4.0).center_y().child(auto_menu);
+        if s.browse_refresh.is_on() {
+            auto_controls = auto_controls.child(
+                el().key("browse-auto-refresh-live")
+                    .w(theme::size::dot)
+                    .h(theme::size::dot)
+                    .radius(theme::size::dot / 2.0)
+                    .fill(k.c.success.fg),
+            );
+        }
         if let Some(reason) = auto_paused {
             auto_controls = auto_controls.child(
                 text(reason)
@@ -5762,10 +6158,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 status_bar::SortScope::Database
             },
         });
-        let bar_total = match row_count_host::Host::row_count_host(s).state() {
-            row_count_host::RowCountState::Available(count) => Some(count),
-            _ => None,
-        };
         let bar_state = if s.loading {
             status_bar::BarState::Loading
         } else if let Some(error) = s.grid.local_sort_error().or(s.error.as_deref()) {
@@ -5840,64 +6232,138 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         } else {
             None
         };
-        let footer = row()
+        let rule = || el().w(1.0).h(16.0).fill(k.c.border_muted);
+        let no_selection = selected_count == 0;
+        let copy_label = if selected_count > 1 {
+            format!("Copy {selected_count} rows")
+        } else {
+            "Copy rows".to_owned()
+        };
+        let export_selected_label = if selected_count > 1 {
+            format!("Export {selected_count} rows…")
+        } else {
+            "Export selected…".to_owned()
+        };
+        // One labeled menu instead of four indistinguishable icon buttons.
+        let row_copy_items = [
+            (grid::TypedExportFormat::Json, "Copy row as JSON"),
+            (grid::TypedExportFormat::Markdown, "Copy row as Markdown"),
+            (grid::TypedExportFormat::Csv, "Copy row as CSV"),
+            (grid::TypedExportFormat::JsonLines, "Copy row as JSON Lines"),
+            (grid::TypedExportFormat::InsertSql, "Copy row as SQL INSERT"),
+        ]
+        .into_iter()
+        .map(|(format, label)| {
+            MenuItem::new(label).disabled(no_selection).on_select_tx(
+                move |state: &mut State, tx: &mut Tx| {
+                    state.browse_actions_menu = false;
+                    copy_selection_as(state, format, tx);
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+        let export_trigger = Button::new("Copy / export")
+            .variant(ButtonVariant::Neutral)
+            .control_size(rune_kit::ControlSize::Small)
+            .help("Copy or export the selected rows")
+            .on_press(|state: &mut State| {
+                state.browse_actions_menu = !state.browse_actions_menu;
+            })
+            .build(&k)
+            .key("browse-actions-trigger");
+        let mut copy_item = MenuItem::new(copy_label)
+            .shortcut("⌘C")
+            .disabled(no_selection)
+            .on_select_tx(|state: &mut State, tx: &mut Tx| {
+                state.browse_actions_menu = false;
+                copy_grid_selection(state, tx);
+            });
+        if no_selection {
+            copy_item = copy_item.description("Select rows in the grid first");
+        }
+        let mut export_menu = Menu::new("browse-actions-menu")
+            .trigger(export_trigger)
+            .open(s.browse_actions_menu)
+            .min_width(240.0)
+            .placement(Placement::TopStart)
+            .item(copy_item)
+            .separator();
+        for item in row_copy_items {
+            export_menu = export_menu.item(item);
+        }
+        let export_menu = export_menu
+            .separator()
+            .item(
+                MenuItem::new("Copy query")
+                    .shortcut("⇧⌘C")
+                    .disabled(s.displayed_browse_request.is_none())
+                    .on_select_tx(|state: &mut State, tx: &mut Tx| {
+                        state.browse_actions_menu = false;
+                        copy_current_view_sql(state, tx);
+                    }),
+            )
+            .separator()
+            .item(
+                MenuItem::new(export_selected_label)
+                    .disabled(no_selection)
+                    .on_select(|state: &mut State| {
+                        state.browse_actions_menu = false;
+                        state.export_open = true;
+                        state.export_all_rows = false;
+                        state.export_include_headers = true;
+                        state.selected_export_error = None;
+                    }),
+            )
+            .item(
+                MenuItem::new("Export full table…").on_select(|state: &mut State| {
+                    state.browse_actions_menu = false;
+                    complete_table_export_dispatch::open(state);
+                }),
+            )
+            .on_close(|state: &mut State| state.browse_actions_menu = false)
+            .build(&k, overlays);
+        let refresh_or_stop = if s.loading { page_stop } else { page_refresh };
+        // Status is pinned on the left so it is never squeezed; the action
+        // cluster follows and the row scrolls horizontally when it overflows.
+        // The background-export indicator joins the same row right after the
+        // status so its Show progress / Cancel actions stay in reach.
+        let mut footer = row()
             .key("browse-status-footer")
             .w_full()
             .min_h(28.0)
             .scroll_x()
             .scroll_edge_fade(12.0)
             .center_y()
-            .gap(4.0)
+            .gap(6.0)
+            .child(status_bar_view)
+            .child(rule());
+        if let Some(indicator) = background_export_indicator {
+            footer = footer.child(indicator).child(rule());
+        }
+        footer = footer
             .child(find_toggle)
             .child(find_controls)
-            .child(copy)
-            .child(export)
-            .child(export_full_table);
-        let footer = footer
-            .child(
-                Button::new("Copy SQL")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(rune_kit::ControlSize::Small)
-                    .disabled(s.displayed_browse_request.is_none())
-                    .on_press_tx(|state: &mut State, tx: &mut Tx| copy_current_view_sql(state, tx))
-                    .build(&k)
-                    .key("browse-copy-sql"),
-            )
+            .child(rule())
+            .child(export_menu)
+            .child(rule())
             .child(size_select)
-            .child(page_refresh)
-            .child(page_stop)
+            .child(refresh_or_stop)
             .child(auto_controls)
-            // Paging stays beside the count at the right edge, out of the
-            // crowded action row; the scratchpad affordance sits at the far
-            // right so it mirrors the panel's trailing position.
+            .child(rule())
             .child(selection_segment)
             .child(paging_cluster)
-            .child(scratchpad_toggle)
-            .child(status_bar_view);
+            .child(scratchpad_toggle);
         content = content.child(footer);
-        if let Some(indicator) = background_export_indicator {
-            content = content.child(
-                row()
-                    .key("complete-export-background-row")
-                    .w_full()
-                    .h(28.0)
-                    .center_y()
-                    .gap(8.0)
-                    .child(indicator.grow(1.0)),
-            );
-        }
     } else if s.table.is_some() {
         content = content.child(browse_state_view::view(s, &k));
     } else {
-        content = content.child(
-            text(if s.loading {
-                "Loading tables…"
-            } else {
-                "Select a table from the sidebar"
-            })
-            .font(k.ty.body)
-            .color(k.c.text_muted),
-        );
+        content = content.child(if s.loading {
+            text("Loading tables…")
+                .font(k.ty.body)
+                .color(k.c.text_muted)
+        } else {
+            browse_state_view::no_table_selected(s, &k)
+        });
     }
     if s.cell_editor.is_some() {
         let (editor_width, editor_height) =
@@ -6005,15 +6471,13 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         .font(k.ty.body)
         .color(k.c.text_base)
         .key("export-title");
-        let headers = Button::new(if s.export_include_headers {
-            "✓ CSV headers"
-        } else {
-            "CSV headers"
-        })
-        .variant(ButtonVariant::Neutral)
-        .on_press(|state: &mut State| state.export_include_headers = !state.export_include_headers)
-        .build(&k)
-        .key("export-toggle-headers");
+        let headers = Checkbox::new(s.export_include_headers)
+            .label("CSV headers")
+            .on_toggle(|state: &mut State| {
+                state.export_include_headers = !state.export_include_headers
+            })
+            .build(&k)
+            .key("export-toggle-headers");
         let current_view_sql = (s.route == Route::Browse).then(|| {
             Button::new("Copy SQL for current view")
                 .variant(ButtonVariant::Neutral)
@@ -6188,7 +6652,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                         .focus_return(if s.route == Route::Sql {
                             "query-export-open"
                         } else {
-                            "browse-export-open"
+                            "browse-actions-trigger"
                         })
                         .modal(true, |state: &mut State| state.export_open = false),
                 ),
@@ -6819,7 +7283,6 @@ fn inspector_toggle_tree(state: &mut State, column_name: String) {
     if !presentation.raw_columns.remove(&column_name) {
         presentation.raw_columns.insert(column_name);
     }
-    inspector_dispatch::sync_json_trees(state);
 }
 
 fn inspector_shows_raw(state: &State, column_name: &str) -> bool {
@@ -6841,29 +7304,42 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
     let width = inspector_width(s.inspector_width);
     let row_index = inspector.row_index;
     let row_number = s.browse.offset + row_index as u64 + 1;
+    let header_title = match inspector.primary_key_value() {
+        Some(pk) => format!("{} · {pk}", s.table.as_deref().unwrap_or("table")),
+        None => s.table.clone().unwrap_or_default(),
+    };
     let mut panel = col()
         .key("row-inspector")
         .w(width)
         .h_full()
         .min_h(0.0)
+        .focus_return("browse-grid")
         .fill(kit.c.bg_base);
 
     let previous = Button::new("Previous")
         .variant(ButtonVariant::Ghost)
+        .control_size(rune_kit::ControlSize::Small)
         .disabled(row_index == 0)
         .on_press(move |state: &mut State| walk_inspector_row(state, -1))
         .build(kit);
     let next = Button::new("Next")
         .variant(ButtonVariant::Ghost)
+        .control_size(rune_kit::ControlSize::Small)
         .disabled(row_index + 1 >= s.grid.row_count())
         .on_press(move |state: &mut State| walk_inspector_row(state, 1))
         .build(kit);
-    let copy_row = Button::new("Copy JSON")
-        .variant(ButtonVariant::Ghost)
+    let copy_row = IconButton::new(&rune_theme_opencode::icons::COPY)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(rune_kit::ControlSize::Small)
+        .label("Copy JSON")
+        .help("Copy the whole row as JSON")
         .on_press_tx(move |state: &mut State, tx: &mut Tx| copy_inspector_row(state, row_index, tx))
         .build(kit);
-    let close = Button::new("Close")
-        .variant(ButtonVariant::Ghost)
+    let close = IconButton::new(&rune_theme_opencode::icons::CLOSE)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(rune_kit::ControlSize::Small)
+        .label("Close")
+        .help("Close row details")
         .on_press(reset_row_detail_state)
         .build(kit);
     panel = panel.child(
@@ -6871,8 +7347,8 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             .key("row-inspector-header")
             .w_full()
             .px(12.0)
-            .py(10.0)
-            .gap(8.0)
+            .py(8.0)
+            .gap(4.0)
             .center_y()
             .child(
                 col()
@@ -6880,7 +7356,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                     .min_w(0.0)
                     .gap(1.0)
                     .child(
-                        text(s.table.clone().unwrap_or_default())
+                        text(header_title)
                             .key("row-inspector-header-table")
                             .w_full()
                             .min_w(0.0)
@@ -6889,13 +7365,20 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                             .color(kit.c.text_base),
                     )
                     .child(
-                        text(format!("Row {row_number}"))
-                            .key("row-inspector-header-row")
+                        row()
                             .w_full()
                             .min_w(0.0)
-                            .truncate()
-                            .font(kit.ty.small.mono())
-                            .color(kit.c.text_muted),
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                text(format!("Row {row_number}"))
+                                    .key("row-inspector-header-row")
+                                    .min_w(0.0)
+                                    .truncate()
+                                    .font(kit.ty.small.mono())
+                                    .color(kit.c.text_muted),
+                            )
+                            .child(rune_kit::Keybind::new(&["↑", "↓"]).build(kit)),
                     ),
             )
             .child(copy_row)
@@ -6908,10 +7391,10 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
     let visible_total = inspector
         .cells
         .iter()
-        .filter(|cell| needle.is_empty() || cell.column_name.to_lowercase().contains(&needle))
+        .filter(|cell| grid::inspector::matches_filter(cell, &needle))
         .count();
     let filter = TextInput::new(&s.inspector_filter)
-        .placeholder("Filter columns")
+        .placeholder("Filter columns or values")
         .label("Filter row fields")
         .width(None)
         .on_edit(|state: &mut State| &mut state.inspector_filter)
@@ -6949,19 +7432,21 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
     panel = panel.child(filter_row);
     panel = panel.child(el().h(1.0).w_full().fill(kit.c.border_muted));
 
+    // The viewport's key carries the row and filter, so changing either starts at the top
+    // instead of keeping an offset from the row before.
     let mut fields = col()
-        .key("row-inspector-fields")
+        .key(format!("row-inspector-fields-scroll-{row_index}-{needle}"))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(8.0)
-        .padding(6.0)
+        .gap(0.0)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
-        });
+        })
+        .scroll_edge_fade(16.0);
     let mut visible_count = 0usize;
     for (column, cell) in inspector.cells.iter().enumerate() {
-        if !needle.is_empty() && !cell.column_name.to_lowercase().contains(&needle) {
+        if !grid::inspector::matches_filter(cell, &needle) {
             continue;
         }
         visible_count += 1;
@@ -6973,11 +7458,10 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
         {
             None => ("NULL".to_owned(), kit.c.text_muted),
             Some(value) if cell.truncated => (
-                format!(
-                    "{} …  ·  Preview truncated",
-                    value.chars().take(160).collect::<String>()
-                ),
-                kit.c.warning.fg,
+                // One truncation note only: this ellipsis plus the caption
+                // below, never a second sentence inside the value.
+                format!("{}…", value.chars().take(160).collect::<String>()),
+                kit.c.text_muted,
             ),
             Some(value) => (value.to_owned(), kit.c.text_base),
         };
@@ -6986,34 +7470,37 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             grid::inspector::InspectorValueStyle::BooleanTrue
                 | grid::inspector::InspectorValueStyle::BooleanFalse
         ) {
-            kit.ty.ui_medium.mono()
+            kit.ty.body_medium.mono()
         } else if is_null {
-            kit.ty.ui.mono().italic()
+            kit.ty.body.mono().italic()
         } else {
-            kit.ty.ui.mono()
+            kit.ty.body.mono()
         };
-        let small = kit.ty.small;
-        let copy = Button::new("Copy")
-            .variant(ButtonVariant::Ghost)
+        // Field actions stay hover-only: the value text is the content, the
+        // icons are tools. They keep their keys, so the keyboard still reaches them.
+        let copy = IconButton::new(&rune_theme_opencode::icons::COPY)
+            .variant(IconButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Small)
-            .disabled(cell.truncated)
-            .label_with(move |_, ink| text("Copy").font(small).color(ink))
+            .label("Copy value")
+            .help("Copy this value")
             .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                 copy_inspector_field(state, row_index, column, tx)
             })
             .build(kit)
-            .key(format!("row-inspector-copy-{row_index}-{column}"));
-        let capture = Button::new("Add")
-            .variant(ButtonVariant::Ghost)
+            .key(format!("row-inspector-copy-{row_index}-{column}"))
+            .group_opacity(0.0, 1.0);
+        let capture = IconButton::new(&rune_theme_opencode::icons::PLUS_SMALL)
+            .variant(IconButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Small)
+            .label("Add to scratchpad")
             .help("Add this raw cell to the scratchpad")
             .disabled(cell.truncated)
-            .label_with(move |_, ink| text("Add").font(small).color(ink))
             .on_press(move |state: &mut State| {
                 navigation_host::capture_inspector_cell(state, row_index, column)
             })
             .build(kit)
-            .key(format!("row-inspector-capture-{row_index}-{column}"));
+            .key(format!("row-inspector-capture-{row_index}-{column}"))
+            .group_opacity(0.0, 1.0);
         use grid::inspector::InspectorValueStyle;
         let json_tree = cell.cached_json_tree.as_ref();
         let shows_raw = json_tree.is_some() && inspector_shows_raw(s, &cell.column_name);
@@ -7022,40 +7509,58 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             InspectorValueStyle::BooleanFalse => Some(kit.c.danger.fg),
             _ => None,
         };
-        let toggle = json_tree.map(|_| {
-            let label = if shows_raw { "JSON" } else { "Raw" };
-            Button::new(label)
-                .variant(ButtonVariant::Ghost)
-                .control_size(rune_kit::ControlSize::Small)
-                .label_with(move |_, ink| text(label).font(small).color(ink))
-                .help("Switch between the raw value and the JSON view")
-                .on_press({
-                    let column_name = cell.column_name.clone();
-                    move |state: &mut State| inspector_toggle_tree(state, column_name.clone())
+        let mode_control = json_tree.map(|_| {
+            let selected = if shows_raw { 0 } else { 1 };
+            let column_name = cell.column_name.clone();
+            SegmentedControl::new(&["Raw", "JSON"], Some(selected))
+                .label("Value format")
+                .fit()
+                .on_pick(move |state: &mut State, index: usize, _: &mut Tx| {
+                    let want_raw = index == 0;
+                    if inspector_shows_raw(state, &column_name) != want_raw {
+                        inspector_toggle_tree(state, column_name.clone());
+                    }
                 })
                 .build(kit)
                 .key(format!("row-inspector-tree-toggle-{row_index}-{column}"))
         });
         let pk_chip = cell.is_primary_key.then(|| {
-            el().padding(2.0)
-                .radius(3.0)
-                .fill(kit.c.warning.bg)
-                .child(text("PK").font(kit.ty.small).color(kit.c.warning.fg))
+            Badge::new("PK")
+                .build(kit)
                 .key(format!("row-inspector-pk-{column}"))
         });
         let mode_chip = cell.mode_label.as_ref().map(|label| {
-            el().padding(2.0)
-                .radius(3.0)
-                .fill(kit.c.layer_02)
-                .child(
-                    text(label.clone())
-                        .font(kit.ty.small)
-                        .color(kit.c.text_muted),
-                )
+            text(label.clone())
+                .font(kit.ty.small.mono())
+                .color(kit.c.text_muted)
                 .key(format!("row-inspector-mode-{column}"))
         });
-        let presentation = if let (Some(_tree), false) = (json_tree, shows_raw) {
-            grid::inspector::json::virtualized_json_tree(s, column, kit)
+        let formatted = (json_tree.is_some() && !shows_raw)
+            .then(|| cell.value.as_deref())
+            .flatten()
+            .and_then(|raw| grid::inspector::json::formatted_json(raw, kit));
+        let presentation = if let Some((pretty, spans)) = formatted {
+            let body = text(pretty)
+                .key(format!("row-inspector-json-text-{column}"))
+                .spans(spans)
+                .font(kit.ty.body.mono())
+                .color(kit.c.text_base)
+                .w_full()
+                .min_w(0.0)
+                .wrap()
+                .wrap_anywhere()
+                .selectable(true)
+                .selection_color(kit.selection());
+            col()
+                .key(format!("row-inspector-json-view-{column}"))
+                .w_full()
+                .min_w(0.0)
+                .max_h(280.0)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(12.0)
+                .child(body)
         } else {
             let mut value_row = row().w_full().min_w(0.0).gap(6.0).center_y();
             if let Some(color) = tint_dot {
@@ -7064,18 +7569,36 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             if let Some(mode) = mode_chip {
                 value_row = value_row.child(mode);
             }
-            value_row = value_row.child(
-                text(value)
-                    .key(format!("row-inspector-value-text-{column}"))
-                    .font(value_font)
-                    .color(value_color)
-                    .min_w(0.0)
-                    .wrap()
-                    .wrap_anywhere()
-                    .grow(1.0)
-                    .selectable(true)
-                    .selection_color(kit.selection()),
-            );
+            let missing_marker = grid::inspector::missing_value_label(cell.value.as_deref());
+            value_row = match missing_marker {
+                // Same marker as the grid: NULL is italic, "" is quoted, both
+                // sit on a faint chip so neither reads as an ordinary value.
+                Some(marker) => value_row.child(
+                    row()
+                        .radius(3.0)
+                        .px(5.0)
+                        .py(1.0)
+                        .fill(kit.alpha(kit.c.text_muted, 0.12))
+                        .child(
+                            text(marker)
+                                .key(format!("row-inspector-value-text-{column}"))
+                                .font(value_font)
+                                .color(kit.c.text_muted),
+                        ),
+                ),
+                None => value_row.child(
+                    text(value)
+                        .key(format!("row-inspector-value-text-{column}"))
+                        .font(value_font)
+                        .color(value_color)
+                        .min_w(0.0)
+                        .wrap()
+                        .wrap_anywhere()
+                        .grow(1.0)
+                        .selectable(true)
+                        .selection_color(kit.selection()),
+                ),
+            };
             col()
                 .key(format!("row-inspector-value-{column}"))
                 .w_full()
@@ -7084,6 +7607,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                 .scroll(rune::ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_edge_fade(12.0)
                 .child(value_row)
         };
         let mut header_row = row().w_full().min_w(0.0).gap(2.0).center_y().child(
@@ -7091,7 +7615,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                 .key(format!("row-inspector-column-name-{column}"))
                 .truncate_middle()
                 .min_w(120.0)
-                .font(kit.ty.small)
+                .font(kit.ty.text_small_medium)
                 .color(kit.c.text_muted)
                 .selectable(true)
                 .selection_color(kit.selection()),
@@ -7099,11 +7623,11 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
         if let Some(chip) = pk_chip {
             header_row = header_row.child(chip);
         }
-        header_row = header_row.child(spacer());
-        if let Some(toggle) = toggle {
-            header_row = header_row.child(toggle);
-        }
-        header_row = header_row.child(capture).child(copy);
+        header_row = header_row.child(spacer()).child(capture).child(copy);
+        // The mode switch gets its own right-aligned line: at the 280 px
+        // minimum width it does not fit beside the name, badge and actions.
+        let mode_row =
+            mode_control.map(|control| row().w_full().min_w(0.0).justify_end().child(control));
 
         let mut caption_area = col().w_full().min_w(0.0).gap(2.0);
         if let Some(secondary) = cell.secondary_text.as_deref() {
@@ -7113,18 +7637,12 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                     .min_w(0.0)
                     .gap(6.0)
                     .center_y()
-                    .child(
-                        el().px(4.0)
-                            .py(1.0)
-                            .radius(3.0)
-                            .fill(kit.c.layer_02)
-                            .child(text("DB").font(kit.ty.small).color(kit.c.text_muted)),
-                    )
+                    .child(text("DB").font(kit.ty.mono).color(kit.c.text_muted))
                     .child(
                         text(secondary.to_owned())
                             .key(format!("row-inspector-db-{column}"))
                             .truncate_middle()
-                            .font(kit.ty.small.mono())
+                            .font(kit.ty.mono)
                             .color(kit.c.text_muted)
                             .selectable(true)
                             .selection_color(kit.selection()),
@@ -7133,8 +7651,8 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
         }
         if cell.truncated {
             caption_area = caption_area.child(
-                text("Showing bounded preview")
-                    .font(kit.ty.small)
+                text("Showing a bounded preview; copying loads the full value")
+                    .font(kit.ty.text_xsmall)
                     .color(kit.c.text_muted),
             );
         }
@@ -7143,18 +7661,23 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             .key(format!("row-inspector-field-{column}"))
             .w_full()
             .min_w(0.0)
-            .gap(6.0)
-            .padding(6.0)
-            .fill(kit.c.layer_01)
-            .radius(8.0)
-            .border(1.0, kit.c.border_muted)
+            .gap(3.0)
+            .px(12.0)
+            .py(7.0)
             .selection_group(true)
-            .child(header_row)
-            .child(presentation);
+            .hover_group()
+            .child(header_row);
+        if let Some(mode_row) = mode_row {
+            field = field.child(mode_row);
+        }
+        field = field.child(presentation);
         if has_caption {
             field = field.child(caption_area);
         }
         fields = fields.child(field);
+        if visible_count < visible_total {
+            fields = fields.child(el().h(1.0).w_full().fill(kit.c.border_muted));
+        }
     }
     if visible_count == 0 {
         fields = fields.child(
@@ -7165,7 +7688,14 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             ),
         );
     }
-    panel = panel.child(fields);
+    panel = panel.child(
+        col()
+            .key("row-inspector-fields")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(kit.scroll_bar(fields).grow(1.0).min_h(0.0)),
+    );
     panel = panel.child(el().h(1.0).w_full().fill(kit.c.border_muted));
     panel.child(
         row()
@@ -7237,7 +7767,14 @@ fn copy_inspector_field(s: &mut State, row: usize, column: usize, tx: &mut Tx) {
         inspector_field_copy_value(cell)
     } else {
         if s.grid.cell_is_truncated(row, column) {
-            s.error = Some("Copy blocked: this field is only a truncated preview".into());
+            if !full_value_copy::begin_inspector(
+                s,
+                row,
+                Some(column),
+                full_value_copy::Request::InspectorField(row, column),
+            ) {
+                s.error = Some("Copy blocked: this field is only a truncated preview".into());
+            }
             return;
         }
         s.grid
@@ -7275,7 +7812,16 @@ fn copy_inspector_row(s: &mut State, row: usize, tx: &mut Tx) {
             s.error = None;
             s.status = "Row copied as JSON".into();
         }
-        Err(message) => s.error = Some(message.into()),
+        Err(message) => {
+            if !full_value_copy::begin_inspector(
+                s,
+                row,
+                None,
+                full_value_copy::Request::InspectorRow(row),
+            ) {
+                s.error = Some(message.into());
+            }
+        }
     }
 }
 
@@ -7707,7 +8253,7 @@ mod tests {
     fn mounted_host_cell_filter_appends_to_editor_and_applied_state() {
         let mut runtime = mounted_action_runtime();
         open_cell_action_menu(&mut runtime, "note", true);
-        activate_cell_action(&mut runtime, "Filter: Is null");
+        activate_cell_action(&mut runtime, "Filter is null");
         assert!(runtime.state.browse.filters.iter().any(
             |filter| filter.column == "note" && filter.operator == TableFilterOperator::IsNull
         ));
@@ -8267,7 +8813,6 @@ mod tests {
                 "browse-find-next",
                 "browse-find-clear",
                 "browse-page-refresh",
-                "browse-stop-loading",
             ] {
                 let control = rect(key);
                 assert!(
@@ -8281,11 +8826,8 @@ mod tests {
                 "browse-grid",
                 "browse-find-toggle",
                 "browse-grid-find",
+                "browse-actions-trigger",
                 "browse-page-refresh",
-                "browse-stop-loading",
-                "browse-export-open",
-                "browse-export-full-table",
-                "browse-copy-sql",
                 "table-context-count",
                 "table-search",
             ] {
@@ -8301,10 +8843,7 @@ mod tests {
                         | "browse-find-next"
                         | "browse-find-clear"
                         | "browse-page-refresh"
-                        | "browse-stop-loading"
-                        | "browse-export-open"
-                        | "browse-export-full-table"
-                        | "browse-copy-sql"
+                        | "browse-actions-trigger"
                 );
                 assert!(
                     e.rect[0] >= 0.0
@@ -9065,6 +9604,38 @@ mod tests {
         ));
     }
 
+    fn click_menu(rt: &mut Runtime<State>, label: &str) {
+        rt.frame(0.0);
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.role == "menuitem" && element.label.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("expected menu item {label}"))
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        rt.pointer_down(point.0, point.1);
+        rt.pointer_up(point.0, point.1);
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn click_export_selected(rt: &mut Runtime<State>) {
+        click_element(rt, "browse-actions-trigger");
+        rt.frame(0.0);
+        let label = rt
+            .elements()
+            .into_iter()
+            .find_map(|element| {
+                let label = element.label?;
+                (element.role == "menuitem"
+                    && label.starts_with("Export ")
+                    && label.ends_with('…')
+                    && label != "Export full table…")
+                    .then_some(label)
+            })
+            .expect("export selected item");
+        click_menu(rt, &label);
+    }
+
     fn click_element(rt: &mut Runtime<State>, key: &str) {
         rt.frame(0.0);
         let rect = rt
@@ -9074,6 +9645,24 @@ mod tests {
             .unwrap_or_else(|| panic!("expected visible control {key}"))
             .rect;
         let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        rt.pointer_down(point.0, point.1);
+        rt.pointer_up(point.0, point.1);
+        rt.frame(1.0 / 60.0);
+    }
+
+    /// Hover-revealed field actions are invisible at rest, so reveal them on a
+    /// frame before pressing exactly as a person would.
+    fn hover_click_element(rt: &mut Runtime<State>, key: &str) {
+        rt.frame(0.0);
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("expected visible control {key}"))
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        rt.pointer_move(point.0, point.1);
+        rt.frame(1.0 / 60.0);
         rt.pointer_down(point.0, point.1);
         rt.pointer_up(point.0, point.1);
         rt.frame(1.0 / 60.0);
@@ -9195,7 +9784,6 @@ mod tests {
             cell.refresh_caches();
         }
         state.inspector = Some(inspected);
-        inspector_dispatch::sync_json_trees(&mut state);
         state.inspector_filter = TextEdit::new("payload");
         state.inspector_width = 320.0;
         state
@@ -9266,8 +9854,8 @@ mod tests {
                 "row-inspector-header",
                 "row-inspector-filter",
                 "row-inspector-footer",
-                "row-inspector-json-tree-4",
-                "row-inspector-json-node-$/long_property_name_for_layout_review",
+                "row-inspector-json-view-4",
+                "row-inspector-json-text-4",
                 "row-inspector-copy-0-4",
                 "row-inspector-capture-0-4",
             ] {
@@ -9531,7 +10119,7 @@ mod tests {
         );
         let clipboard = rune::clipboard::memory();
         runtime.use_clipboard(&clipboard);
-        click_element(&mut runtime, "row-inspector-copy-0-4");
+        hover_click_element(&mut runtime, "row-inspector-copy-0-4");
         assert_eq!(
             clipboard.text().as_deref().map(String::as_str),
             Some(r#"{"a":[1,2],"b":2}"#)
@@ -9670,7 +10258,6 @@ mod tests {
             let mut state = State::default();
             fixture_grid_scene(&mut state);
             state.inspector = grid::inspector::inspect_row(&state.grid, 0);
-            inspector_dispatch::sync_json_trees(&mut state);
             state.inspector_filter = TextEdit::new("payload");
             state
         }
@@ -9693,9 +10280,13 @@ mod tests {
                 .any(|element| element.key.as_deref() == Some("browse-grid")));
             assert!(elements
                 .iter()
-                .any(|element| element.key.as_deref() == Some("row-inspector-json-tree-4")));
+                .any(|element| element.key.as_deref() == Some("row-inspector-json-text-4")));
             assert!(elements.iter().any(|element| {
-                element.key.as_deref() == Some("row-inspector-json-node-$/source")
+                element.key.as_deref() == Some("row-inspector-json-text-4")
+                    && element
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| text.contains("\"source\""))
             }));
             let tree = elements
                 .iter()
@@ -9778,7 +10369,8 @@ mod tests {
         );
         assert!(truncated_elements
             .iter()
-            .any(|element| element.text.as_deref() == Some("Showing bounded preview")));
+            .any(|element| element.text.as_deref()
+                == Some("Showing a bounded preview; copying loads the full value")));
 
         let mut state = State::default();
         fixture_null_scratchpad_scene(&mut state);
@@ -9792,7 +10384,7 @@ mod tests {
             .elements()
             .iter()
             .any(|element| { element.text.as_deref() == Some("NULL") }));
-        click_element(&mut runtime, "row-inspector-copy-2-2");
+        hover_click_element(&mut runtime, "row-inspector-copy-2-2");
         assert_eq!(
             clipboard.text().as_deref().map(String::as_str),
             Some("NULL")
@@ -9800,7 +10392,102 @@ mod tests {
     }
 
     #[test]
-    fn mounted_row_inspector_uses_stacked_cards_db_chips_and_selectable_header() {
+    fn mounted_row_inspector_scrolls_from_a_value_and_resets_on_row_or_filter_change() {
+        fn inspector_fixture() -> State {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            state.inspector = grid::inspector::inspect_row(&state.grid, 0);
+            let payload = &mut state.inspector.as_mut().unwrap().cells[4];
+            payload.value = Some("synthetic payload line\n".repeat(200));
+            payload.rendered_value = None;
+            state
+        }
+        let mut runtime = Runtime::new(
+            inspector_fixture(),
+            view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        let rect = |runtime: &Runtime<State>, key: &str| {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| {
+                    let keys = runtime
+                        .elements()
+                        .into_iter()
+                        .filter_map(|element| element.key)
+                        .filter(|key| key.starts_with("row-inspector"))
+                        .collect::<Vec<_>>();
+                    panic!("missing {key}; mounted: {keys:?}")
+                })
+                .rect
+        };
+        let value_rect = |runtime: &Runtime<State>| {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    matches!(
+                        element.key.as_deref(),
+                        Some("row-inspector-json-text-4" | "row-inspector-value-text-4")
+                    )
+                })
+                .expect("payload value mounted")
+                .rect
+        };
+        let settle = |runtime: &mut Runtime<State>| {
+            for n in 1..12 {
+                runtime.frame(n as f64 / 60.0);
+            }
+        };
+        runtime.frame(0.0);
+        let fields = rect(&runtime, "row-inspector-fields");
+        let first_top = rect(&runtime, "row-inspector-field-0")[1];
+        let value = value_rect(&runtime);
+
+        // The wheel over the value's own small viewport reaches the panel once that fills.
+        runtime.wheel(value[0] + 4.0, value[1] + 4.0, -100_000.0);
+        settle(&mut runtime);
+        assert!(
+            rect(&runtime, "row-inspector-field-0")[1] < first_top - 50.0,
+            "the panel must scroll when the wheel is over a value"
+        );
+        let last = rect(&runtime, "row-inspector-field-4");
+        assert!(
+            last[1] + last[3] <= fields[1] + fields[3] + 1.0,
+            "the last field must be reachable: {last:?} in {fields:?}"
+        );
+
+        runtime.update(|state, _| {
+            state.inspector = grid::inspector::inspect_row(&state.grid, 1);
+            let payload = &mut state.inspector.as_mut().unwrap().cells[4];
+            payload.value = Some("synthetic payload line\n".repeat(200));
+            payload.rendered_value = None;
+        });
+        runtime.frame(0.5);
+        assert_eq!(
+            rect(&runtime, "row-inspector-field-0")[1],
+            fields[1],
+            "another row starts at the top"
+        );
+
+        let value = value_rect(&runtime);
+        runtime.wheel(value[0] + 4.0, value[1] + 4.0, -100_000.0);
+        settle(&mut runtime);
+        assert!(rect(&runtime, "row-inspector-field-0")[1] < first_top - 50.0);
+        runtime.update(|state, _| state.inspector_filter = TextEdit::new("payload".to_owned()));
+        runtime.frame(0.5);
+        assert_eq!(
+            rect(&runtime, "row-inspector-field-4")[1],
+            fields[1],
+            "a filter change starts at the top"
+        );
+    }
+
+    #[test]
+    fn mounted_row_inspector_uses_separator_rows_db_labels_and_selectable_header() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
         state.inspector = grid::inspector::inspect_row(&state.grid, 0);
@@ -9821,8 +10508,8 @@ mod tests {
         assert!(fields.len() > 1, "fixture must present several fields");
         for field in fields {
             assert!(
-                field.fill.a >= 0.01 && field.radius >= 4.0,
-                "field must be a raised card: {:?} fill={:?} radius={}",
+                field.fill.a < 0.01 && field.radius < 1.0,
+                "field must be a flat separator row, not a raised card: {:?} fill={:?} radius={}",
                 field.key,
                 field.fill,
                 field.radius
@@ -9831,7 +10518,9 @@ mod tests {
         for data_type in ["BIGINT", "DATETIME", "JSON"] {
             assert!(
                 elements.iter().all(|element| {
-                    !element.path.contains("row-inspector-field-")
+                    // The Raw | JSON format switch legitimately reads "JSON".
+                    element.path.contains("row-inspector-tree-toggle-")
+                        || !element.path.contains("row-inspector-field-")
                         || element.text.as_deref() != Some(data_type)
                 }),
                 "column type {data_type} must not be shown on the field header"
@@ -9848,7 +10537,7 @@ mod tests {
             elements
                 .iter()
                 .any(|element| element.text.as_deref() == Some("DB")),
-            "the DB chip must be present on rewritten timestamps"
+            "the DB label must be present on rewritten timestamps"
         );
         let secondary = elements
             .iter()
@@ -9921,64 +10610,91 @@ mod tests {
     }
 
     #[test]
-    fn mounted_row_inspector_json_tree_hugs_content_instead_of_a_fixed_280px_box() {
+    fn mounted_row_inspector_formatted_json_is_bounded() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
         state.inspector = grid::inspector::inspect_row(&state.grid, 0);
-        inspector_dispatch::sync_json_trees(&mut state);
         state.inspector_filter = TextEdit::new("payload");
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
         runtime.frame(0.0);
-        let tree = runtime
+        let json_view = runtime
             .elements()
             .into_iter()
-            .find(|element| element.key.as_deref() == Some("row-inspector-json-tree-4"))
-            .expect("mounted JSON tree")
+            .find(|element| element.key.as_deref() == Some("row-inspector-json-view-4"))
+            .expect("mounted formatted JSON view")
             .rect;
         assert!(
-            tree[3] < 280.0 && tree[3] >= 20.0,
-            "a short JSON tree must hug its content: {tree:?}"
+            json_view[3] > 0.0 && json_view[3] <= 280.0,
+            "formatted JSON must stay inside its bounded viewport: {json_view:?}"
         );
     }
 
     #[test]
-    fn inspector_json_tree_raw_toggle_switches_presentation_and_is_row_scoped() {
+    fn inspector_json_raw_toggle_switches_presentation_and_is_row_scoped() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
         state.inspector = grid::inspector::inspect_row(&state.grid, 0);
-        inspector_dispatch::sync_json_trees(&mut state);
         let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        let toggle_label = |rt: &Runtime<State>, row: usize| {
-            rt.elements()
-                .iter()
-                .find(|e| {
-                    e.key.as_deref() == Some(format!("row-inspector-tree-toggle-{row}-4").as_str())
+        let modes = |rt: &Runtime<State>| {
+            let field = "row-inspector-field-4".to_owned();
+            let mut segments = rt
+                .elements()
+                .into_iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.path.contains(&field)
+                        && matches!(e.key.as_deref(), Some("segment0") | Some("segment1"))
                 })
-                .and_then(|e| e.label.clone())
+                .map(|e| (e.key.unwrap_or_default(), e.label.unwrap_or_default()))
+                .collect::<Vec<_>>();
+            segments.sort();
+            segments
+                .into_iter()
+                .map(|(_, label)| label)
+                .collect::<Vec<_>>()
         };
-        assert_eq!(toggle_label(&rt, 0).as_deref(), Some("Raw"));
+        let pick = |rt: &mut Runtime<State>, label: &str| {
+            let field = "row-inspector-field-4".to_owned();
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| {
+                    e.role == "radio"
+                        && e.label.as_deref() == Some(label)
+                        && e.path.contains(&field)
+                })
+                .unwrap_or_else(|| panic!("missing {label} segment in {field}"))
+                .rect;
+            let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+            rt.pointer_down(point.0, point.1);
+            rt.pointer_up(point.0, point.1);
+            rt.frame(1.0 / 60.0);
+        };
+        assert_eq!(modes(&rt), ["Raw", "JSON"]);
         assert!(rt
             .elements()
             .iter()
-            .any(|e| e.key.as_deref() == Some("row-inspector-json-tree-4")));
+            .any(|e| e.key.as_deref() == Some("row-inspector-json-text-4")));
 
-        click_labeled_in(&mut rt, "Raw", "row-inspector-field-4");
-        assert_eq!(toggle_label(&rt, 0).as_deref(), Some("JSON"));
+        pick(&mut rt, "Raw");
         assert!(rt
             .elements()
             .iter()
             .any(|e| e.key.as_deref() == Some("row-inspector-value-4")));
 
-        click_labeled_in(&mut rt, "JSON", "row-inspector-field-4");
-        assert_eq!(toggle_label(&rt, 0).as_deref(), Some("Raw"));
+        pick(&mut rt, "JSON");
+        assert!(rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("row-inspector-json-text-4")));
 
-        click_labeled_in(&mut rt, "Raw", "row-inspector-field-4");
+        pick(&mut rt, "Raw");
         click_labeled_in(&mut rt, "Next", "row-inspector-footer");
         assert_eq!(
-            toggle_label(&rt, 1).as_deref(),
-            Some("Raw"),
-            "a different row must start with the tree view again"
+            modes(&rt),
+            ["Raw", "JSON"],
+            "a different row starts with the JSON view selected again"
         );
     }
 
@@ -10133,7 +10849,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_cards_need_double_click_and_add_opens_real_editor() {
+    fn startup_cards_open_on_one_click_and_add_opens_real_editor() {
         let mut rt = Runtime::new(
             connections::fixture_state(),
             view,
@@ -10141,16 +10857,6 @@ mod tests {
             Env::new(true, 1.0),
         );
         click_element(&mut rt, "quick-connect-card-0");
-        assert!(rt.state.quick_connect_error.is_none());
-        let rect = rt
-            .elements()
-            .iter()
-            .find(|e| e.key.as_deref() == Some("quick-connect-card-0"))
-            .unwrap()
-            .rect;
-        rt.pointer_down(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
-        rt.pointer_up(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
-        rt.frame(0.1);
         // The synthetic scene has no engine: activation reaches the host and
         // reports its safe error rather than silently doing nothing.
         assert!(rt.state.quick_connect_error.is_some());
@@ -10174,9 +10880,10 @@ mod tests {
             let cards = elements
                 .iter()
                 .filter(|e| {
-                    e.key
-                        .as_deref()
-                        .is_some_and(|k| k.starts_with("quick-connect-card-"))
+                    e.key.as_deref().is_some_and(|k| {
+                        k.strip_prefix("quick-connect-card-")
+                            .is_some_and(|index| index.parse::<usize>().is_ok())
+                    })
                 })
                 .collect::<Vec<_>>();
             let width = cards[0].rect[2];
@@ -11566,13 +12273,12 @@ mod tests {
             .elements()
             .iter()
             .any(|e| e.key.as_deref() == Some("browse-auto-refresh-stop")));
-        runtime.state.browse_refresh.set_interval_off();
+        runtime.update(|state, _| state.browse_refresh.set_interval_off());
         assert!(!runtime.state.browse_refresh.is_on());
         runtime.frame(1.0 / 60.0);
-        assert!(!runtime
-            .elements()
-            .iter()
-            .any(|e| e.key.as_deref() == Some("browse-auto-refresh-stop")));
+        assert!(!runtime.elements().iter().any(|element| {
+            !element.exiting && element.key.as_deref() == Some("browse-auto-refresh-stop")
+        }));
     }
 
     #[test]
@@ -11709,6 +12415,7 @@ mod tests {
     fn stop_loading_help_describes_the_page_fetch() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
+        state.loading = true;
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         let stop = runtime
@@ -11936,7 +12643,7 @@ mod tests {
             settings::ThemeMode::Light
         );
         let same = app_kit(&state, false);
-        assert_eq!(same.c.text_accent.hex(), light.c.text_accent.hex());
+        assert_eq!(same.c.text_accent, light.c.text_accent);
 
         // A different host may overwrite the process-wide accessor; a cache hit
         // must still restore it from the persisted preference.
@@ -14004,7 +14711,7 @@ mod tests {
         state.complete_table_export_ui.test_preflight_estimate = Some(Some(15_001));
 
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
-        click_element(&mut runtime, "browse-export-open");
+        click_export_selected(&mut runtime);
         click_element(&mut runtime, "export-full-table-open");
         click_element(&mut runtime, "complete-export-format-csv");
         let (kind, options) = runtime
@@ -14677,7 +15384,7 @@ mod tests {
         runtime.on_key = Some(copy_shortcut);
         let clipboard = rune::clipboard::memory();
         runtime.use_clipboard(&clipboard);
-        click_element(&mut runtime, "row-inspector-capture-2-2");
+        hover_click_element(&mut runtime, "row-inspector-capture-2-2");
         assert_eq!(runtime.state.scratchpad.len(), 1);
         let entry = runtime.state.scratchpad.entries()[0].clone();
         assert!(entry.is_null_value);
@@ -14919,14 +15626,14 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         click_element(&mut runtime, "browse-find-next");
         assert_eq!(runtime.state.grid.selected_row_indices(), vec![1]);
-        assert_eq!(runtime.state.grid.find_count_text(), "2 of 8");
+        assert_eq!(runtime.state.grid.find_count_text(), "2 / 8");
         click_element(&mut runtime, "browse-find-previous");
         assert_eq!(runtime.state.grid.selected_row_indices(), vec![1]);
-        assert_eq!(runtime.state.grid.find_count_text(), "1 of 8");
+        assert_eq!(runtime.state.grid.find_count_text(), "1 / 8");
         click_element(&mut runtime, "browse-find-next");
         click_element(&mut runtime, "browse-find-next");
         assert_eq!(runtime.state.grid.selected_row_indices(), vec![4]);
-        assert_eq!(runtime.state.grid.find_count_text(), "3 of 8");
+        assert_eq!(runtime.state.grid.find_count_text(), "3 / 8");
         assert!(runtime
             .state
             .grid
@@ -14956,7 +15663,8 @@ mod tests {
         let expected = state.grid.selected_rows_csv().unwrap();
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
         runtime.use_clipboard(&clipboard);
-        click_element(&mut runtime, "browse-copy-selected");
+        click_element(&mut runtime, "browse-actions-trigger");
+        click_menu(&mut runtime, "Copy rows");
         settle_worker(&mut runtime);
         assert_eq!(
             clipboard.text().as_deref().map(String::as_str),
@@ -15672,7 +16380,7 @@ mod tests {
         state.grid.table_state_mut().select(second);
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
         runtime.use_clipboard(&clipboard);
-        click_element(&mut runtime, "browse-export-open");
+        click_export_selected(&mut runtime);
         assert!(runtime
             .elements()
             .iter()
@@ -15683,7 +16391,7 @@ mod tests {
         assert!(json.contains("payment.captured"));
         assert!(!json.contains("invoice.created"));
 
-        click_element(&mut runtime, "browse-export-open");
+        click_export_selected(&mut runtime);
         click_element(&mut runtime, "export-toggle-headers");
         click_element(&mut runtime, "export-copy-csv");
         settle_worker(&mut runtime);
@@ -15704,7 +16412,7 @@ mod tests {
         state.grid.table_state_mut().select(row);
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
         runtime.use_clipboard(&clipboard);
-        click_element(&mut runtime, "browse-export-open");
+        click_export_selected(&mut runtime);
         assert!(runtime
             .elements()
             .iter()
@@ -15778,7 +16486,7 @@ mod tests {
 
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
         runtime.use_clipboard(&clipboard);
-        click_element(&mut runtime, "browse-export-open");
+        click_export_selected(&mut runtime);
         let elements = runtime.elements();
         assert!(elements
             .iter()
@@ -15837,7 +16545,7 @@ mod tests {
         let row = state.grid.row_identity_at(1).unwrap().to_owned();
         state.grid.table_state_mut().select(row);
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
-        click_element(&mut runtime, "browse-export-open");
+        click_export_selected(&mut runtime);
         click_element(&mut runtime, "export-save-csv");
         assert!(runtime.file_dialog().is_some());
         tabs_host::add(&mut runtime.state);
@@ -15865,7 +16573,7 @@ mod tests {
         let selection = state.grid.selected_row_indices();
 
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
-        click_element(&mut runtime, "browse-export-open");
+        click_export_selected(&mut runtime);
         click_element(&mut runtime, "export-save-csv");
         assert!(runtime.file_dialog().is_some());
 
@@ -15902,7 +16610,7 @@ mod tests {
         assert!(!missing_parent.exists());
 
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
-        click_element(&mut runtime, "browse-export-open");
+        click_export_selected(&mut runtime);
         click_element(&mut runtime, "export-save-csv");
         assert!(runtime.file_dialog().is_some());
 
@@ -15951,7 +16659,7 @@ mod tests {
         assert!(!missing_parent.exists());
 
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
-        click_element(&mut runtime, "browse-export-open");
+        click_export_selected(&mut runtime);
         click_element(&mut runtime, "export-save-csv");
         runtime.resolve_file_dialog(Some(path.clone())).unwrap();
         runtime.frame(1.0 / 60.0);
@@ -16000,7 +16708,7 @@ mod tests {
         state.grid.table_state_mut().select(truncated);
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
         runtime.use_clipboard(&clipboard);
-        click_element(&mut runtime, "browse-export-open");
+        click_export_selected(&mut runtime);
         click_element(&mut runtime, "export-copy-json");
         settle_worker(&mut runtime);
         assert!(runtime
@@ -16027,7 +16735,7 @@ mod tests {
                 .as_nanos()
         ));
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
-        click_element(&mut runtime, "browse-export-open");
+        click_export_selected(&mut runtime);
         click_element(&mut runtime, "export-save-csv");
         runtime.update(|state, _| state.export_open = false);
         runtime
@@ -16565,6 +17273,7 @@ mod tests {
         fixture_grid_scene(&mut state);
         state.tables.push("audit_log".into());
         state.browse.offset = 40;
+        state.filter_editor_expanded = true;
         let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
 
         // The default row is disabled. Add a range filter and a second active
@@ -16649,6 +17358,8 @@ mod tests {
             Some("invoice.created")
         );
 
+        // Apply collapsed the editor; reopen it for the clear and draft steps.
+        click_element(&mut runtime, "filter-add");
         click_element(&mut runtime, "filter-editor-clear");
         assert!(runtime.state.browse.filters.is_empty());
         assert_eq!(runtime.state.browse.offset, 0);
@@ -16717,6 +17428,88 @@ mod tests {
                 "paging controls must stay arrow-only"
             );
             assert!(item.rect[2] <= 40.0, "{:?} must stay compact", item.key);
+        }
+    }
+
+    #[test]
+    fn last_page_button_jumps_to_final_page() {
+        assert_eq!(last_page_offset(25, 212), 200);
+        assert_eq!(
+            last_page_offset(25, 200),
+            175,
+            "a full page still starts on a boundary"
+        );
+        assert_eq!(last_page_offset(25, 1), 0);
+        assert_eq!(
+            last_page_offset(0, 212),
+            0,
+            "a zero page size cannot divide"
+        );
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        // Bind the visible context first so the polling reconcile keeps the
+        // seeded count instead of invalidating it.
+        browse_refresh_host::reconcile_count_context(&mut state);
+        state
+            .row_count
+            .seed_count_for_test(row_count_host::CountValue {
+                value: 212,
+                is_exact: true,
+            });
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let rect = |runtime: &Runtime<State>, key: &str| {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect
+        };
+        let footer = rect(&runtime, "browse-status-footer");
+        let last = rect(&runtime, "browse-page-last");
+        // The action cluster overflows the narrow footer, so scroll it into view
+        // the same way a user would before pressing.
+        runtime.wheel_xy(
+            footer[0] + 10.0,
+            footer[1] + footer[3] / 2.0,
+            footer[0] + footer[2] - last[0] - last[2] - 2.0,
+            0.0,
+        );
+        runtime.frame(0.0);
+        click_browse_control(&mut runtime, "browse-page-last");
+        assert_eq!(runtime.state.browse.offset, 200);
+    }
+
+    #[test]
+    fn status_bar_is_pinned_left_in_the_footer() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut runtime = Runtime::new(
+                browse_controls_one_filter(),
+                view,
+                size,
+                Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            let rect = |key: &str| {
+                elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key}"))
+                    .rect
+            };
+            let footer = rect("browse-status-footer");
+            let count = rect("status-bar-count");
+            assert!(
+                count[0] >= footer[0] && count[0] + count[2] <= footer[0] + footer[2],
+                "status count must sit fully inside the footer at {size:?}: {count:?} / {footer:?}"
+            );
+            assert!(
+                count[0] - footer[0] < 40.0,
+                "status count must be pinned at the left edge: {count:?} / {footer:?}"
+            );
         }
     }
 
@@ -16793,10 +17586,7 @@ mod tests {
                     .expect("mounted footer")
                     .rect;
                 let keys = [
-                    "browse-copy-selected",
-                    "browse-export-open",
-                    "browse-export-full-table",
-                    "browse-copy-sql",
+                    "browse-actions-trigger",
                     "toggle-scratchpad",
                     "browse-auto-refresh",
                     "page-size-trigger",
@@ -17496,6 +18286,16 @@ mod tests {
     }
 
     #[test]
+    fn empty_browse_copy_names_the_cause() {
+        assert_eq!(empty_browse_copy(0, 0).0, "This table has no rows");
+        assert_eq!(empty_browse_copy(1, 0).0, "No rows match 1 filter");
+        assert_eq!(empty_browse_copy(3, 0).0, "No rows match 3 filters");
+        let (title, detail) = empty_browse_copy(0, 25);
+        assert_eq!(title, "Nothing on this page");
+        assert!(detail.contains("row 26"), "detail names the page start");
+    }
+
+    #[test]
     fn filtered_empty_page_shows_a_no_matching_rows_state_not_a_decode_error() {
         let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
         let mut state = State::default();
@@ -17516,11 +18316,18 @@ mod tests {
             .iter()
             .filter_map(|element| element.text.as_deref())
             .collect();
-        assert!(labels.contains(&"No rows match these filters"));
+        assert!(labels.contains(&"No rows match 1 filter"));
         assert!(runtime
             .elements()
             .iter()
             .any(|element| element.key.as_deref() == Some("browse-empty-state")));
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("browse-empty-state-clear-filters")),
+            "a filtered empty page offers Clear filters"
+        );
         assert!(!labels.contains(&"The table page could not be decoded"));
     }
 
@@ -17977,6 +18784,135 @@ mod escape_routing_runtime_tests {
     }
 
     #[test]
+    fn escape_from_inspector_returns_focus_to_grid() {
+        let mut state = State::default();
+        fixture_inspector_scene(&mut state);
+        let mut runtime = mounted(state);
+        click(&mut runtime, "row-inspector-filter");
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.focused && e.role == "textbox"));
+
+        // First Escape clears the inspector filter, the second closes the panel.
+        press_escape(&mut runtime);
+        press_escape(&mut runtime);
+
+        assert!(runtime.state.inspector.is_none());
+        let focused: Vec<String> = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| element.focused)
+            .map(|element| format!("{:?}:{}", element.key, element.role))
+            .collect();
+        assert_eq!(focused, vec!["Some(\"browse-grid\"):grid".to_string()]);
+    }
+
+    #[test]
+    fn choosing_a_table_clears_the_sidebar_search() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.table_search.replace_text("audit".to_owned());
+        state.table_sidebar_highlight = Some("audit_log".into());
+
+        choose_table(&mut state, "fixture_events".into(), false);
+
+        assert!(state.table_search.text.is_empty());
+        assert_eq!(state.table_sidebar_highlight, None);
+    }
+
+    #[test]
+    fn option_click_filters_by_cell_value() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut runtime = mounted(state);
+        let column = runtime
+            .state
+            .grid
+            .column_identity_at(1)
+            .expect("event column")
+            .to_owned();
+        let column_name = runtime.state.grid.column_metadata()[1].name.clone();
+        let value = runtime
+            .state
+            .grid
+            .raw_cell_value(0, 1)
+            .expect("first row value")
+            .to_owned();
+        let cell = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| element.role == "gridcell" && element.path.contains(&column))
+            .min_by(|left, right| left.rect[1].total_cmp(&right.rect[1]))
+            .expect("mounted cell");
+        let point = (cell.rect[0] + 20.0, cell.rect[1] + cell.rect[3] / 2.0);
+
+        runtime.physical_input(rune::PhysicalInput::Modifiers(rune::Mods {
+            alt: true,
+            ..Default::default()
+        }));
+        runtime.pointer_move(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+        runtime.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::default()));
+
+        assert_eq!(runtime.state.browse.filters.len(), 1);
+        let filter = &runtime.state.browse.filters[0];
+        assert_eq!(filter.column, column_name);
+        assert_eq!(filter.operator, TableFilterOperator::Equal);
+        assert_eq!(filter.value.as_deref(), Some(value.as_str()));
+    }
+
+    #[test]
+    fn escape_from_find_returns_focus_to_grid() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut runtime = mounted(state);
+        click(&mut runtime, "browse-find-toggle");
+        click(&mut runtime, "browse-grid-find");
+        assert!(runtime.state.grid_find_text.focused);
+
+        press_escape(&mut runtime);
+
+        assert!(!runtime.state.grid_find_visible);
+        let focused: Vec<String> = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| element.focused)
+            .filter_map(|element| element.key)
+            .collect();
+        assert_eq!(focused, vec!["browse-grid".to_string()]);
+    }
+
+    #[test]
+    fn escape_from_filter_editor_collapses_without_keeping_focus() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.filter_editor_expanded = true;
+        let mut runtime = mounted(state);
+        let id = runtime.state.filter_editor.rows[0].id;
+        click(&mut runtime, &format!("filter-value-{id}"));
+
+        // Rune has no focus request; the collapsed row's old path is reused by
+        // the chip bar, so `focus_return` cannot restore the grid here. This
+        // test pins the current (unchanged) outcome so a future Rune hook
+        // shows up as an intentional change.
+        press_escape(&mut runtime);
+
+        assert!(!runtime.state.filter_editor_expanded);
+        let focused: Vec<String> = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| element.focused)
+            .filter_map(|element| element.key)
+            .collect();
+        assert!(focused.is_empty(), "no element keeps focus: {focused:?}");
+    }
+
+    #[test]
     fn mounted_empty_focused_find_escape_closes_find_not_row_detail() {
         let mut state = State::default();
         fixture_inspector_scene(&mut state);
@@ -18333,7 +19269,7 @@ mod unavailable_page_layout_tests {
                 .is_some_and(|t| t.contains("Not connected"))));
             assert!(!elements
                 .iter()
-                .any(|e| e.text.as_deref() == Some("Select a table from the sidebar")));
+                .any(|e| e.text.as_deref() == Some("No table selected")));
             assert!(elements
                 .iter()
                 .any(|e| e.key.as_deref() == Some("browse-page-error")
@@ -18705,7 +19641,8 @@ mod query_results_footer_tests {
             let elements = rt.elements();
             assert!(elements
                 .iter()
-                .any(|e| e.text.as_deref() == Some("Results · 1 row")));
+                .any(|e| e.key.as_deref() == Some("query-results-count")
+                    && e.text.as_deref() == Some("1 row")));
             let pane = elements
                 .iter()
                 .find(|e| e.key.as_deref() == Some("sql-results"))
@@ -18873,7 +19810,11 @@ mod query_local_sort_tests {
         assert!(runtime.elements().iter().any(|element| element
             .text
             .as_deref()
-            .is_some_and(|text| text == "Results · 4 rows · ↑ email (page)")));
+            .is_some_and(|text| text == "Rows 1–4")));
+        assert!(runtime.elements().iter().any(|element| element
+            .text
+            .as_deref()
+            .is_some_and(|text| text == "Sorted by email (ascending)")));
     }
 
     #[test]
@@ -20566,15 +21507,12 @@ mod palette_catalog_cache_tests {
                     .find(|element| element.key.as_deref() == Some("query-result-sql-hidden"))
                     .expect("SQL strip removed")
                     .rect;
+                // The old "Results · N rows" header moved into the footer, so
+                // the results header is now the grid's own top edge.
                 let header = elements
                     .iter()
-                    .find(|element| {
-                        element
-                            .text
-                            .as_deref()
-                            .is_some_and(|text| text.starts_with("Results · "))
-                    })
-                    .expect("results header")
+                    .find(|element| element.key.as_deref() == Some("query-grid"))
+                    .expect("results grid")
                     .rect;
                 assert!(
                     preview[1] + preview[3] + 2.0 <= header[1],
@@ -20648,7 +21586,7 @@ mod palette_catalog_cache_tests {
                 .text
                 .unwrap_or_default();
             assert!(
-                status.starts_with("1 of ") && status.ends_with(" matches"),
+                status.starts_with("1 / ") && status.ends_with(" matches"),
                 "unexpected match position: {status:?}"
             );
         }
@@ -21337,5 +22275,104 @@ mod frontend_coverage_tests {
         state.profiles.clear();
         let _ = shell_poll(&mut state, 2_000.0, &mut tx);
         assert!(state.recent_table_profile_ids.is_empty());
+    }
+
+    #[test]
+    fn ui_labels_are_sentence_case() {
+        const ALLOWED: &[&str] = &[
+            "SQL", "MySQL", "JSON", "CSV", "ID", "UTC", "D1", "INSERT", "NULL", "PK", "Sequel",
+            "Ace", "Markdown", "Rune", "DBMX",
+        ];
+        const LABELED_ROLES: &[&str] = &[
+            "button",
+            "menu-item",
+            "tab",
+            "radio",
+            "checkbox",
+            "switch",
+            "link",
+        ];
+        fn fields(line: &str) -> Vec<String> {
+            let mut parts = Vec::new();
+            let mut current = String::new();
+            let mut chars = line.chars();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '\\' => {
+                        current.push(ch);
+                        if let Some(next) = chars.next() {
+                            current.push(next);
+                        }
+                    }
+                    '|' => parts.push(std::mem::take(&mut current)),
+                    _ => current.push(ch),
+                }
+            }
+            parts.push(current);
+            parts
+        }
+        fn is_title_word(word: &str) -> bool {
+            let mut chars = word.chars();
+            matches!(chars.next(), Some(first) if first.is_ascii_uppercase())
+                && matches!(chars.next(), Some(second) if second.is_ascii_lowercase())
+        }
+        fn words(clause: &str) -> Vec<(usize, &str)> {
+            let mut found = Vec::new();
+            let mut start = None;
+            for (index, ch) in clause.char_indices() {
+                let word_char = ch.is_ascii_alphanumeric() || matches!(ch, '\'' | '’' | '-');
+                match (word_char, start) {
+                    (true, None) => start = Some(index),
+                    (false, Some(begin)) => {
+                        found.push((begin, &clause[begin..index]));
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(begin) = start {
+                found.push((begin, &clause[begin..]));
+            }
+            found
+        }
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-fixtures/ui-snapshots");
+        let mut violations = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("ui snapshot directory") {
+            let path = entry.expect("snapshot entry").path();
+            if !path.to_string_lossy().ends_with(".tree.snapshot.txt") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let contents = std::fs::read_to_string(&path).expect("read snapshot");
+            for line in contents.lines() {
+                let fields = fields(line);
+                let (Some(role), Some(label)) = (fields.get(1), fields.get(2)) else {
+                    continue;
+                };
+                if !LABELED_ROLES.contains(&role.as_str()) || label.is_empty() {
+                    continue;
+                }
+                for clause in label.split(", ") {
+                    for (index, (offset, word)) in words(clause).into_iter().enumerate() {
+                        if index == 0 || !is_title_word(word) || ALLOWED.contains(&word) {
+                            continue;
+                        }
+                        let previous = clause[..offset].trim_end().chars().last();
+                        if matches!(previous, None | Some('.' | ':' | '·' | '?' | '!')) {
+                            continue;
+                        }
+                        violations.push(format!("{name}: {role} {label:?}: {word}"));
+                    }
+                }
+            }
+        }
+        violations.sort_unstable();
+        violations.dedup();
+        assert!(
+            violations.is_empty(),
+            "Title Case in user-visible labels:\n{}",
+            violations.join("\n")
+        );
     }
 }

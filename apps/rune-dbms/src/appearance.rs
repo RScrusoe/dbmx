@@ -5,7 +5,7 @@
 
 use crate::settings::ThemeMode;
 use rune::{
-    theme::{hex as rune_hex, srgb_decode, srgb_encode},
+    theme::{hex as rune_color, srgb_decode, srgb_encode},
     Color, Cx,
 };
 use rune_kit::Kit;
@@ -248,17 +248,17 @@ impl<S: AccentPreferenceStore> AccentPreferences<S> {
         Self { store }
     }
 
-    pub fn stored_hex(&self) -> Option<String> {
+    pub fn stored_color(&self) -> Option<String> {
         self.store.get_string(ACCENT_DEFAULTS_KEY)
     }
 
     /// Resolve the requested colour and apply it to a cloned existing appearance kit.
     pub fn apply(&self, base: &Kit) -> Kit {
-        kit_with_accent(base, self.stored_hex().as_deref())
+        kit_with_accent(base, self.stored_color().as_deref())
     }
 
     /// Store a canonical six digit RGB value. Invalid/unrepresentable input is ignored.
-    pub fn set_hex(&mut self, input: &str) -> bool {
+    pub fn set_color(&mut self, input: &str) -> bool {
         let Some(canonical) = canonical6digit_rgb(input) else {
             return false;
         };
@@ -288,19 +288,19 @@ pub fn canonical6digit_rgb(input: &str) -> Option<String> {
 }
 
 /// Resolve a persisted value using the Swift default teal pair and its invalid/default behavior.
-pub fn resolved_accent(stored_hex: Option<&str>, dark: bool) -> Color {
-    stored_hex
+pub fn resolved_accent(stored_color: Option<&str>, dark: bool) -> Color {
+    stored_color
         .and_then(canonical6digit_rgb)
         .as_deref()
-        .and_then(rune_hex)
+        .and_then(rune_color)
         .unwrap_or_else(|| default_accent(dark))
 }
 
 /// Clone `base` and override only accent roles. All light/dark neutrals, status meanings,
 /// geometry, type, motion, and elevation remain those of the vendor theme.
-pub fn kit_with_accent(base: &Kit, stored_hex: Option<&str>) -> Kit {
-    let accent = resolved_accent(stored_hex, base.dark);
-    let solid = if stored_hex.and_then(canonical6digit_rgb).is_some() {
+pub fn kit_with_accent(base: &Kit, stored_color: Option<&str>) -> Kit {
+    let accent = resolved_accent(stored_color, base.dark);
+    let solid = if stored_color.and_then(canonical6digit_rgb).is_some() {
         solid_accent(accent)
     } else {
         default_solid(base.dark)
@@ -320,12 +320,12 @@ pub fn kit_with_accent(base: &Kit, stored_hex: Option<&str>) -> Kit {
 
 fn default_accent(dark: bool) -> Color {
     // Swift Theme's cached adaptive teal pair: #0A7082 light / #4AC9DB dark.
-    rune_hex(if dark { "#4AC9DB" } else { DEFAULT_ACCENT_HEX }).expect("built-in RGB")
+    rune_color(if dark { "#4AC9DB" } else { DEFAULT_ACCENT_HEX }).expect("built-in RGB")
 }
 
 fn default_solid(dark: bool) -> Color {
     // Swift Theme.defaultAccentSolidNSValue: #0A6B7D light / #0F6B80 dark.
-    rune_hex(if dark { "#0F6B80" } else { "#0A6B7D" }).expect("built-in RGB")
+    rune_color(if dark { "#0F6B80" } else { "#0A6B7D" }).expect("built-in RGB")
 }
 
 /// Swift's derived solid fill algorithm: repeatedly multiply each sRGB channel by 0.9 until
@@ -448,11 +448,11 @@ mod tests {
             RuneDomainDefaults(backend.clone()),
         ));
         assert_eq!(RUNE_PREFERENCE_DOMAIN, "dev.mydbms.rune");
-        assert_eq!(preferences.stored_hex(), None);
-        assert!(preferences.set_hex("#abcdef"));
-        assert_eq!(preferences.stored_hex().as_deref(), Some("#ABCDEF"));
+        assert_eq!(preferences.stored_color(), None);
+        assert!(preferences.set_color("#abcdef"));
+        assert_eq!(preferences.stored_color().as_deref(), Some("#ABCDEF"));
         preferences.reset();
-        assert_eq!(preferences.stored_hex().as_deref(), Some(""));
+        assert_eq!(preferences.stored_color().as_deref(), Some(""));
         assert_eq!(
             backend
                 .string_for_key(swift_domain, ACCENT_DEFAULTS_KEY)
@@ -472,15 +472,15 @@ mod tests {
         let access = FakeDefaults::default();
         let mut preferences = AccentPreferences::new(UserDefaultsAccentStore::new(access.clone()));
         assert_eq!(ACCENT_DEFAULTS_KEY, "mydbms.accentColorHex");
-        assert_eq!(preferences.stored_hex(), None);
-        assert!(preferences.set_hex("  0a7082 "));
+        assert_eq!(preferences.stored_color(), None);
+        assert!(preferences.set_color("  0a7082 "));
         assert_eq!(
             access.string_for_key(ACCENT_DEFAULTS_KEY).as_deref(),
             Some("#0A7082")
         );
-        assert!(!preferences.set_hex("#FFF"));
+        assert!(!preferences.set_color("#FFF"));
         preferences.reset();
-        assert_eq!(preferences.stored_hex().as_deref(), Some(""));
+        assert_eq!(preferences.stored_color().as_deref(), Some(""));
     }
 
     #[test]
@@ -521,11 +521,11 @@ mod tests {
         let light = kit_with_accent(&rune_theme_opencode::kit(false), None);
         let empty = kit_with_accent(&rune_theme_opencode::kit(false), Some(""));
         let invalid = kit_with_accent(&rune_theme_opencode::kit(false), Some("not-a-color"));
-        assert_eq!(light.c.text_accent.hex(), "#0a7082ff");
-        assert_eq!(empty.c.bg_accent.hex(), "#0a6b7dff");
+        assert_eq!(light.c.text_accent, rune_color("#0a7082").unwrap());
+        assert_eq!(empty.c.bg_accent, rune_color("#0a6b7d").unwrap());
         assert_eq!(empty.c.bg_accent, invalid.c.bg_accent);
-        assert_eq!(resolved_accent(None, true).hex(), "#4ac9dbff");
-        assert_eq!(default_solid(true).hex(), "#0f6b80ff");
+        assert_eq!(resolved_accent(None, true), rune_color("#4ac9db").unwrap());
+        assert_eq!(default_solid(true), rune_color("#0f6b80").unwrap());
         assert!(white_contrast_ratio(empty.c.bg_accent) >= 4.5);
         assert!(white_contrast_ratio(default_solid(true)) >= 4.5);
     }
@@ -596,17 +596,20 @@ mod tests {
                 base.c.danger.icon
             ),
         );
-        assert_eq!(customized.c.text_accent.hex(), "#ffff00ff");
+        assert_eq!(customized.c.text_accent, rune_color("#ffff00").unwrap());
         assert_eq!(customized.c.border_active, customized.c.border_focus);
         assert!(white_contrast_ratio(customized.c.bg_accent) >= 4.5);
 
         let mut prefs = AccentPreferences::new(MemoryStore::default());
-        assert!(prefs.set_hex("  0a7082 "));
-        assert_eq!(prefs.stored_hex().as_deref(), Some("#0A7082"));
-        assert!(!prefs.set_hex("#FFF"));
+        assert!(prefs.set_color("  0a7082 "));
+        assert_eq!(prefs.stored_color().as_deref(), Some("#0A7082"));
+        assert!(!prefs.set_color("#FFF"));
         prefs.reset();
-        assert_eq!(prefs.stored_hex().as_deref(), Some(""));
-        assert_eq!(prefs.apply(base).c.text_accent.hex(), "#0a7082ff");
+        assert_eq!(prefs.stored_color().as_deref(), Some(""));
+        assert_eq!(
+            prefs.apply(base).c.text_accent,
+            rune_color("#0a7082").unwrap()
+        );
     }
 
     #[derive(Clone, Default)]
@@ -684,7 +687,7 @@ mod tests {
     #[test]
     fn accent_preferences_return_the_injected_store_and_flush_a_dead_channel() {
         let mut preferences = AccentPreferences::new(MemoryStore::default());
-        assert!(preferences.set_hex("#123456"));
+        assert!(preferences.set_color("#123456"));
         assert_eq!(
             preferences
                 .into_store()

@@ -45,6 +45,9 @@ impl HostState {
         })
     }
 
+    /// Legacy cycle order, retained for the controller tests that arm a
+    /// cadence without naming one. The footer now sets an explicit interval.
+    #[cfg(test)]
     pub(super) fn set_interval_next(&mut self) {
         let current = self.controller.state().interval;
         let next = match current {
@@ -60,6 +63,17 @@ impl HostState {
     pub(super) fn set_interval_off(&mut self) {
         self.controller.set_interval(None, monotonic_now());
         self.ticket = None;
+    }
+
+    /// Sets an explicit cadence from the footer menu, driving the same
+    /// controller transition as the old cycle button.
+    pub(super) fn set_interval(&mut self, interval: Option<AutoRefreshInterval>) {
+        self.controller.set_interval(interval, monotonic_now());
+        self.ticket = None;
+    }
+
+    pub(super) fn interval(&self) -> Option<AutoRefreshInterval> {
+        self.controller.state().interval
     }
 
     pub(super) fn is_on(&self) -> bool {
@@ -436,6 +450,25 @@ mod tests {
             true,
         ));
         assert!(!poll_at(&mut editor, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn auto_refresh_menu_sets_interval() {
+        let mut host = HostState::default();
+        host.controller
+            .select_table(Some(owner("tab-1", "events")), Duration::ZERO);
+
+        host.set_interval(Some(AutoRefreshInterval::TenSeconds));
+        assert_eq!(host.interval(), Some(AutoRefreshInterval::TenSeconds));
+        assert!(host.is_on());
+        assert_eq!(host.label(), "Auto: 10s");
+
+        host.set_interval(Some(AutoRefreshInterval::ThirtySeconds));
+        assert_eq!(host.interval(), Some(AutoRefreshInterval::ThirtySeconds));
+
+        host.set_interval(None);
+        assert_eq!(host.interval(), None);
+        assert!(!host.is_on());
     }
 
     #[test]

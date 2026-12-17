@@ -141,7 +141,12 @@ pub(crate) fn request(s: &mut State) {
     let generation = next_generation(&mut s.overview.generation);
     s.overview.loading = true;
     s.overview.error = None;
-    s.overview.data = None;
+    // A refresh of the same table keeps the loaded record on screen; only a
+    // different context (or an explicit invalidation) clears it. This keeps the
+    // overview readable while metadata reloads instead of blanking the page.
+    if s.overview.identity.as_ref() != Some(&identity) {
+        s.overview.data = None;
+    }
     s.overview.identity = Some(identity.clone());
     std::thread::spawn(move || {
         let result = engine.table_overview(profile.clone(), database.clone(), table.clone());
@@ -251,26 +256,107 @@ fn section_header(
     title: &str,
     subtitle: Option<&str>,
     glyph: &'static Icon,
+    action: Option<El>,
     k: &rune_kit::Kit,
 ) -> El {
-    let header = row()
+    let mut header = row()
         .w_full()
         .center_y()
         .gap(8.0)
         .child(icon(glyph, 15.0).color(k.c.icon_base))
         .child(text(title).font(k.ty.ui_medium).color(k.c.text_base));
     if let Some(subtitle) = subtitle {
-        header.child(text(subtitle).font(k.ty.small).color(k.c.text_muted))
-    } else {
-        header
+        header = header.child(text(subtitle).font(k.ty.small).color(k.c.text_muted));
     }
+    if let Some(action) = action {
+        header = header.child(el().grow(1.0)).child(action);
+    }
+    header
 }
 
-fn access_mode_badge(s: &State, k: &rune_kit::Kit) -> El {
-    let (label, tint) = match row_delete_host::access_mode(s) {
-        ProfileAccessMode::ReadOnly => ("Read-only", k.c.warning.fg),
-        ProfileAccessMode::ReadWrite => ("Read-write", k.c.success.fg),
+fn copy_action(text: String, label: &'static str, key: &'static str, k: &rune_kit::Kit) -> El {
+    IconButton::new(&rune_theme_opencode::icons::COPY)
+        .variant(IconButtonVariant::GhostMuted)
+        .label(label)
+        .help(label)
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            tx.copy(text.clone());
+            s.status = format!("{label} copied");
+        })
+        .build(k)
+        .key(key)
+}
+
+fn columns_copy_text(data: &my_dbms_ffi::TableOverviewRecord) -> String {
+    let mut text = String::from("name\tdata_type\tnullable\tkey\n");
+    for column in &data.columns {
+        text.push_str(&column.name);
+        text.push('\t');
+        text.push_str(&column.data_type);
+        text.push('\t');
+        text.push_str(if column.nullable { "YES" } else { "NO" });
+        text.push('\t');
+        text.push_str(&column.column_key);
+        text.push('\n');
+    }
+    text
+}
+
+fn indexes_copy_text(data: &my_dbms_ffi::TableOverviewRecord) -> String {
+    let mut text = String::from("name\tcolumns\tunique\tprimary\ttype\tcardinality\n");
+    for index in &data.indexes {
+        text.push_str(&index.name);
+        text.push('\t');
+        text.push_str(&index.columns.join(", "));
+        text.push('\t');
+        text.push_str(if index.is_unique { "YES" } else { "NO" });
+        text.push('\t');
+        text.push_str(if index.is_primary { "YES" } else { "NO" });
+        text.push('\t');
+        text.push_str(&index.index_type);
+        text.push('\t');
+        text.push_str(&count(index.cardinality));
+        text.push('\n');
+    }
+    text
+}
+
+fn foreign_keys_copy_text(keys: &[(String, String, String)]) -> String {
+    let mut text = String::from("column\treferenced_table\treferenced_column\n");
+    for (column, table, referenced) in keys {
+        text.push_str(column);
+        text.push('\t');
+        text.push_str(table);
+        text.push('\t');
+        text.push_str(referenced);
+        text.push('\n');
+    }
+    text
+}
+
+/// Reads the in-memory foreign-key tier only; it never fetches metadata, so
+/// rendering the overview cannot block on the database.
+fn cached_foreign_keys(s: &State) -> Vec<(String, String, String)> {
+    let (Some(engine), Some(profile), Some(database), Some(table)) =
+        (&s.engine, &s.profile, &s.database, &s.table)
+    else {
+        return Vec::new();
     };
+    engine
+        .cached_foreign_keys_for_table(profile, database, table)
+        .into_iter()
+        .map(|key| (key.column, key.referenced_table, key.referenced_column))
+        .collect()
+}
+
+/// The one access-mode pill. `key` lets each surface stay addressable while the
+/// tone always comes from [`crate::theme::access_mode_tone`].
+pub(crate) fn access_mode_badge(mode: ProfileAccessMode, k: &rune_kit::Kit, key: &str) -> El {
+    let label = match mode {
+        ProfileAccessMode::ReadOnly => "Read-only",
+        ProfileAccessMode::ReadWrite => "Read-write",
+    };
+    let tint = crate::theme::access_mode_tone(mode, k);
     row()
         .center_y()
         .gap(5.0)
@@ -279,7 +365,7 @@ fn access_mode_badge(s: &State, k: &rune_kit::Kit) -> El {
         .fill(k.alpha(tint, 0.14))
         .child(text("●").font(k.ty.small).color(tint))
         .child(text(label).font(k.ty.small).color(tint))
-        .key("overview-access-mode")
+        .key(key)
 }
 
 pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
@@ -298,7 +384,7 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
     let mut body = col()
         .w_full()
         .max_w(1000.0)
-        .gap(16.0)
+        .gap(crate::theme::size::gap_lg)
         .padding(24.0)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
@@ -345,7 +431,11 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
                                             .color(k.c.text_muted)
                                             .wrap_anywhere(),
                                     )
-                                    .child(access_mode_badge(s, k)),
+                                    .child(access_mode_badge(
+                                        row_delete_host::access_mode(s),
+                                        k,
+                                        "overview-access-mode",
+                                    )),
                             ),
                     ),
             )
@@ -354,11 +444,15 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
                     .center_y()
                     .gap(8.0)
                     .child(
-                        Button::new("Refresh metadata")
-                            .disabled(s.overview.loading || s.table.is_none())
-                            .on_press(request)
-                            .build(k)
-                            .key("refresh-table-overview"),
+                        Button::new(if s.overview.loading {
+                            "Refreshing…"
+                        } else {
+                            "Refresh metadata"
+                        })
+                        .disabled(s.overview.loading || s.table.is_none())
+                        .on_press(request)
+                        .build(k)
+                        .key("refresh-table-overview"),
                     )
                     .child(
                         Button::new("Scan schema")
@@ -396,7 +490,7 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
             ))
             .child(schema_diagnostics_view::view(&s.overview.scan, k));
     }
-    if s.overview.loading {
+    if s.overview.loading && s.overview.data.is_none() {
         return body
             .child(state_block(
                 state_message(LOADING_TITLE, LOADING_DESCRIPTION.into(), k),
@@ -405,12 +499,14 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
             .child(schema_diagnostics_view::view(&s.overview.scan, k));
     }
     if let Some(error) = &s.overview.error {
-        return body
-            .child(state_block(
-                state_message(ERROR_TITLE, error.clone(), k),
-                Button::new("Retry").on_press(request).build(k).self_start(),
-            ))
-            .child(schema_diagnostics_view::view(&s.overview.scan, k));
+        if s.overview.data.is_none() {
+            return body
+                .child(state_block(
+                    state_message(ERROR_TITLE, error.clone(), k),
+                    Button::new("Retry").on_press(request).build(k).self_start(),
+                ))
+                .child(schema_diagnostics_view::view(&s.overview.scan, k));
+        }
     }
     let Some(data) = &s.overview.data else {
         return body
@@ -427,6 +523,15 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
             ))
             .child(schema_diagnostics_view::view(&s.overview.scan, k));
     };
+    if s.overview.loading {
+        body = body.child(
+            text("Refreshing metadata…")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    } else if let Some(error) = &s.overview.error {
+        body = body.child(text(error.clone()).font(k.ty.small).color(k.c.warning.fg));
+    }
     let stats = &data.stats;
     let mut cards = row().w_full().flex_wrap().gap(12.0);
     let mut card_data = vec![(
@@ -502,6 +607,7 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
         "Table properties",
         None,
         &rune_theme_opencode::icons::INFO,
+        None,
         k,
     ));
     let mut properties = row().w_full().flex_wrap().gap(14.0);
@@ -584,6 +690,12 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
         "Columns",
         Some(&format!("{} columns", data.columns.len())),
         &COLUMNS_ICON,
+        Some(copy_action(
+            columns_copy_text(data),
+            "Copy columns",
+            "copy-overview-columns",
+            k,
+        )),
         k,
     ));
     body = body.child(
@@ -667,6 +779,12 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
         "Indexes",
         Some(&format!("{} definitions", data.indexes.len())),
         &BOLT_ICON,
+        Some(copy_action(
+            indexes_copy_text(data),
+            "Copy indexes",
+            "copy-overview-indexes",
+            k,
+        )),
         k,
     ));
     if data.indexes.is_empty() {
@@ -753,6 +871,54 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
                         .wrap_anywhere(),
                 ),
         );
+    }
+    let foreign_keys = cached_foreign_keys(s);
+    body = body.child(section_header(
+        "Foreign keys",
+        Some(&format!("{} relations", foreign_keys.len())),
+        &KEY_ICON,
+        Some(copy_action(
+            foreign_keys_copy_text(&foreign_keys),
+            "Copy foreign keys",
+            "copy-overview-foreign-keys",
+            k,
+        )),
+        k,
+    ));
+    if foreign_keys.is_empty() {
+        body =
+            body.child(text("No foreign keys were reported for this table.").color(k.c.text_muted));
+    } else {
+        body = body.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(text("Column").grow(1.0).min_w(0.0))
+                .child(text("References").grow(1.0).min_w(0.0)),
+        );
+        for (column, referenced_table, referenced_column) in &foreign_keys {
+            body = body.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .child(
+                        text(column)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .color(k.c.text_base)
+                            .wrap_anywhere(),
+                    )
+                    .child(
+                        text(format!("{referenced_table}.{referenced_column}"))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .color(k.c.text_muted)
+                            .wrap_anywhere(),
+                    ),
+            );
+        }
     }
     body.child(schema_diagnostics_view::view(&s.overview.scan, k))
 }
@@ -1012,6 +1178,23 @@ mod tests {
     }
 
     #[test]
+    fn access_mode_badge_tone_is_warning_for_read_write() {
+        let kit = app_kit(&State::default(), true);
+        assert_eq!(
+            crate::theme::access_mode_tone(ProfileAccessMode::ReadWrite, &kit),
+            kit.c.warning.fg
+        );
+    }
+
+    #[test]
+    fn access_mode_badge_tone_is_neutral_for_read_only() {
+        let kit = app_kit(&State::default(), true);
+        let tone = crate::theme::access_mode_tone(ProfileAccessMode::ReadOnly, &kit);
+        assert_eq!(tone, kit.c.info.fg);
+        assert_ne!(tone, kit.c.warning.fg);
+    }
+
+    #[test]
     fn overview_context_surfaces_the_connection_access_mode() {
         let read_only = installed_state();
         let texts = rendered_text(read_only);
@@ -1148,6 +1331,67 @@ mod tests {
         assert!(texts
             .iter()
             .any(|text| text.contains("STALE_ENGINE_MARKER")));
+    }
+
+    #[test]
+    fn refreshing_keeps_the_loaded_overview_visible() {
+        let mut s = installed_state();
+        s.overview.loading = true;
+
+        let texts = rendered_text(s);
+
+        assert!(texts
+            .iter()
+            .any(|text| text.contains("Refreshing metadata…")));
+        assert!(texts
+            .iter()
+            .any(|text| text.contains("STALE_ENGINE_MARKER")));
+    }
+
+    #[test]
+    fn empty_foreign_key_section_is_reported_without_blocking() {
+        let s = installed_state();
+
+        let texts = rendered_text(s);
+
+        assert!(texts.iter().any(|text| text == "Foreign keys"));
+        assert!(texts
+            .iter()
+            .any(|text| text.contains("No foreign keys were reported")));
+    }
+
+    #[test]
+    fn section_copy_text_keeps_every_row_and_field() {
+        let mut s = installed_state();
+        let mut data = s.overview.data.take().unwrap();
+        data.columns.push(my_dbms_ffi::TableColumnRecord {
+            name: "id".into(),
+            data_type: "bigint".into(),
+            nullable: false,
+            column_key: "PRI".into(),
+            is_auto_increment: true,
+        });
+        data.indexes.push(my_dbms_ffi::TableIndexRecord {
+            name: "PRIMARY".into(),
+            columns: vec!["id".into()],
+            is_unique: true,
+            is_primary: true,
+            index_type: "BTREE".into(),
+            cardinality: Some(3),
+        });
+
+        assert_eq!(
+            columns_copy_text(&data),
+            "name\tdata_type\tnullable\tkey\nid\tbigint\tNO\tPRI\n"
+        );
+        assert_eq!(
+            indexes_copy_text(&data),
+            "name\tcolumns\tunique\tprimary\ttype\tcardinality\nPRIMARY\tid\tYES\tYES\tBTREE\t3\n"
+        );
+        assert_eq!(
+            foreign_keys_copy_text(&[("customer_id".into(), "customers".into(), "id".into())]),
+            "column\treferenced_table\treferenced_column\ncustomer_id\tcustomers\tid\n"
+        );
     }
 
     #[test]

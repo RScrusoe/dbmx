@@ -241,7 +241,7 @@ fn e2e_filter_clause_to_filter_editor_and_apply() {
     assert_eq!(rt.state.status, "Filter clause copied");
 
     right_click_cell(&mut rt, &column, false);
-    click_role_label(&mut rt, "menuitem", "Filter = this value");
+    click_role_label(&mut rt, "menuitem", "Filter = value");
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.browse.filters.len(), 1);
     assert_eq!(rt.state.browse.filters[0].column, "event");
@@ -424,9 +424,10 @@ fn e2e_selected_export_json_with_save_dialog() {
     click_cell(&mut rt, &column, false);
     assert_eq!(rt.state.grid.selected_row_indices(), vec![0]);
     assert!(active_key(&rt, "browse-grid"));
-    assert!(active_key(&rt, "browse-export-open"));
+    assert!(active_key(&rt, "browse-actions-trigger"));
 
-    click_key(&mut rt, "browse-export-open");
+    click_key(&mut rt, "browse-actions-trigger");
+    click_role_label(&mut rt, "menuitem", "Export selected…");
     assert!(rt.state.export_open);
     assert!(active_key(&rt, "export-title"));
     assert!(active_key(&rt, "export-save-json"));

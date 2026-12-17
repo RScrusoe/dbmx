@@ -463,7 +463,7 @@ pub(super) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     } else {
         content
     }
-    .focus_return("browse-export-full-table");
+    .focus_return("browse-actions-trigger");
     rune::el()
         .key("complete-table-export-modal-layer")
         .w_full()

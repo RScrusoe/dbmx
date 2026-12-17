@@ -16,20 +16,23 @@ pub(super) struct PendingHistoryNavigation {
     target: (String, String, String, String),
 }
 
-/// The Swift commands are Control-minus and Control-plus. Keep them out of
-/// text inputs and modal editors; the browse grid and table sidebar list remain
-/// valid navigation focus targets.
+/// The Swift commands are Control-minus and Control-plus; ⌘[ and ⌘] are the
+/// Mac-style equivalents. Keep them out of text inputs and modal editors; the
+/// browse grid and table sidebar list remain valid navigation focus targets.
 pub(super) fn history_shortcut(event: &rune::KeyEvent, focused: Option<&str>) -> bool {
-    if !event.mods.ctrl || event.mods.cmd {
-        return false;
-    }
     if !matches!(
         focused,
         None | Some("browse-grid") | Some("table-sidebar-list")
     ) {
         return false;
     }
-    matches!(&event.key, rune::Key::Text(key) if key == "-" || key == "+")
+    if event.mods.ctrl && !event.mods.cmd {
+        return matches!(&event.key, rune::Key::Text(key) if key == "-" || key == "+");
+    }
+    if event.mods.cmd && !event.mods.shift && !event.mods.alt {
+        return matches!(&event.key, rune::Key::Text(key) if key == "[" || key == "]");
+    }
+    false
 }
 
 pub(super) fn step_table_history(state: &mut State, forward: bool) {
@@ -266,6 +269,17 @@ mod history_shortcut_tests {
         assert!(!history_shortcut(&event("-", false, false), None));
         assert!(!history_shortcut(&event("-", true, true), None));
         assert!(!history_shortcut(&event("x", true, false), None));
+        // ⌘[ / ⌘] are the Mac-style equivalents and stay off text editing too.
+        assert!(history_shortcut(&event("[", false, true), None));
+        assert!(history_shortcut(
+            &event("]", false, true),
+            Some("browse-grid")
+        ));
+        assert!(!history_shortcut(
+            &event("[", false, true),
+            Some("filter-value")
+        ));
+        assert!(!history_shortcut(&event("[", true, false), None));
     }
 
     #[test]
@@ -1261,6 +1275,14 @@ impl CommandPaletteHost for State {
                         self.status = "Unavailable: no connection is selected.".into();
                     }
                 }
+                Action::AddFilter => {
+                    self.palette_dismiss();
+                    if self.table.is_some() {
+                        crate::expand_filter_editor(self);
+                    } else {
+                        self.status = "Unavailable: no table is open.".into();
+                    }
+                }
                 Action::ClearFilters => {
                     self.browse.filters.clear();
                     self.filter_editor
@@ -1305,6 +1327,61 @@ impl CommandPaletteHost for State {
                     }
                 }
                 Action::RefreshObjectCatalog => load_object_catalog(self, true),
+                Action::OpenDatabaseChooser => {
+                    self.palette_dismiss();
+                    if self.profile.is_some() {
+                        self.profile_select_open = false;
+                        self.database_dropdown_open = false;
+                        self.database_select_open = true;
+                        self.database_search.focused = true;
+                        self.database_chooser_highlight = self.database.clone();
+                    } else {
+                        self.status = "Unavailable: select a connection first.".into();
+                    }
+                }
+                Action::Reconnect => {
+                    self.palette_dismiss();
+                    if let Some(profile_id) = self.profile.clone() {
+                        crate::profile_actions_host::reconnect_profile(self, &profile_id);
+                    } else {
+                        self.status = "Unavailable: select a connection first.".into();
+                    }
+                }
+                Action::ToggleInspector => {
+                    self.palette_dismiss();
+                    crate::toggle_row_inspector(self);
+                }
+                Action::CompareDatabases => {
+                    self.palette_dismiss();
+                    if self.database.is_some() {
+                        crate::overview::cross_tenant_compare::open(
+                            self,
+                            crate::overview::cross_tenant_compare::CompareIntent::from_user_action(
+                            ),
+                        );
+                    } else {
+                        self.status = "Unavailable: select a database first.".into();
+                    }
+                }
+                Action::ScanSchema => {
+                    self.palette_dismiss();
+                    schema_diagnostics::request(
+                        self,
+                        schema_diagnostics::ScanIntent::from_user_action(),
+                    );
+                }
+                Action::OpenCheatSheet => {
+                    self.palette_dismiss();
+                    self.cheat_sheet_open = true;
+                }
+                Action::Back => {
+                    self.palette_dismiss();
+                    step_table_history(self, false);
+                }
+                Action::Forward => {
+                    self.palette_dismiss();
+                    step_table_history(self, true);
+                }
             },
             Destination::Tab { context_id, .. } => {
                 tabs_host::select(self, &context_id);
@@ -2672,6 +2749,7 @@ mod tests {
                 Action::RefreshDatabaseCatalog,
                 "Unavailable: no connection is selected.",
             ),
+            (Action::AddFilter, "Unavailable: no table is open."),
             (Action::ClearFilters, "Unavailable: no table is open."),
         ] {
             state.status.clear();

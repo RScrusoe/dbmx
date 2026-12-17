@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{color::hex, Color, Span};
+use rune::{Color, Span};
 use rune_kit::syntax::{Highlighter, Paint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,14 +66,14 @@ struct Palette {
 
 impl Palette {
     fn new(dark: bool) -> Self {
-        let parse = |light, dark_color| {
-            hex(if dark { dark_color } else { light }).expect("valid syntax color")
+        let parse = |(light, dark_color): (&str, &str)| {
+            crate::theme::color(if dark { dark_color } else { light })
         };
         Self {
-            keyword: parse("#8233a0", "#c799fa"),
-            function: parse("#1c66a8", "#7dc2fc"),
-            string: parse("#217859", "#82d6ad"),
-            number: parse("#a15c0f", "#f5bf70"),
+            keyword: parse(crate::theme::syntax::KEYWORD),
+            function: parse(crate::theme::syntax::FUNCTION),
+            string: parse(crate::theme::syntax::STRING),
+            number: parse(crate::theme::syntax::NUMBER),
             comment: if dark {
                 Color::WHITE.alpha(0.38)
             } else {

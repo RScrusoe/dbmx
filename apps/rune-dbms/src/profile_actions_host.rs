@@ -1,11 +1,40 @@
 //! Mounted connection context actions and their worker-thread boundary.
 use crate::*;
 use my_dbms_ffi::{ConnectionProfileRecord, ExplorerEngine};
-use rune::{col, row, text, Tx};
-use rune_kit::Kit;
+use rune::{text, Tx};
+use rune_kit::{Kit, Menu, MenuItem};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::{Condvar, Mutex};
+
+thread_local! {
+    /// The profile whose Delete Connection action was clicked once and is
+    /// waiting for an explicit confirm. Scoped to the action menu: opening,
+    /// switching or closing that menu disarms it, as does any delete or
+    /// reconnect that starts from the menu.
+    static DELETE_CONFIRMATION_ARMED: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn armed_delete_confirmation() -> Option<String> {
+    DELETE_CONFIRMATION_ARMED.with(|armed| armed.borrow().clone())
+}
+
+fn is_delete_confirmation_armed(profile_id: &str) -> bool {
+    armed_delete_confirmation().as_deref() == Some(profile_id)
+}
+
+pub(crate) fn arm_delete_confirmation(profile_id: &str) {
+    DELETE_CONFIRMATION_ARMED.with(|armed| {
+        *armed.borrow_mut() = Some(profile_id.to_owned());
+    });
+}
+
+pub(crate) fn disarm_delete_confirmation() {
+    DELETE_CONFIRMATION_ARMED.with(|armed| {
+        *armed.borrow_mut() = None;
+    });
+}
 
 #[derive(Default)]
 pub struct ProfileMutationCoordinator {
@@ -183,11 +212,47 @@ pub struct ReconnectToken {
     display_generation: u64,
 }
 
+/// Injectable boundary for a folder move so the dispatch and completion path is
+/// testable without a live engine. Only the folder changes; the engine keeps
+/// the credential, transport settings and cached explorer state.
+pub trait MoveProfileApi: Send + Sync + 'static {
+    fn move_profile(&self, profile_id: String, folder: Option<String>) -> Result<(), String>;
+}
+
+pub struct FfiMoveProfileApi(Arc<ExplorerEngine>);
+
+impl FfiMoveProfileApi {
+    pub fn new(engine: Arc<ExplorerEngine>) -> Self {
+        Self(engine)
+    }
+}
+
+impl MoveProfileApi for FfiMoveProfileApi {
+    fn move_profile(&self, profile_id: String, folder: Option<String>) -> Result<(), String> {
+        self.0
+            .set_profile_folder(profile_id, folder)
+            .map(|_| ())
+            .map_err(|_| "The operation could not be completed.".into())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveToken {
+    profile_id: String,
+    profile_name: String,
+    target_folder: Option<String>,
+    previous_folder: Option<String>,
+    display_generation: u64,
+    operation_generation: u64,
+    profile_revision: u64,
+    mutation_id: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use my_dbms_ffi::RecentQuickConnectRecord;
-    use rune::{Env, Runtime};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
     use std::collections::HashSet;
     use std::sync::Mutex;
     use std::time::Duration;
@@ -263,7 +328,47 @@ mod tests {
         }
     }
 
+    struct FakeMove {
+        succeed: bool,
+        request: Mutex<Option<(String, Option<String>)>>,
+    }
+
+    impl FakeMove {
+        fn new(succeed: bool) -> Self {
+            Self {
+                succeed,
+                request: Mutex::new(None),
+            }
+        }
+    }
+
+    impl MoveProfileApi for FakeMove {
+        fn move_profile(&self, profile_id: String, folder: Option<String>) -> Result<(), String> {
+            *self.request.lock().unwrap() = Some((profile_id, folder));
+            if self.succeed {
+                Ok(())
+            } else {
+                Err("move failed".into())
+            }
+        }
+    }
+
+    fn move_with_fake(
+        state: &mut State,
+        profile_id: &str,
+        target: Option<String>,
+        api: &FakeMove,
+    ) -> Option<MoveToken> {
+        let mut token = begin_move(state, profile_id, target.clone())?;
+        let ticket = state.profile_mutations.enqueue(profile_id);
+        token.mutation_id = Some(ticket.id());
+        let result = ticket.run_result(|| api.move_profile(profile_id.to_owned(), target));
+        complete_move(state, token.clone(), result);
+        Some(token)
+    }
+
     fn runtime() -> Runtime<State> {
+        disarm_delete_confirmation();
         let mut state = connections::fixture_state();
         state.profile = Some("fixture-profile-01".into());
         Runtime::new(state, crate::view, (900.0, 620.0), Env::new(true, 1.0))
@@ -308,15 +413,21 @@ mod tests {
         assert!(runtime
             .elements()
             .iter()
-            .any(|element| element.key.as_deref() == Some("profile-delete-fixture-profile-02")));
+            .any(|element| element.key.as_deref()
+                == Some("profile-actions-menu-fixture-profile-02-item4")));
         let menu = runtime
             .elements()
             .into_iter()
-            .find(|element| element.key.as_deref() == Some("profile-edit-fixture-profile-02"))
+            .find(|element| {
+                element.key.as_deref() == Some("profile-actions-menu-fixture-profile-02-item0")
+            })
             .expect("mounted edit action");
         assert!(menu.rect[0] >= 0.0 && menu.rect[1] >= 0.0);
 
-        click(&mut runtime, "profile-edit-fixture-profile-02");
+        click(
+            &mut runtime,
+            "profile-actions-menu-fixture-profile-02-item0",
+        );
         let editor = runtime.state.profile_editor.as_ref().expect("saved editor");
         assert_eq!(editor.form.id.as_deref(), Some("fixture-profile-02"));
         assert_eq!(editor.form.name, "Demo cluster 02");
@@ -344,7 +455,91 @@ mod tests {
     }
 
     #[test]
-    fn mounted_delete_action_targets_clicked_profile_without_confirmation() {
+    fn duplicate_from_action_menu_opens_prefilled_editor_without_touching_source() {
+        let mut runtime = runtime();
+        runtime
+            .state
+            .color_tags
+            .insert("fixture-profile-02".to_owned(), "blue".to_owned());
+        runtime
+            .state
+            .environment_labels
+            .insert("fixture-profile-02".to_owned(), "production".to_owned());
+        let profiles_before = runtime.state.profiles.clone();
+        runtime.frame(0.0);
+        let row = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("connection-profile-fixture-profile-02"))
+            .expect("mounted clicked profile row")
+            .rect;
+        let point = (row[0] + row[2] / 2.0, row[1] + row[3] / 2.0);
+        runtime.secondary_down(point.0, point.1);
+        runtime.secondary_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+
+        click(
+            &mut runtime,
+            "profile-actions-menu-fixture-profile-02-item1",
+        );
+        let editor = runtime
+            .state
+            .profile_editor
+            .as_ref()
+            .expect("duplicate editor");
+        assert_eq!(editor.form.id, None, "a duplicate gets a fresh identity");
+        assert_eq!(editor.form.name, "Demo cluster 02 copy");
+        assert_eq!(editor.form.host, "db.example.invalid");
+        assert_eq!(editor.form.port, "3306");
+        assert_eq!(editor.form.folder, "");
+        assert_eq!(editor.color_tag.as_deref(), Some("blue"));
+        assert_eq!(
+            editor.environment,
+            profile_form::ProfileEnvironment::Production
+        );
+        assert!(editor.form.password.is_empty());
+        assert!(
+            editor.form.replace_saved_password,
+            "the duplicate has no saved credential yet"
+        );
+        assert_eq!(runtime.state.profiles, profiles_before);
+    }
+
+    #[test]
+    fn connection_menu_shortcut_targets_the_profile_that_opened_it() {
+        let mut runtime = runtime();
+        runtime.frame(0.0);
+        let row = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("connection-profile-fixture-profile-02"))
+            .expect("mounted clicked profile row")
+            .rect;
+        let point = (row[0] + row[2] / 2.0, row[1] + row[3] / 2.0);
+        runtime.secondary_down(point.0, point.1);
+        runtime.secondary_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            runtime.state.profile_action_menu_profile_id.as_deref(),
+            Some("fixture-profile-02")
+        );
+
+        runtime.key(KeyEvent {
+            key: Key::Command('e'),
+            mods: Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(0.1);
+        let editor = runtime.state.profile_editor.as_ref().expect("menu edit");
+        assert_eq!(editor.form.id.as_deref(), Some("fixture-profile-02"));
+        assert_eq!(runtime.state.profile_action_menu_profile_id, None);
+        assert_eq!(runtime.state.profile.as_deref(), Some("fixture-profile-01"));
+    }
+
+    #[test]
+    fn mounted_delete_action_arms_confirmation_before_deleting() {
         let mut runtime = runtime();
         runtime.frame(0.0);
         let row = runtime
@@ -358,7 +553,32 @@ mod tests {
         runtime.secondary_up(point.0, point.1);
         runtime.frame(1.0 / 60.0);
 
-        click(&mut runtime, "profile-delete-fixture-profile-02");
+        click(
+            &mut runtime,
+            "profile-actions-menu-fixture-profile-02-item4",
+        );
+        assert!(
+            is_delete_confirmation_armed("fixture-profile-02"),
+            "the first Delete click only arms the confirmation"
+        );
+        assert_eq!(
+            runtime.state.profile_action_menu_profile_id.as_deref(),
+            Some("fixture-profile-02"),
+            "the menu stays open to show the confirm state"
+        );
+        assert!(runtime
+            .state
+            .profiles
+            .iter()
+            .any(|profile| profile.id == "fixture-profile-02"));
+        assert_eq!(runtime.state.profile.as_deref(), Some("fixture-profile-01"));
+
+        click(
+            &mut runtime,
+            "profile-actions-menu-fixture-profile-02-item4",
+        );
+        assert!(!is_delete_confirmation_armed("fixture-profile-02"));
+        assert_eq!(runtime.state.profile_action_menu_profile_id, None);
         assert_eq!(runtime.state.profile.as_deref(), Some("fixture-profile-01"));
         assert!(runtime
             .state
@@ -369,6 +589,112 @@ mod tests {
             &runtime.state.profile_action_status,
             Status::Failed(message) if message == "The operation could not be completed."
         ));
+    }
+
+    #[test]
+    fn mounted_delete_cancel_disarms_and_keeps_the_profile() {
+        let mut runtime = runtime();
+        runtime.frame(0.0);
+        let row = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("connection-profile-fixture-profile-02"))
+            .expect("mounted clicked profile row")
+            .rect;
+        let point = (row[0] + row[2] / 2.0, row[1] + row[3] / 2.0);
+        runtime.secondary_down(point.0, point.1);
+        runtime.secondary_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+
+        click(
+            &mut runtime,
+            "profile-actions-menu-fixture-profile-02-item4",
+        );
+        assert!(is_delete_confirmation_armed("fixture-profile-02"));
+        click(
+            &mut runtime,
+            "profile-actions-menu-fixture-profile-02-item5",
+        );
+        assert!(!is_delete_confirmation_armed("fixture-profile-02"));
+        assert!(runtime
+            .state
+            .profiles
+            .iter()
+            .any(|profile| profile.id == "fixture-profile-02"));
+        assert_eq!(
+            runtime.state.profile_action_status,
+            Status::Idle,
+            "cancel must not start a delete"
+        );
+    }
+
+    #[test]
+    fn escape_from_the_armed_menu_disarms_and_closes_it() {
+        let mut runtime = runtime();
+        runtime.frame(0.0);
+        let row = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("connection-profile-fixture-profile-02"))
+            .expect("mounted clicked profile row")
+            .rect;
+        let point = (row[0] + row[2] / 2.0, row[1] + row[3] / 2.0);
+        runtime.secondary_down(point.0, point.1);
+        runtime.secondary_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        click(
+            &mut runtime,
+            "profile-actions-menu-fixture-profile-02-item4",
+        );
+        assert!(is_delete_confirmation_armed("fixture-profile-02"));
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        runtime.frame(0.1);
+        assert!(!is_delete_confirmation_armed("fixture-profile-02"));
+        assert_eq!(runtime.state.profile_action_menu_profile_id, None);
+    }
+
+    #[test]
+    fn closing_or_switching_the_action_menu_disarms_the_delete_confirmation() {
+        let mut runtime = runtime();
+        toggle_menu(
+            &mut runtime.state,
+            "fixture-profile-02".into(),
+            [24.0, 200.0],
+        );
+        arm_delete_confirmation("fixture-profile-02");
+        assert!(is_delete_confirmation_armed("fixture-profile-02"));
+
+        toggle_menu(
+            &mut runtime.state,
+            "fixture-profile-01".into(),
+            [24.0, 260.0],
+        );
+        assert!(
+            !is_delete_confirmation_armed("fixture-profile-02"),
+            "opening another profile's menu disarms the first"
+        );
+        assert_eq!(
+            runtime.state.profile_action_menu_profile_id.as_deref(),
+            Some("fixture-profile-01")
+        );
+
+        arm_delete_confirmation("fixture-profile-01");
+        close_menu(&mut runtime.state);
+        assert!(!is_delete_confirmation_armed("fixture-profile-01"));
+        assert_eq!(runtime.state.profile_action_menu_profile_id, None);
+    }
+
+    #[test]
+    fn delete_confirmation_is_scoped_to_one_profile() {
+        disarm_delete_confirmation();
+        arm_delete_confirmation("fixture-profile-02");
+        assert!(is_delete_confirmation_armed("fixture-profile-02"));
+        assert!(!is_delete_confirmation_armed("fixture-profile-01"));
+        disarm_delete_confirmation();
+        assert!(!is_delete_confirmation_armed("fixture-profile-02"));
     }
 
     #[test]
@@ -695,12 +1021,17 @@ mod tests {
         let item = runtime
             .elements()
             .into_iter()
-            .find(|element| element.key.as_deref() == Some("profile-reconnect-fixture-profile-02"))
+            .find(|element| {
+                element.key.as_deref() == Some("profile-actions-menu-fixture-profile-02-item3")
+            })
             .expect("mounted reconnect action");
         assert_eq!(item.label.as_deref(), Some("Reconnect"));
         assert!(item.rect[0] >= 0.0 && item.rect[1] >= 0.0);
 
-        click(&mut runtime, "profile-reconnect-fixture-profile-02");
+        click(
+            &mut runtime,
+            "profile-actions-menu-fixture-profile-02-item3",
+        );
         assert_eq!(
             runtime.state.profile.as_deref(),
             Some("fixture-profile-01"),
@@ -769,6 +1100,111 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn successful_move_updates_only_the_folder() {
+        let mut state = connections::fixture_state();
+        let original = state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == "fixture-profile-01")
+            .unwrap()
+            .clone();
+        let api = FakeMove::new(true);
+        assert!(move_with_fake(
+            &mut state,
+            "fixture-profile-01",
+            Some("Staging".into()),
+            &api,
+        )
+        .is_some());
+        let moved = state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == "fixture-profile-01")
+            .unwrap();
+        assert_eq!(moved.folder.as_deref(), Some("Staging"));
+        assert_eq!(moved.name, original.name);
+        assert_eq!(moved.host, original.host);
+        assert_eq!(moved.port, original.port);
+        assert_eq!(moved.username, original.username);
+        assert_eq!(moved.access_mode, original.access_mode);
+        assert_eq!(moved.tls_mode, original.tls_mode);
+        assert_eq!(moved.default_database, original.default_database);
+        assert_eq!(moved.engine, original.engine);
+        assert_eq!(moved.d1_account_id, original.d1_account_id);
+        let request = api.request.lock().unwrap().as_ref().unwrap().clone();
+        assert_eq!(request.0, "fixture-profile-01");
+        assert_eq!(request.1.as_deref(), Some("Staging"));
+        assert!(
+            matches!(&state.profile_action_status, Status::Succeeded(message) if message.contains("Staging"))
+        );
+    }
+
+    #[test]
+    fn failed_move_restores_previous_folder_and_reports_failure() {
+        let mut state = connections::fixture_state();
+        let api = FakeMove::new(false);
+        move_with_fake(&mut state, "fixture-profile-05", None, &api);
+        let restored = state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == "fixture-profile-05")
+            .unwrap();
+        assert_eq!(restored.folder.as_deref(), Some("Staging"));
+        assert!(
+            matches!(&state.profile_action_status, Status::Failed(message) if message == "move failed")
+        );
+    }
+
+    #[test]
+    fn stale_move_completion_cannot_overwrite_a_newer_mutation() {
+        let mut state = connections::fixture_state();
+        let api = FakeMove::new(true);
+        api.move_profile("fixture-profile-01".into(), Some("Staging".into()))
+            .unwrap();
+
+        let mut first = begin_move(&mut state, "fixture-profile-01", Some("Staging".into()))
+            .expect("first move");
+        let first_ticket = state.profile_mutations.enqueue("fixture-profile-01");
+        first.mutation_id = Some(first_ticket.id());
+        let mut second = begin_move(&mut state, "fixture-profile-01", Some("Production".into()))
+            .expect("second move overrides the first");
+        let second_ticket = state.profile_mutations.enqueue("fixture-profile-01");
+        second.mutation_id = Some(second_ticket.id());
+
+        complete_move(&mut state, first, Ok(()));
+        assert_eq!(
+            state
+                .profiles
+                .iter()
+                .find(|profile| profile.id == "fixture-profile-01")
+                .unwrap()
+                .folder
+                .as_deref(),
+            Some("Production"),
+            "a stale completion must not replace the newer optimistic move"
+        );
+        complete_move(&mut state, second, Ok(()));
+        assert_eq!(
+            state
+                .profiles
+                .iter()
+                .find(|profile| profile.id == "fixture-profile-01")
+                .unwrap()
+                .folder
+                .as_deref(),
+            Some("Production")
+        );
+    }
+
+    #[test]
+    fn begin_move_same_folder_is_a_noop() {
+        let mut state = connections::fixture_state();
+        let status = state.profile_action_status.clone();
+        assert!(begin_move(&mut state, "fixture-profile-01", None).is_none());
+        assert_eq!(state.profile_action_status, status);
+    }
+
     fn tab(profile: &str, serial: usize) -> tabs::TabWorkspace {
         let mut workspace = tabs::TabWorkspace::new(|| ("tab-0".into(), "session-0".into()));
         workspace.active_mut().identity.profile_id = Some(profile.into());
@@ -822,7 +1258,10 @@ mod tests {
         let mut state = connections::fixture_state();
         state.profile = Some("fixture-profile-01".into());
         match mode {
-            0 => state.profile_action_menu_profile_id = Some("fixture-profile-02".into()),
+            0 => {
+                state.profile_action_menu_profile_id = Some("fixture-profile-02".into());
+                state.profile_action_menu_point = Some([24.0, 200.0]);
+            }
             1 => {
                 state.profile_action_status =
                     Status::Failed("The operation could not be completed.".into())
@@ -869,8 +1308,6 @@ mod tests {
                         element.key.as_deref().is_some_and(|key| {
                             key.starts_with("connection-profile-")
                                 || key.starts_with("profile-actions-menu-")
-                                || key.starts_with("profile-edit-")
-                                || key.starts_with("profile-delete-")
                                 || key.starts_with("profile-action-status-")
                         })
                     })
@@ -1295,14 +1732,17 @@ mod tests {
     }
 }
 
-pub fn toggle_menu(state: &mut State, profile_id: String) {
-    state.profile_action_menu_profile_id = (state.profile_action_menu_profile_id.as_deref()
-        != Some(profile_id.as_str()))
-    .then_some(profile_id);
+pub fn toggle_menu(state: &mut State, profile_id: String, point: [f32; 2]) {
+    disarm_delete_confirmation();
+    let open = state.profile_action_menu_profile_id.as_deref() != Some(profile_id.as_str());
+    state.profile_action_menu_profile_id = open.then_some(profile_id);
+    state.profile_action_menu_point = open.then_some(point);
 }
 
 pub fn close_menu(state: &mut State) {
+    disarm_delete_confirmation();
     state.profile_action_menu_profile_id = None;
+    state.profile_action_menu_point = None;
 }
 
 /// Opens the saved record named by the action, without selecting it for browse.
@@ -1320,6 +1760,24 @@ pub fn edit_profile(state: &mut State, profile_id: &str) {
     state.quick_connect_pending = None;
     next_generation(&mut state.quick_connect_generation);
     crate::populate_profile_editor(state, &profile);
+}
+
+/// Opens a new-profile draft prefilled from the saved record named by the
+/// action. The source profile is never selected, connected or modified.
+pub fn duplicate_profile(state: &mut State, profile_id: &str) {
+    let Some(profile) = state
+        .profiles
+        .iter()
+        .find(|profile| profile.id == profile_id)
+        .cloned()
+    else {
+        return;
+    };
+    state.profile_action_menu_profile_id = None;
+    state.profile_action_status = Status::Idle;
+    state.quick_connect_pending = None;
+    next_generation(&mut state.quick_connect_generation);
+    crate::populate_duplicate_profile_editor(state, &profile);
 }
 
 #[cfg(test)]
@@ -1591,6 +2049,12 @@ pub fn begin_reconnect(state: &mut State, profile_id: &str) -> Option<ReconnectT
 }
 
 pub fn request_reconnect(state: &mut State, profile_id: &str, _tx: &mut Tx) {
+    reconnect_profile(state, profile_id);
+}
+
+/// Reconnect without a `Tx`, for callers that only own host state (the command
+/// palette). Same dispatch as [`request_reconnect`].
+pub fn reconnect_profile(state: &mut State, profile_id: &str) {
     let Some(token) = begin_reconnect(state, profile_id) else {
         return;
     };
@@ -1635,86 +2099,298 @@ pub fn complete_reconnect(state: &mut State, token: ReconnectToken, result: Resu
     };
 }
 
-pub fn menu(profile_id: &str, kit: &Kit) -> rune::El {
+#[cfg(test)]
+thread_local! {
+    static MOVE_REQUESTS: std::cell::RefCell<Vec<(String, Option<String>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn clear_move_requests() {
+    MOVE_REQUESTS.with(|requests| requests.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(crate) fn move_requests() -> Vec<(String, Option<String>)> {
+    MOVE_REQUESTS.with(|requests| requests.borrow().clone())
+}
+
+#[cfg(test)]
+fn observe_move_request(profile_id: &str, target: &Option<String>) {
+    MOVE_REQUESTS.with(|requests| {
+        requests
+            .borrow_mut()
+            .push((profile_id.to_owned(), target.clone()))
+    });
+}
+
+fn normalized_folder(folder: Option<&str>) -> Option<String> {
+    folder
+        .map(str::trim)
+        .filter(|folder| !folder.is_empty())
+        .map(str::to_owned)
+}
+
+/// Begin a folder move. The visible record is updated optimistically; the
+/// previous folder is retained in the token so a failure can restore it.
+pub fn begin_move(
+    state: &mut State,
+    profile_id: &str,
+    target_folder: Option<String>,
+) -> Option<MoveToken> {
+    let profile = state.profiles.iter().find(|p| p.id == profile_id)?;
+    let previous_folder = normalized_folder(profile.folder.as_deref());
+    if previous_folder == target_folder {
+        return None;
+    }
+    #[cfg(test)]
+    observe_move_request(profile_id, &target_folder);
+    let profile_name = profile.name.clone();
+    let profile_revision = state
+        .profile_revisions
+        .get(profile_id)
+        .copied()
+        .unwrap_or(0);
+    let operation_generation = {
+        let generation = state
+            .profile_move_generation
+            .entry(profile_id.to_owned())
+            .or_default();
+        *generation = generation.wrapping_add(1);
+        *generation
+    };
+    state.profile_action_generation = state.profile_action_generation.wrapping_add(1);
+    let display_generation = state.profile_action_generation;
+    let destination = target_folder.as_deref().unwrap_or(connections::ROOT_GROUP);
+    state.profile_action_status =
+        Status::Working(format!("Moving {profile_name} to {destination}…"));
+    state.profile_action_menu_profile_id = None;
+    state.folder_color_menu = None;
+    if let Some(profile) = state.profiles.iter_mut().find(|p| p.id == profile_id) {
+        profile.folder = target_folder.clone();
+    }
+    Some(MoveToken {
+        profile_id: profile_id.to_owned(),
+        profile_name,
+        target_folder,
+        previous_folder,
+        display_generation,
+        operation_generation,
+        profile_revision,
+        mutation_id: None,
+    })
+}
+
+/// Persist only the folder through the dedicated engine update, so the
+/// credential, transport settings and cached explorer state stay untouched.
+pub fn request_move(
+    state: &mut State,
+    profile_id: &str,
+    target_folder: Option<String>,
+    _tx: &mut Tx,
+) {
+    let Some(mut token) = begin_move(state, profile_id, target_folder) else {
+        return;
+    };
+    let Some(engine) = state.engine.clone() else {
+        complete_move(
+            state,
+            token,
+            Err("The operation could not be completed.".into()),
+        );
+        return;
+    };
+    let Some(handle) = crate::active_handle() else {
+        complete_move(
+            state,
+            token,
+            Err("The operation could not be completed.".into()),
+        );
+        return;
+    };
+    let ticket = state.profile_mutations.enqueue(profile_id);
+    token.mutation_id = Some(ticket.id());
+    dispatch_move(
+        token,
+        Arc::new(FfiMoveProfileApi::new(engine)),
+        handle,
+        ticket,
+    );
+}
+
+fn dispatch_move(
+    token: MoveToken,
+    api: Arc<dyn MoveProfileApi>,
+    handle: rune::AppHandle<State>,
+    ticket: ProfileMutationTicket,
+) {
+    let profile_id = token.profile_id.clone();
+    let folder = token.target_folder.clone();
+    std::thread::spawn(move || {
+        let result = ticket.run_result(|| api.move_profile(profile_id, folder));
+        handle.update(move |state, _| complete_move(state, token, result));
+    });
+}
+
+/// Land a move completion. A superseded generation, revision, or later
+/// successful mutation cannot change a folder after a newer move began.
+pub fn complete_move(state: &mut State, token: MoveToken, result: Result<(), String>) {
+    if state
+        .profile_move_generation
+        .get(&token.profile_id)
+        .copied()
+        != Some(token.operation_generation)
+    {
+        return;
+    }
+    if state
+        .profile_revisions
+        .get(&token.profile_id)
+        .copied()
+        .unwrap_or(0)
+        != token.profile_revision
+    {
+        return;
+    }
+    let latest_successful = state.profile_mutations.latest_successful(&token.profile_id);
+    if token
+        .mutation_id
+        .is_some_and(|id| latest_successful.is_some_and(|latest| latest > id))
+    {
+        return;
+    }
+    match result {
+        Ok(()) => {
+            if let Some(profile) = state.profiles.iter_mut().find(|p| p.id == token.profile_id) {
+                profile.folder = token.target_folder.clone();
+            }
+            if state.profile_action_generation == token.display_generation {
+                let destination = token
+                    .target_folder
+                    .as_deref()
+                    .unwrap_or(connections::ROOT_GROUP);
+                state.profile_action_status =
+                    Status::Succeeded(format!("Moved {} to {}.", token.profile_name, destination));
+            }
+        }
+        Err(message) => {
+            if let Some(profile) = state.profiles.iter_mut().find(|p| p.id == token.profile_id) {
+                profile.folder = token.previous_folder.clone();
+            }
+            if state.profile_action_generation == token.display_generation {
+                state.profile_action_status = Status::Failed(message);
+            }
+        }
+    }
+}
+
+/// Mounts the standard connection context menu at the press point. Items keep
+/// the source profile ID, so acting on a row never selects it for browsing.
+pub fn menu(profile_id: &str, point: [f32; 2], kit: &Kit, layer: &mut Vec<rune::El>) {
     let edit_id = profile_id.to_owned();
+    let duplicate_id = profile_id.to_owned();
     let reconnect_id = profile_id.to_owned();
     let delete_id = profile_id.to_owned();
-    let edit_label = text("Edit Connection")
-        .font(kit.ty.ui)
-        .color(kit.c.text_base);
-    let reconnect_label = text("Reconnect").font(kit.ty.small).color(kit.c.text_base);
-    let delete_label = text("Delete Connection")
-        .font(kit.ty.small)
-        .color(kit.c.danger.fg);
-    col()
-        .key(format!("profile-actions-menu-{profile_id}"))
-        .w(196.0)
-        .gap(2.0)
-        .padding(4.0)
-        .radius(7.0)
-        .fill(kit.c.layer_01)
-        .border(1.0, kit.c.border_muted)
-        .shadow(4.0, 14.0, rune::Color::BLACK)
-        .child(
-            row()
-                .key(format!("profile-edit-{profile_id}"))
-                .w_full()
-                .h(26.0)
-                .px(8.0)
-                .center_y()
-                .radius(5.0)
-                .hover(kit.c.layer_02)
-                .press(kit.c.layer_03)
-                .cursor(rune::Cursor::Pointer)
-                .role("button")
-                .label("Edit Connection")
-                .child(edit_label)
-                .on_press(move |state: &mut State| edit_profile(state, &edit_id)),
+    let mut menu = Menu::new(format!("profile-actions-menu-{profile_id}"))
+        .at(point[0], point[1])
+        .open(true)
+        .min_width(220.0)
+        .item(MenuItem::new("Edit Connection").shortcut("⌘E").on_select(
+            move |state: &mut State| {
+                close_menu(state);
+                edit_profile(state, &edit_id);
+            },
+        ))
+        .item(
+            MenuItem::new("Duplicate Connection")
+                .shortcut("⌘⇧D")
+                .on_select(move |state: &mut State| {
+                    close_menu(state);
+                    duplicate_profile(state, &duplicate_id);
+                }),
         )
-        // Reconnect shares the second row with Delete: a third stacked row
-        // falls outside the profile list's clickable region in the sidebar.
-        .child(
-            row()
-                .w_full()
-                .h(26.0)
-                .gap(4.0)
-                .child(
-                    row()
-                        .key(format!("profile-reconnect-{profile_id}"))
-                        .grow(1.0)
-                        .h(26.0)
-                        .px(6.0)
-                        .center()
-                        .radius(5.0)
-                        .hover(kit.c.layer_02)
-                        .press(kit.c.layer_03)
-                        .cursor(rune::Cursor::Pointer)
-                        .role("button")
-                        .label("Reconnect")
-                        .child(reconnect_label)
-                        .on_press_tx(move |state: &mut State, tx| {
-                            request_reconnect(state, &reconnect_id, tx)
-                        }),
-                )
-                .child(
-                    row()
-                        .key(format!("profile-delete-{profile_id}"))
-                        .grow(1.0)
-                        .h(26.0)
-                        .px(6.0)
-                        .center()
-                        .radius(5.0)
-                        .hover(kit.c.layer_02)
-                        .press(kit.c.layer_03)
-                        .cursor(rune::Cursor::Pointer)
-                        .role("button")
-                        .label("Delete Connection")
-                        .child(delete_label)
-                        .on_press_tx(move |state: &mut State, tx| {
-                            request_delete(state, &delete_id, tx)
-                        }),
-                ),
-        )
+        .separator()
+        .item(MenuItem::new("Reconnect").shortcut("⌘R").on_select_tx(
+            move |state: &mut State, tx| {
+                close_menu(state);
+                request_reconnect(state, &reconnect_id, tx);
+            },
+        ));
+    if is_delete_confirmation_armed(profile_id) {
+        menu = menu
+            .item(
+                MenuItem::new("Confirm delete")
+                    .shortcut("⌘⌫")
+                    .danger(true)
+                    .on_select_tx(move |state: &mut State, tx| {
+                        close_menu(state);
+                        request_delete(state, &delete_id, tx);
+                    }),
+            )
+            .item(MenuItem::new("Cancel").on_select(|_state: &mut State| {
+                disarm_delete_confirmation();
+            }));
+    } else {
+        menu = menu.item(
+            MenuItem::new("Delete Connection")
+                .shortcut("⌘⌫")
+                .danger(true)
+                .on_select(move |_state: &mut State| {
+                    arm_delete_confirmation(&delete_id);
+                }),
+        );
+    }
+    let menu = menu.on_close(close_menu);
+    let _ = menu.build(kit, layer);
+    // Key events bubble from the focused menu surface to this anchor, so the
+    // shortcut hints also work while the modal menu owns the keyboard.
+    if let Some(anchor) = layer.pop() {
+        let shortcut_id = profile_id.to_owned();
+        layer.push(anchor.on_key(move |state: &mut State, event, tx| {
+            menu_shortcut(state, event, tx, &shortcut_id)
+        }));
+    }
+}
+
+fn menu_shortcut(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx, profile_id: &str) -> bool {
+    let action = if event.mods.cmd && !event.mods.shift && event.is_command('e') {
+        Some('e')
+    } else if event.mods.cmd && event.mods.shift && event.is_command('d') {
+        Some('d')
+    } else if event.mods.cmd && !event.mods.shift && event.is_command('r') {
+        Some('r')
+    } else if event.mods.cmd && matches!(event.key, rune::Key::Backspace) {
+        Some('x')
+    } else {
+        None
+    };
+    match action {
+        Some('e') => {
+            close_menu(state);
+            edit_profile(state, profile_id);
+            true
+        }
+        Some('d') => {
+            close_menu(state);
+            duplicate_profile(state, profile_id);
+            true
+        }
+        Some('r') => {
+            close_menu(state);
+            request_reconnect(state, profile_id, tx);
+            true
+        }
+        Some('x') => {
+            if is_delete_confirmation_armed(profile_id) {
+                close_menu(state);
+                request_delete(state, profile_id, tx);
+            } else {
+                arm_delete_confirmation(profile_id);
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 pub fn status_view(state: &State, kit: &Kit) -> Option<rune::El> {

@@ -7,7 +7,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Recent table ownership follows the Swift `recentTablesByContext` model:
-/// three table names per profile/database, with a hard cap on retained contexts.
+/// up to `theme::sidebar::RECENT_LIMIT` table names per profile/database, with
+/// a hard cap on retained contexts.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(super) struct RecentContextHistory {
     contexts: Vec<RecentContext>,
@@ -32,7 +33,7 @@ const MAX_PERSISTED_CONTEXTS: usize = 64;
 
 impl RecentContextHistory {
     const MAX_CONTEXTS: usize = 128;
-    const MAX_TABLES_PER_CONTEXT: usize = 3;
+    const MAX_TABLES_PER_CONTEXT: usize = crate::theme::sidebar::RECENT_LIMIT;
 
     pub(super) fn decode(json: Option<&str>) -> Option<Self> {
         let json = json?;
@@ -369,7 +370,7 @@ mod tests {
         assert!(history
             .contexts
             .iter()
-            .all(|context| context.table_names.len() <= 3));
+            .all(|context| context.table_names.len() <= crate::theme::sidebar::RECENT_LIMIT));
         assert!(history
             .contexts
             .iter()
@@ -384,7 +385,7 @@ mod tests {
         let entry = r#"{"profileID":"p","databaseName":"d","tableNames":["a","a","b","c","d"]}"#;
         let json = format!("{{\"entries\":[{entry},{entry}]}}");
         let history = RecentContextHistory::decode(Some(&json)).unwrap();
-        assert_eq!(history.names("p", "d"), ["a", "b", "c"]);
+        assert_eq!(history.names("p", "d"), ["a", "b", "c", "d"]);
         assert_eq!(history.contexts.len(), 1);
         let entries = (0..100)
             .map(|i| format!(r#"{{"profileID":"p","databaseName":"d{i}","tableNames":[]}}"#))
@@ -464,7 +465,7 @@ pub(super) fn recent_names(state: &State) -> Vec<String> {
         .filter(|table| state.tables.iter().any(|candidate| candidate == *table))
         .filter(|table| seen.insert(table.as_str()))
         .cloned()
-        .take(3)
+        .take(crate::theme::sidebar::RECENT_LIMIT)
         .collect()
 }
 

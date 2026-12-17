@@ -22,6 +22,8 @@ fn click(rt: &mut rune::Runtime<State>, key: &str) {
         .rect;
     let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
     rt.pointer_move(x, y);
+    // Hover-only field actions reveal on the next frame; click what is now visible.
+    rt.frame(1.0 / 60.0);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
@@ -49,15 +51,6 @@ fn mounted_resolved_add_captures_raw_value_and_rejects_stale_row() {
     }
 }
 
-fn tree_test_view(s: &State, cx: &mut Cx<State>) -> El {
-    let kit = app_kit(s, cx.system_dark());
-    col()
-        .key("tree-test-root")
-        .w(600.0)
-        .h(240.0)
-        .child(grid::inspector::json::virtualized_json_tree(s, 4, &kit))
-}
-
 fn plain_value_fixture() -> State {
     let mut state = resolved_fixture();
     let cell = &mut state.inspector.as_mut().unwrap().cells[4];
@@ -76,7 +69,6 @@ fn json_string_fixture() -> State {
     cell.rendered_value = None;
     cell.truncated = false;
     cell.refresh_caches();
-    inspector_dispatch::sync_json_trees(&mut state);
     state
 }
 
@@ -87,13 +79,36 @@ fn element(rt: &rune::Runtime<State>, key: &str) -> rune::ElementInfo {
         .unwrap_or_else(|| panic!("missing mounted element {key}"))
 }
 
-fn toggle_label(rt: &rune::Runtime<State>) -> Option<String> {
-    let toggle = rt.elements().into_iter().find(|e| {
-        e.key
-            .as_deref()
-            .is_some_and(|key| key.starts_with("row-inspector-tree-toggle-"))
-    })?;
-    toggle.label
+/// Labels of the Raw | JSON segmented control for one field, in order.
+fn mode_labels(rt: &rune::Runtime<State>, column: usize) -> Vec<String> {
+    let field = format!("row-inspector-field-{column}");
+    let mut segments = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            !e.exiting
+                && e.path.contains(&field)
+                && matches!(e.key.as_deref(), Some("segment0") | Some("segment1"))
+        })
+        .map(|e| (e.key.unwrap_or_default(), e.label.unwrap_or_default()))
+        .collect::<Vec<_>>();
+    segments.sort();
+    segments.into_iter().map(|(_, label)| label).collect()
+}
+
+fn pick_mode(rt: &mut rune::Runtime<State>, column: usize, label: &str) {
+    let field = format!("row-inspector-field-{column}");
+    let rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.path.contains(&field) && e.label.as_deref() == Some(label))
+        .unwrap_or_else(|| panic!("missing {label} segment in {field}"))
+        .rect;
+    let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
 }
 
 fn rect_of(rt: &rune::Runtime<State>, key: &str) -> [f32; 4] {
@@ -147,32 +162,21 @@ fn mounted_inspector_field_label_is_readable_at_narrow_width() {
 }
 
 #[test]
-fn mounted_pointer_drag_selects_json_tree_value() {
+fn mounted_pointer_drag_selects_formatted_json_value() {
     let mut state = resolved_fixture();
     state.inspector.as_mut().unwrap().cells[4].refresh_caches();
-    inspector_dispatch::sync_json_trees(&mut state);
-    let mut rt = rune::Runtime::new(
-        state,
-        tree_test_view,
-        (600.0, 240.0),
-        rune::Env::new(true, 1.0),
-    );
+    let mut rt = rune::Runtime::new(state, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
     rt.frame(0.0);
-    for _ in 0..20 {
-        if !rt.frame(1.0 / 60.0) {
-            break;
-        }
-    }
-    let rect = rect_of(&rt, "row-inspector-json-node-$/a");
-    let y = rect[1] + rect[3] * 0.5;
-    rt.pointer_down(rect[0] + 16.0, y);
-    rt.pointer_move(rect[0] + rect[2] - 2.0, y);
-    rt.pointer_up(rect[0] + rect[2] - 2.0, y);
-    rt.frame(0.0);
+    let rect = rect_of(&rt, "row-inspector-json-text-4");
+    rt.pointer_move(rect[0] + 2.0, rect[1] + 2.0);
+    rt.pointer_down(rect[0] + 2.0, rect[1] + 2.0);
+    rt.pointer_move(rect[0] + rect[2] - 2.0, rect[1] + rect[3] - 2.0);
+    rt.pointer_up(rect[0] + rect[2] - 2.0, rect[1] + rect[3] - 2.0);
+    rt.frame(1.0 / 60.0);
     let selected = rt.selected_text().unwrap_or_default();
     assert!(
-        selected.contains('a') || selected.contains('1'),
-        "drag did not select tree value text: {selected:?}"
+        selected.contains('a') && selected.contains('1'),
+        "drag did not select formatted JSON text: {selected:?}"
     );
 }
 
@@ -199,98 +203,23 @@ fn mounted_pointer_drag_selects_raw_inspector_value() {
 }
 
 #[test]
-fn virtualized_tree_preserves_previous_node_keys_labels_and_values() {
+fn formatted_json_is_presentation_only_and_keeps_the_raw_copy_source() {
     let mut state = resolved_fixture();
     state.inspector.as_mut().unwrap().cells[4].refresh_caches();
     let raw = state.inspector.as_ref().unwrap().cells[4].value.clone();
-    inspector_dispatch::sync_json_trees(&mut state);
-    let model = state
-        .inspector_values
-        .json_trees
-        .get(&4)
-        .expect("resolved JSON cell has a tree model");
-
-    assert_eq!(model.visible_len(), 3);
-    assert_eq!(model.visible_id(0), Some("row-inspector-json-node-$"));
-    assert_eq!(model.visible_id(1), Some("row-inspector-json-node-$/a"));
-    assert_eq!(model.visible_id(2), Some("row-inspector-json-node-$/b"));
-    let (node, row_state) = model.row(1).unwrap();
-    assert_eq!(node.label, "a");
-    assert_eq!(node.leaf_value, "1");
-    assert_eq!(row_state.depth, 1);
-
-    // Building and reading the tree is presentation only: the canonical copy source
-    // (the raw cell string) is unchanged and still canonicalizes identically.
-    assert_eq!(state.inspector_values.json_trees.len(), 1);
+    let kit = rune_kit::Kit::neutral(true);
+    let (pretty, spans) =
+        grid::inspector::json::formatted_json(raw.as_deref().unwrap(), &kit).expect("formatted");
+    assert!(pretty.contains('\n'));
+    assert!(!spans.is_empty());
     assert_eq!(
         state.inspector.as_ref().unwrap().cells[4].value,
         raw,
-        "the tree must never mutate the canonical copy source"
+        "formatting must never mutate the canonical copy source"
     );
     assert_eq!(
         inspector_field_copy_value(state.inspector.as_ref().unwrap().cells.get(4).unwrap()),
         raw.as_deref().map(|raw| canonicalize_copy_value(raw))
-    );
-}
-
-#[test]
-fn virtualized_tree_filter_and_close_resets_row_scoped_model() {
-    let mut state = resolved_fixture();
-    inspector_dispatch::poll(&mut state);
-    assert!(state.inspector_values.json_trees.contains_key(&4));
-
-    state.inspector_filter = TextEdit::new("absent");
-    inspector_dispatch::poll(&mut state);
-    assert!(
-        state.inspector_values.json_trees.contains_key(&4),
-        "the column filter must not disturb the JSON tree model"
-    );
-
-    state.inspector = None;
-    inspector_dispatch::poll(&mut state);
-    assert!(
-        state.inspector_values.json_trees.is_empty(),
-        "closing the inspector must drop its row-scoped tree models"
-    );
-}
-
-#[test]
-fn mounted_huge_json_tree_only_builds_rows_inside_the_viewport() {
-    let mut state = resolved_fixture();
-    let cell = &mut state.inspector.as_mut().unwrap().cells[4];
-    let members = (0..5_000)
-        .map(|i| format!("\"k{i}\":{i}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    cell.value = Some(format!("{{{members}}}"));
-    cell.rendered_value = cell.value.clone();
-    cell.refresh_caches();
-    inspector_dispatch::sync_json_trees(&mut state);
-    assert_eq!(
-        state.inspector_values.json_trees.get(&4).unwrap().len(),
-        1_000
-    );
-
-    let mut runtime = rune::Runtime::new(
-        state,
-        tree_test_view,
-        (600.0, 240.0),
-        rune::Env::new(true, 1.0),
-    );
-    runtime.frame(0.0);
-    let mounted = runtime
-        .elements()
-        .iter()
-        .filter(|e| {
-            e.key
-                .as_deref()
-                .is_some_and(|k| k.starts_with("row-inspector-json-node-"))
-        })
-        .count();
-    assert!(mounted > 0, "at least one JSON row must be mounted");
-    assert!(
-        mounted < 200,
-        "only viewport rows may mount, got {mounted} for 1000 nodes"
     );
 }
 
@@ -340,7 +269,10 @@ fn mounted_inspector_header_has_no_visible_data_type_chip() {
     for data_type in ["BIGINT", "VARCHAR(128)", "VARCHAR(24)", "DATETIME", "JSON"] {
         assert!(
             elements.iter().all(|e| {
-                !e.path.contains("row-inspector-field-")
+                // The Raw | JSON mode control legitimately reads "JSON"; it is
+                // a format switch, not a data-type chip.
+                e.path.contains("row-inspector-tree-toggle-")
+                    || !e.path.contains("row-inspector-field-")
                     || (e.text.as_deref() != Some(data_type)
                         && e.label.as_deref() != Some(data_type))
             }),
@@ -392,28 +324,24 @@ fn mounted_mode_control_has_exactly_two_states_raw_and_json() {
         rune::Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let modes = |rt: &rune::Runtime<State>| {
-        rt.elements()
-            .iter()
-            .filter(|e| {
-                e.key
-                    .as_deref()
-                    .is_some_and(|key| key.starts_with("row-inspector-tree-toggle-"))
-            })
-            .map(|e| e.label.clone().unwrap_or_default())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(modes(&rt), ["Raw"]);
+    assert_eq!(mode_labels(&rt, 4), ["Raw", "JSON"]);
     assert_eq!(
         element(&rt, "row-inspector-tree-toggle-2-4")
-            .help
+            .label
             .as_deref(),
-        Some("Switch between the raw value and the JSON view")
+        Some("Value format"),
+        "the segmented control names what it chooses"
     );
-    click(&mut rt, "row-inspector-tree-toggle-2-4");
-    assert_eq!(modes(&rt), ["JSON"]);
-    click(&mut rt, "row-inspector-tree-toggle-2-4");
-    assert_eq!(modes(&rt), ["Raw"]);
+    pick_mode(&mut rt, 4, "Raw");
+    assert!(rt
+        .elements()
+        .iter()
+        .any(|e| e.key.as_deref() == Some("row-inspector-value-4")));
+    pick_mode(&mut rt, 4, "JSON");
+    assert!(rt
+        .elements()
+        .iter()
+        .any(|e| e.key.as_deref() == Some("row-inspector-json-text-4")));
     assert!(
         rt.elements().iter().all(|e| {
             !e.path.contains("row-inspector-field-")
@@ -424,118 +352,37 @@ fn mounted_mode_control_has_exactly_two_states_raw_and_json() {
 }
 
 #[test]
-fn mounted_json_tree_rows_have_muted_keys_syntax_colours_and_grouped_selection() {
+fn mounted_formatted_json_is_multiline_selectable_and_keeps_syntax_spans() {
     let mut rt = rune::Runtime::new(
         json_string_fixture(),
-        tree_test_view,
-        (600.0, 240.0),
+        view,
+        (1280.0, 800.0),
         rune::Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let kit = app_kit(&rt.state, true);
-    let elements = rt.elements();
-    let color = |key: &str| {
-        elements
-            .iter()
-            .find(|e| e.key.as_deref() == Some(key))
-            .unwrap_or_else(|| panic!("missing {key}"))
-            .text_color
-    };
-    let shown = |key: &str| {
-        elements
-            .iter()
-            .find(|e| e.key.as_deref() == Some(key))
-            .unwrap_or_else(|| panic!("missing {key}"))
-            .text
-            .clone()
-    };
-
-    assert_eq!(
-        shown("row-inspector-json-node-$/name-key").as_deref(),
-        Some("name")
-    );
-    assert_eq!(
-        shown("row-inspector-json-node-$/name-value").as_deref(),
-        Some("\"US\"")
-    );
-    assert_eq!(
-        shown("row-inspector-json-node-$/count-value").as_deref(),
-        Some("7")
-    );
-    assert_eq!(
-        shown("row-inspector-json-node-$/missing-value").as_deref(),
-        Some("null")
-    );
-    assert_eq!(
-        shown("row-inspector-json-node-$/nested-value").as_deref(),
-        Some("{1}")
-    );
-    assert_eq!(
-        shown("row-inspector-json-node-$-disclosure").as_deref(),
-        Some("⊟")
-    );
-
-    assert_eq!(
-        color("row-inspector-json-node-$/name-key"),
-        Some(kit.c.text_muted)
-    );
-    assert_eq!(
-        color("row-inspector-json-node-$/name-value"),
-        Some(kit.c.success.fg)
-    );
-    assert_eq!(
-        color("row-inspector-json-node-$/count-value"),
-        Some(kit.c.warning.fg)
-    );
-    assert_eq!(
-        color("row-inspector-json-node-$/missing-value"),
-        Some(kit.c.danger.fg)
-    );
-    assert_eq!(
-        color("row-inspector-json-node-$/nested-value"),
-        Some(kit.c.text_base)
-    );
-
-    click(&mut rt, "row-inspector-json-node-$/nested-disclosure");
-    rt.frame(1.0 / 60.0);
-    assert!(
-        !rt.elements().iter().any(|e| {
-            e.key.as_deref() == Some("row-inspector-json-node-$/nested/k") && !e.exiting
-        }),
-        "collapsing a path must hide its children"
-    );
-    click(&mut rt, "row-inspector-json-node-$/nested-disclosure");
-    rt.frame(1.0 / 60.0);
-    assert!(
-        rt.elements().iter().any(|e| {
-            e.key.as_deref() == Some("row-inspector-json-node-$/nested/k") && !e.exiting
-        }),
-        "expanding a path must restore its children"
-    );
-
-    let a = element(&rt, "row-inspector-json-node-$/name-key").rect;
-    let v = element(&rt, "row-inspector-json-node-$/name-value").rect;
-    rt.pointer_move(a[0] + 1.0, a[1] + a[3] / 2.0);
-    rt.pointer_down(a[0] + 1.0, a[1] + a[3] / 2.0);
-    rt.pointer_move(v[0] + v[2] - 4.0, a[1] + a[3] / 2.0);
-    rt.pointer_up(v[0] + v[2] - 4.0, a[1] + a[3] / 2.0);
+    let body = element(&rt, "row-inspector-json-text-4");
+    let shown = body.text.clone().unwrap_or_default();
+    for token in ["\"name\"", "\"US\"", "7", "null", "\"nested\""] {
+        assert!(
+            shown.contains(token),
+            "formatted JSON must show {token}: {shown}"
+        );
+    }
+    assert!(shown.contains('\n'), "formatted JSON is pretty-printed");
+    assert!(!rt.elements().iter().any(|e| e
+        .key
+        .as_deref()
+        .is_some_and(|k| k.starts_with("row-inspector-json-node-"))));
+    let rect = body.rect;
+    rt.pointer_move(rect[0] + 2.0, rect[1] + 2.0);
+    rt.pointer_down(rect[0] + 2.0, rect[1] + 2.0);
+    rt.pointer_move(rect[0] + rect[2] - 2.0, rect[1] + rect[3] - 2.0);
+    rt.pointer_up(rect[0] + rect[2] - 2.0, rect[1] + rect[3] - 2.0);
     rt.frame(1.0 / 60.0);
     let selected = rt.selected_text().unwrap_or_default();
     assert!(
         selected.contains("name") && selected.contains("US"),
-        "key and value must be one selectable group: {selected:?}"
-    );
-    let b = element(&rt, "row-inspector-json-node-$/count-value").rect;
-    let c = element(&rt, "row-inspector-json-node-$/flag-value").rect;
-    rt.pointer_move(b[0] + 1.0, b[1] + b[3] / 2.0);
-    rt.pointer_down(b[0] + 1.0, b[1] + b[3] / 2.0);
-    rt.pointer_move(c[0] + 1.0, c[1] + c[3] / 2.0);
-    rt.pointer_up(c[0] + 1.0, c[1] + c[3] / 2.0);
-    rt.frame(1.0 / 60.0);
-    let across_lines = rt.selected_text().unwrap_or_default();
-    assert!(
-        across_lines.contains('7') && across_lines.contains("flag"),
-        "the tree's outer selection group must span lines: {across_lines:?}"
+        "a drag must span the formatted JSON: {selected:?}"
     );
 }
 
@@ -550,13 +397,13 @@ fn mounted_inspector_two_mode_json_flow_keeps_selectable_copy_and_no_type_chip()
     let clipboard = rune::clipboard::memory();
     rt.use_clipboard(&clipboard);
     rt.frame(0.0);
-    let tree_mounted = |rt: &rune::Runtime<State>| {
+    let json_mounted = |rt: &rune::Runtime<State>| {
         rt.elements()
             .iter()
-            .any(|e| e.key.as_deref() == Some("row-inspector-json-tree-4") && !e.exiting)
+            .any(|e| e.key.as_deref() == Some("row-inspector-json-text-4") && !e.exiting)
     };
 
-    assert_eq!(toggle_label(&rt).as_deref(), Some("Raw"));
+    assert_eq!(mode_labels(&rt, 4), ["Raw", "JSON"]);
     assert_eq!(
         rt.elements()
             .iter()
@@ -569,44 +416,28 @@ fn mounted_inspector_two_mode_json_flow_keeps_selectable_copy_and_no_type_chip()
             .count(),
         1
     );
-    assert!(tree_mounted(&rt));
+    assert!(json_mounted(&rt));
 
-    click(&mut rt, "row-inspector-tree-toggle-2-4");
-    assert_eq!(toggle_label(&rt).as_deref(), Some("JSON"));
+    pick_mode(&mut rt, 4, "Raw");
     assert!(rt
         .elements()
         .iter()
         .any(|e| e.key.as_deref() == Some("row-inspector-value-4")));
-    assert!(!tree_mounted(&rt));
+    assert!(!json_mounted(&rt));
 
-    click(&mut rt, "row-inspector-tree-toggle-2-4");
-    assert_eq!(toggle_label(&rt).as_deref(), Some("Raw"));
-    let key_rect = element(&rt, "row-inspector-json-node-$/name-key").rect;
-    let value_rect = element(&rt, "row-inspector-json-node-$/name-value").rect;
-    rt.pointer_move(key_rect[0] + 1.0, key_rect[1] + key_rect[3] / 2.0);
-    rt.pointer_down(key_rect[0] + 1.0, key_rect[1] + key_rect[3] / 2.0);
-    rt.pointer_move(
-        value_rect[0] + value_rect[2] - 4.0,
-        key_rect[1] + key_rect[3] / 2.0,
-    );
-    rt.pointer_up(
-        value_rect[0] + value_rect[2] - 4.0,
-        key_rect[1] + key_rect[3] / 2.0,
-    );
+    pick_mode(&mut rt, 4, "JSON");
+    let body = element(&rt, "row-inspector-json-text-4").rect;
+    rt.pointer_move(body[0] + 2.0, body[1] + 2.0);
+    rt.pointer_down(body[0] + 2.0, body[1] + 2.0);
+    rt.pointer_move(body[0] + body[2] - 2.0, body[1] + body[3] - 2.0);
+    rt.pointer_up(body[0] + body[2] - 2.0, body[1] + body[3] - 2.0);
     rt.frame(1.0 / 60.0);
     assert!(
         rt.selected_text()
             .as_deref()
             .is_some_and(|s| s.contains("name") && s.contains("US")),
-        "a drag must span the muted key and the coloured value"
+        "a drag must span the formatted JSON keys and values"
     );
-    let first = element(&rt, "row-inspector-json-node-$/count-value").rect;
-    let second = element(&rt, "row-inspector-json-node-$/flag-value").rect;
-    rt.pointer_move(first[0] + 1.0, first[1] + first[3] / 2.0);
-    rt.pointer_down(first[0] + 1.0, first[1] + first[3] / 2.0);
-    rt.pointer_move(second[0] + 1.0, second[1] + second[3] / 2.0);
-    rt.pointer_up(second[0] + 1.0, second[1] + second[3] / 2.0);
-    rt.frame(1.0 / 60.0);
     rt.key(rune::KeyEvent {
         key: rune::Key::Command('c'),
         mods: rune::Mods {
@@ -620,13 +451,12 @@ fn mounted_inspector_two_mode_json_flow_keeps_selectable_copy_and_no_type_chip()
         .map(|text| text.to_string())
         .unwrap_or_default();
     assert!(
-        copied.contains('7') && copied.contains("flag"),
-        "Cmd+C must copy the joined tree selection: {copied:?}"
+        copied.contains("name") && copied.contains("US"),
+        "Cmd+C must copy the selected formatted JSON: {copied:?}"
     );
 
-    click(&mut rt, "row-inspector-tree-toggle-2-4");
-    assert_eq!(toggle_label(&rt).as_deref(), Some("JSON"));
-    assert!(!tree_mounted(&rt));
+    pick_mode(&mut rt, 4, "Raw");
+    assert!(!json_mounted(&rt));
 
     rt.update(|s, _| {
         s.inspector_filter = TextEdit::new("");
@@ -655,7 +485,6 @@ fn mounted_inspector_two_mode_json_flow_keeps_selectable_copy_and_no_type_chip()
         cell.value = Some("plain   text".into());
         cell.rendered_value = cell.value.clone();
         cell.refresh_caches();
-        inspector_dispatch::sync_json_trees(s);
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(
