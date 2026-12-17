@@ -77,6 +77,8 @@ class PrepareRuneTests(unittest.TestCase):
                 "        },\n"
             ),
             "crates/rune-kit/src/select.rs": "base select\n",
+            "crates/rune-kit/src/kit.rs": "base kit\n",
+            "crates/rune/src/el.rs": "base el\n",
             "unrelated.txt": "keep me\n",
         }
         for name, content in paths.items():
@@ -95,6 +97,11 @@ class PrepareRuneTests(unittest.TestCase):
                          "base runtime\n", "patched runtime\n")
         self.write_patch("wheel-chain.patch", "crates/rune/src/runtime/input/pointer.rs",
                          "base pointer\n", "patched pointer\n")
+        self.write_two_file_patch(
+            "visual-tweaks.patch",
+            ("crates/rune-kit/src/kit.rs", "base kit\n", "patched kit\n"),
+            ("crates/rune/src/el.rs", "base el\n", "patched el\n"),
+        )
         self.git("add", ".", cwd=self.rune)
         self.git("commit", "-qm", "fixture", cwd=self.rune)
         self.make_wrapper()
@@ -105,6 +112,15 @@ class PrepareRuneTests(unittest.TestCase):
                  "@@ -1 +1 @@\n"
                  f"-{before}+{after}")
         (self.root / "apps/rune-dbms/patches" / filename).write_text(patch)
+
+    def write_two_file_patch(self, filename, first, second):
+        parts = []
+        for relative, before, after in [first, second]:
+            parts.append(f"diff --git a/{relative} b/{relative}\n"
+                         f"--- a/{relative}\n+++ b/{relative}\n"
+                         "@@ -1 +1 @@\n"
+                         f"-{before}+{after}\n")
+        (self.root / "apps/rune-dbms/patches" / filename).write_text("".join(parts))
 
     def make_wrapper(self):
         bindir = Path(self.temp.name) / "bin"
@@ -141,12 +157,14 @@ class PrepareRuneTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual((self.rune / "crates/rune/src/platform/reopen.rs").read_text(), "patched reopen\n")
         self.assertEqual((self.rune / "crates/rune/src/text.rs").read_text(), "patched text\n")
+        self.assertEqual((self.rune / "crates/rune-kit/src/kit.rs").read_text(), "patched kit\n")
+        self.assertEqual((self.rune / "crates/rune/src/el.rs").read_text(), "patched el\n")
         actions = (self.rune / "crates/rune-kit/src/actions.rs").read_text()
         self.assertEqual(actions.count("sheen: None,"), 2)
         self.assertNotIn("sheen: Some(", actions)
         second = self.run_prepare(True)
         self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertEqual(self.git("status", "--porcelain", cwd=self.rune).stdout.count(" M "), 7)
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.rune).stdout.count(" M "), 9)
 
     def test_conflict_fails_without_reset_or_unrelated_damage(self):
         self.init_rune()

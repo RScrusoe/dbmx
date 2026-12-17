@@ -111,6 +111,9 @@
 |text||true|false
 |text||true|false
 |group||true|false
+|text||true|false
+|icon||true|false
+|group||true|false
 |group||true|false
 |group||true|false
 |button|Refresh tables|true|false
@@ -235,18 +238,19 @@ connection-edit|button|Edit connection|true|false
 content|group||false|false
 content|group||false|false
 content|group||true|false
-context-tab-active-mark-rune-tab-1|group||true|false
 context-tab-body-rune-tab-1|group||true|false
 context-tab-close-rune-tab-1|button|Close fixture_events|true|false
+context-tab-color-cap-rune-tab-1|group||true|false
 context-tab-rune-tab-1|tab|fixture_events|true|false
 context-tab-shell|group||true|false
 context-tab-strip|tablist|Context tabs|true|false
+context-tab-strip-frame|group||true|false
+context-tab-strip-hairline|group||true|false
 context-tab-strip-items|group||true|false
 context-tab-strip-scroll|group||true|false
 control|group||true|false
 control|group||true|false
-database-name-trigger|button|fixture_database|true|false
-database-select-trigger|button|Change…|true|false
+database-select-trigger|button|fixture_database|true|false
 filter-column-#-trigger|combobox|Column|true|false
 filter-column-trigger|group||true|false
 filter-editor-add|button|Add filter|true|false
@@ -341,8 +345,6 @@ inner|group||true|false
 input|textbox|Value|true|false
 input|textbox|Filter tables|true|false
 kit-root|group||true|false
-label|text||true|false
-label|text||true|false
 label|text||true|false
 label|text||true|false
 label|text||true|false

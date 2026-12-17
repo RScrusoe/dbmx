@@ -71,6 +71,8 @@ pub mod size {
     pub const gap_lg: f32 = 16.0;
     /// A 2 px rule: the read-write safety hairline under the breadcrumb.
     pub const hairline: f32 = 2.0;
+    /// A 1 px separator rule (tab strip, section boundaries).
+    pub const divider: f32 = 1.0;
     /// The collapsed filter chip bar: one compact row above the grid.
     pub const filter_bar: f32 = 30.0;
     /// Live/status indicator dot in a footer control.

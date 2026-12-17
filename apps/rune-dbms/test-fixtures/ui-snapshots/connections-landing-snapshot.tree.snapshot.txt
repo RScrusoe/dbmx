@@ -129,6 +129,8 @@ connection-sidebar-content|group||true|false
 connection-sidebar-scroll|group||true|false
 context-tab-shell|group||true|false
 context-tab-strip|tablist|Context tabs|true|false
+context-tab-strip-frame|group||true|false
+context-tab-strip-hairline|group||true|false
 context-tab-strip-items|group||true|false
 context-tab-strip-scroll|group||true|false
 icon|icon||true|false

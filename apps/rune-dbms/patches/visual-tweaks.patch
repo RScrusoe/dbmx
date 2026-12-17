@@ -1,0 +1,24 @@
+diff --git a/crates/rune-kit/src/kit.rs b/crates/rune-kit/src/kit.rs
+--- a/crates/rune-kit/src/kit.rs
++++ b/crates/rune-kit/src/kit.rs
+@@ -260,7 +260,7 @@
+     /// The text selection highlight of the kit's fields. Pass it to `El::selection_color` on
+     /// `El::selectable` text so its selection looks the same.
+     pub fn selection(&self) -> Color {
+-        self.alpha(self.c.text_accent, 0.3)
++        self.alpha(self.c.text_accent, 0.6)
+     }
+ 
+     /// A straight-alpha colour as painted on `backdrop`: re-solved for that surface when the
+diff --git a/crates/rune/src/el.rs b/crates/rune/src/el.rs
+--- a/crates/rune/src/el.rs
++++ b/crates/rune/src/el.rs
+@@ -722,7 +722,7 @@
+         animate_layout: false,
+         edit,
+         placeholder: String::new(),
+-        placeholder_color: Color::WHITE.alpha(0.4),
++        placeholder_color: Color::WHITE.alpha(0.45),
+         caret: Color::WHITE,
+         selection: DEFAULT_SELECTION,
+         single_line: false,

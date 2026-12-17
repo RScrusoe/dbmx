@@ -207,8 +207,10 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
             .grow(1.0)
             .shrink()
             .radius(kit.radius.sm)
+            // The active tab is one step lighter than the strip so it reads as
+            // the open surface; colour is carried only by the top indicator.
             .fill(if active {
-                tab_accent.wash
+                kit.c.layer_02
             } else {
                 rune::Color::TRANSPARENT
             })
@@ -273,28 +275,26 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
         if drop_target_id.as_deref() == Some(item.id.as_str()) {
             tab = tab.border(1.5, accent.color);
         }
-        // A 2 px cap in the connection's colour sits over the tab's top edge
-        // without taking layout space from the body or the active rule.
-        if let Some(color) = tag_color {
-            tab = tab.child(
-                row()
-                    .key(format!("context-tab-color-cap-{}", item.id))
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h(2.0)
-                    .radius(1.0)
-                    .fill(color),
-            );
-        }
+        // One colour indicator per tab: a 2 px top line in the connection's
+        // colour, painted over the top edge without taking layout space.
+        tab = tab.child(
+            row()
+                .key(format!("context-tab-color-cap-{}", item.id))
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h(2.0)
+                .radius(1.0)
+                .fill(tab_accent.color),
+        );
         let body = row()
             .key(format!("context-tab-body-{}", item.id))
-            .h(TAB_HEIGHT - 2.0)
+            .h(TAB_HEIGHT)
             .gap(5.0)
             .center_y()
             .px(8.0)
             .child(
                 icon(&rune_theme_opencode::icons::OUTLINE_PAIR, 12.0).color(if active {
-                    tab_accent.color
+                    kit.c.icon_base
                 } else {
                     kit.c.icon_muted
                 }),
@@ -302,55 +302,17 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
             .child(
                 text(label)
                     .font(TextStyle::new(11.0, if active { 500.0 } else { 400.0 }))
-                    .color(kit.c.text_base)
+                    .color(if active {
+                        kit.c.text_base
+                    } else {
+                        kit.c.text_muted
+                    })
                     .truncate_fade()
+                    .min_w(0.0)
                     .grow(1.0),
             )
             .child(close);
-        let active_mark = row()
-            .key(format!("context-tab-active-mark-{}", item.id))
-            .h(2.0)
-            .mx(8.0)
-            .radius(1.0)
-            .fill(if active {
-                tab_accent.color
-            } else {
-                Color::TRANSPARENT
-            });
-        // F-093: a short tag-colored leading segment on the existing 2px rule.
-        // Untagged tabs keep the mark exactly as before and no geometry moves.
-        let active_mark = match tag_color {
-            Some(tag_color) => row()
-                .key(format!("context-tab-tag-mark-{}", item.id))
-                .label(format!(
-                    "{} connection tag",
-                    crate::profile_editor::color_tag_name(
-                        item.color_token.as_deref().unwrap_or("")
-                    )
-                ))
-                .w_full()
-                .h(2.0)
-                .radius(1.0)
-                .child(
-                    row()
-                        .key(format!("context-tab-tag-dot-{}", item.id))
-                        .w(14.0)
-                        .h(2.0)
-                        .radius(1.0)
-                        .fill(tag_color),
-                )
-                .child(row().grow(1.0).h(2.0).fill(if active {
-                    tab_accent.color
-                } else {
-                    Color::TRANSPARENT
-                })),
-            None => active_mark,
-        };
-        tab = tab.child(body).child(if active {
-            active_mark.matched("active-tab-rule")
-        } else {
-            active_mark
-        });
+        tab = tab.child(body);
         tab = with_panel_motion(tab, cx.is_reduced_motion());
         contents = contents.child(tab);
     }
@@ -394,7 +356,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
         // Keep this outside the scroller so tabs never slide under native controls.
         .pl(cx.titlebar_inset())
         .w_full()
-        .h(TAB_HEIGHT + 8.0)
+        .h(TAB_HEIGHT + crate::theme::size::gap_xs)
         .min_w(0.0)
         .items_center()
         .fill(crate::theme::surface::chrome(kit))
@@ -409,6 +371,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
             .w_full()
             .h_full()
             .min_w(0.0)
+            .center_y()
             .scroll_x()
             .child(contents),
     );
@@ -468,7 +431,20 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
             let _ = menu.build(kit, overlays);
         }
     }
-    strip
+    col()
+        .key("context-tab-strip-frame")
+        .w_full()
+        .fill(crate::theme::surface::chrome(kit))
+        .child(strip)
+        .child(
+            row()
+                .key("context-tab-strip-hairline")
+                .w_full()
+                .h(crate::theme::size::divider)
+                .fill(kit.c.border_muted),
+        )
+        // Breathing room so the tabs never touch the breadcrumb below.
+        .pb(crate::theme::size::gap_sm)
 }
 
 fn handle_key<H: TabsViewHost>(host: &mut H, event: &KeyEvent, _: &mut Tx) -> bool {
@@ -634,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn color_tag_decorates_the_rule_without_moving_tabs_at_either_size() {
+    fn color_tag_decorates_the_top_indicator_without_moving_tabs_at_either_size() {
         use rune::{Env, Runtime};
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
             let untagged = Host {
@@ -654,26 +630,28 @@ mod tests {
             plain.frame(0.0);
             let mut decorated = Runtime::new(tagged, runtime_view, size, Env::new(true, 1.0));
             decorated.frame(0.0);
-            assert!(!plain
-                .elements()
-                .iter()
-                .any(|element| element.key.as_deref() == Some("context-tab-tag-mark-one")));
             let decorated_elements = decorated.elements();
-            let mark = decorated_elements
-                .iter()
-                .find(|element| element.key.as_deref() == Some("context-tab-tag-dot-one"))
-                .expect("tagged tab shows a color segment");
-            assert_eq!(mark.fill, crate::theme::color("#E5484D"));
-            let tagged_tab_fill = decorated_elements
+            let tab_rect = decorated_elements
                 .iter()
                 .find(|element| element.key.as_deref() == Some("context-tab-one"))
-                .expect("tagged tab")
-                .fill;
-            let red = crate::theme::color("#E5484D");
+                .unwrap()
+                .rect;
+            let mark = decorated_elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some("context-tab-color-cap-one"))
+                .expect("tagged tab shows its top indicator");
+            assert_eq!(mark.fill, crate::theme::color("#E5484D"));
+            assert_eq!(mark.rect[3], 2.0, "the indicator is a 2 pt line");
             assert_eq!(
-                (tagged_tab_fill.r, tagged_tab_fill.g, tagged_tab_fill.b),
-                (red.r, red.g, red.b),
-                "the active tab wash follows the connection color"
+                mark.rect[1], tab_rect[1],
+                "the indicator sits on the top edge"
+            );
+            assert!(
+                !decorated_elements.iter().any(|element| element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.contains("tag-mark") || key.contains("tag-dot"))),
+                "the old bottom tag stub is gone"
             );
             let plain_tab = plain
                 .elements()
@@ -748,7 +726,9 @@ mod tests {
             assert_eq!(runtime.state.actions, ["reorder:one:1"]);
             assert!(runtime.state.state.context_menu.is_none());
             let accessibility = runtime.accessibility_json();
-            let tab = &accessibility["children"][0]["children"][0]["children"][0]["children"][0];
+            // window → strip frame → tab list → scroll → items → tab
+            let tab = &accessibility["children"][0]["children"][0]["children"][0]["children"][0]
+                ["children"][0];
             assert_eq!(tab["key"], "context-tab-one", "{accessibility}");
             assert_eq!(tab["states"][0], "selected", "{accessibility}");
         }
@@ -1084,6 +1064,93 @@ mod tests {
                 tab
             );
         }
+    }
+
+    #[test]
+    fn tabs_carry_exactly_one_top_indicator_and_no_underline() {
+        use rune::{Env, Runtime};
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let host = Host {
+                items: vec![
+                    TabPresentation::new("one", "Local · tenant › customers", true),
+                    TabPresentation::new("two", "Local · tenant › orders", true),
+                    TabPresentation::new("three", "Local · tenant › invoices", true),
+                ],
+                active: "two".into(),
+                add_ok: true,
+                ..Host::default()
+            };
+            let mut runtime = Runtime::new(host, runtime_view, size, Env::new(true, 1.0));
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            for id in ["one", "two", "three"] {
+                let cap = format!("context-tab-color-cap-{id}");
+                assert_eq!(
+                    elements
+                        .iter()
+                        .filter(|element| element.key.as_deref() == Some(cap.as_str()))
+                        .count(),
+                    1,
+                    "exactly one colour indicator on {id}"
+                );
+                assert!(
+                    !elements.iter().any(|element| element
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.contains(&format!("-mark-{id}"))
+                            || key.contains(&format!("-underline-{id}")))),
+                    "no underline or stub on {id}"
+                );
+            }
+            let fill = |id: &str| {
+                elements
+                    .iter()
+                    .find(|element| {
+                        element.key.as_deref() == Some(format!("context-tab-{id}").as_str())
+                    })
+                    .unwrap()
+                    .fill
+            };
+            assert_eq!(fill("one").a, 0.0, "inactive tabs are transparent");
+            assert_eq!(fill("three").a, 0.0, "inactive tabs are transparent");
+            assert_ne!(fill("two"), fill("one"), "the active tab is lighter");
+            assert!(fill("two").a > 0.9, "the active fill is a solid surface");
+            let center = |key: &str| {
+                let rect = elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect;
+                rect[1] + rect[3] / 2.0
+            };
+            let add = center("add-context-tab");
+            assert!((center("context-tab-body-two") - add).abs() <= 1.0);
+            assert!((center("context-tab-close-two") - add).abs() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn tab_strip_ends_with_a_hairline() {
+        use rune::{Env, Runtime};
+        let host = Host {
+            items: vec![TabPresentation::new(
+                "one",
+                "Local · tenant › customers",
+                true,
+            )],
+            active: "one".into(),
+            add_ok: true,
+            ..Host::default()
+        };
+        let mut runtime = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let hairline = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("context-tab-strip-hairline"))
+            .expect("tab strip hairline");
+        assert_eq!(hairline.rect[3], crate::theme::size::divider);
+        assert!(hairline.rect[2] > 0.0);
     }
 
     #[test]

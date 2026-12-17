@@ -1,6 +1,5 @@
 //! Faithful port of Swift's Connections / Quick Connect startup composition.
 use crate::*;
-use rune::Color;
 
 /// The connection name keeps a readable line in the breadcrumb while leaving
 /// room for the access-mode badge and the database controls at 900 px.
@@ -10,19 +9,6 @@ fn open_database_chooser(s: &mut State) {
     s.database_select_open = true;
     s.database_search.focused = true;
     s.database_chooser_highlight = s.database.clone();
-}
-
-/// The active connection's display color, used to frame the center pane so the
-/// connection in use is recognizable at a glance. A profile's own tag wins;
-/// otherwise it inherits its folder's color.
-fn active_connection_color(s: &State) -> Option<Color> {
-    let profile = s
-        .profiles
-        .iter()
-        .find(|profile| Some(profile.id.as_str()) == s.profile.as_deref())?;
-    connections::connection_display_color(profile, &s.color_tags, &s.folder_colors)
-        .and_then(profile_editor::color_tag)
-        .map(crate::theme::color)
 }
 
 /// Access mode belongs to the data routes; Settings and Diagnostics are not
@@ -91,36 +77,39 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 "access-mode-badge",
             ));
         }
+        let database_label = s.database.clone().unwrap_or_else(|| {
+            if s.loading {
+                "Loading databases…".to_owned()
+            } else {
+                "Choose database".to_owned()
+            }
+        });
+        let chooser_disabled = s.loading || s.databases.is_empty() || s.profile_editor.is_some();
+        // F-154: the database name is the chooser control. One trigger, with a
+        // disclosure chevron, replaces the old "Change…" button plus name button.
         context_controls = context_controls.child(
-            Button::new(
-                s.database
-                    .as_deref()
-                    .map(|_| "Change…")
-                    .unwrap_or(if s.loading {
-                        "Loading databases…"
-                    } else {
-                        "Choose…"
-                    }),
-            )
-            .variant(ButtonVariant::Neutral)
-            .disabled(s.loading || s.databases.is_empty() || s.profile_editor.is_some())
-            .on_press(open_database_chooser)
-            .build(k)
-            .fill(k.alpha(k.c.bg_accent, 0.12))
-            .radius(6.0)
-            .key("database-select-trigger"),
+            Button::new(database_label.clone())
+                .variant(ButtonVariant::Ghost)
+                .disabled(chooser_disabled)
+                .help("Change database")
+                .on_press(open_database_chooser)
+                .label_with(move |font, ink| {
+                    row()
+                        .center_y()
+                        .gap(crate::theme::size::gap_xs)
+                        .child(
+                            text(database_label.clone())
+                                .font(font)
+                                .color(ink)
+                                .truncate_fade()
+                                .min_w(0.0),
+                        )
+                        .child(icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0).color(ink))
+                })
+                .build(k)
+                .radius(6.0)
+                .key("database-select-trigger"),
         );
-        if let Some(name) = s.database.clone() {
-            context_controls = context_controls.child(
-                Button::new(name)
-                    .variant(ButtonVariant::Ghost)
-                    .help("Change database")
-                    .on_press(open_database_chooser)
-                    .build(k)
-                    .radius(6.0)
-                    .key("database-name-trigger"),
-            );
-        }
         context_controls = context_controls.child(chevron()).child(
             text(s.table.as_deref().unwrap_or("Table"))
                 .role("heading")
@@ -226,12 +215,6 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         database_chooser(s, k, &mut overlays);
     }
     let center = row().w_full().grow(1.0).min_h(0.0).justify_center();
-    let mut body = body;
-    if s.profile_editor.is_none() && s.route != Route::Settings {
-        if let Some(active) = active_connection_color(s) {
-            body = body.border(1.5, active);
-        }
-    }
     let main_pane = col()
         .key("start-main-pane")
         .grow(1.0)
@@ -1054,38 +1037,77 @@ mod table_sidebar_tests {
     const RAW_TABLE_NAME: &str = "audit log \"日本語\"";
 
     #[test]
-    fn center_pane_frames_the_active_connection_color() {
-        let mut state = connections::fixture_state();
-        state.profile = Some("fixture-profile-01".into());
-        assert_eq!(active_connection_color(&state), None);
+    fn content_pane_has_no_connection_colour_frame() {
+        use rune::tooling::{headless, Args};
+        use rune::{App, AppSpec};
 
-        state
-            .color_tags
-            .insert("fixture-profile-01".into(), "red".into());
-        assert_eq!(
-            active_connection_color(&state),
-            Some(crate::theme::color("#E5484D"))
+        // A tagged connection used to paint a 1.5 px frame around the whole
+        // content body. The colour now belongs to the tab strip only, so the
+        // pixel just inside the body's left edge must stay background.
+        fn tagged_state() -> State {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            state
+                .color_tags
+                .insert("fixture-profile".into(), "red".into());
+            state
+        }
+
+        let (width, height) = (1280u32, 800u32);
+        let mut runtime = Runtime::new(
+            tagged_state(),
+            crate::view,
+            (width as f32, height as f32),
+            Env::new(true, 1.0),
         );
+        runtime.frame(0.0);
+        let toolbar = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("start-context-toolbar"))
+            .expect("context toolbar")
+            .rect;
+        drop(runtime);
 
-        state
-            .folder_colors
-            .insert("Staging".into(), "purple".into());
-        state.profile = Some("fixture-profile-05".into());
-        assert_eq!(
-            active_connection_color(&state),
-            Some(crate::theme::color("#8E4EC6")),
-            "a Staging connection inherits the folder color"
+        let dir = std::env::temp_dir().join(format!("mydbms-frame-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("content-frame.png");
+        let spec = AppSpec::new(
+            "Content frame",
+            (width as f32, height as f32),
+            tagged_state,
+            crate::view,
         );
-
-        state.profile = Some("fixture-profile-08".into());
-        assert_eq!(
-            active_connection_color(&state),
-            None,
-            "Production has no folder color"
+        let args = Args::parse_from(vec![
+            "rune".into(),
+            "--scale".into(),
+            "1".into(),
+            "--snap".into(),
+            path.to_string_lossy().into_owned(),
+            "--at".into(),
+            "0".into(),
+        ]);
+        headless(App::new(spec).windowless(), args);
+        let png = std::fs::read(path).expect("content frame PNG");
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
+        decoder.set_transformations(
+            png::Transformations::EXPAND
+                | png::Transformations::STRIP_16
+                | png::Transformations::ALPHA,
         );
-
-        state.profile = None;
-        assert_eq!(active_connection_color(&state), None);
+        let mut reader = decoder.read_info().expect("decode frame PNG");
+        let mut pixels = vec![0; reader.output_buffer_size().expect("PNG buffer size")];
+        let info = reader.next_frame(&mut pixels).expect("read frame");
+        let pixel = |x: f32, y: f32| {
+            let offset = ((y.floor() as u32 * info.width + x.floor() as u32) * 4) as usize;
+            [pixels[offset], pixels[offset + 1], pixels[offset + 2]]
+        };
+        let sample = pixel(toolbar[0] + 1.0, toolbar[1] + toolbar[3] + 10.0);
+        let [r, g, b] = sample;
+        assert!(
+            !(r > 180 && g < 110 && b < 110),
+            "content body still has the connection colour frame: {sample:?}"
+        );
     }
     #[test]
     fn route_tabs_share_one_visual_style() {
@@ -1331,7 +1353,30 @@ mod table_sidebar_tests {
     }
 
     #[test]
-    fn database_name_button_opens_chooser_at_the_current_database() {
+    fn tab_strip_keeps_clear_of_the_breadcrumb() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            let mut rt = Runtime::new(state, crate::view, size, Env::new(true, 1.0));
+            rt.frame(0.0);
+            let strip = rect_for(&rt, "context-tab-strip");
+            let toolbar = rect_for(&rt, "start-context-toolbar");
+            let hairline = rect_for(&rt, "context-tab-strip-hairline");
+            let gap = toolbar[1] - (strip[1] + strip[3]);
+            assert!(
+                gap >= 6.0,
+                "the tab strip needs breathing room before the breadcrumb at {size:?}: {gap}"
+            );
+            assert!(
+                hairline[1] >= strip[1] + strip[3] - 0.5 && hairline[1] <= toolbar[1],
+                "the hairline sits between the tabs and the breadcrumb: {hairline:?}"
+            );
+            assert_eq!(hairline[3], crate::theme::size::divider);
+        }
+    }
+
+    #[test]
+    fn database_name_control_opens_chooser_at_the_current_database() {
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
             let mut state = State::default();
             fixture_grid_scene(&mut state);
@@ -1340,12 +1385,18 @@ mod table_sidebar_tests {
             let button = rt
                 .elements()
                 .into_iter()
-                .find(|e| e.key.as_deref() == Some("database-name-trigger"))
-                .expect("database name button is mounted");
+                .find(|e| e.key.as_deref() == Some("database-select-trigger"))
+                .expect("database name control is mounted");
             assert!(rt
                 .elements()
                 .iter()
                 .any(|e| e.text.as_deref() == Some("fixture_database")));
+            assert!(
+                !rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some("Change…")),
+                "the separate Change… button is gone"
+            );
             let (x, y) = (
                 button.rect[0] + button.rect[2] / 2.0,
                 button.rect[1] + button.rect[3] / 2.0,
@@ -1367,15 +1418,23 @@ mod table_sidebar_tests {
     }
 
     #[test]
-    fn database_name_button_is_absent_without_a_selected_database() {
-        let mut state = connections::fixture_state();
+    fn database_trigger_offers_the_chooser_without_a_selected_database() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
         state.database = None;
+        state.databases = vec!["fixture_database".into()];
         let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(!rt
-            .elements()
+        let elements = rt.elements();
+        assert!(elements
             .iter()
-            .any(|e| e.key.as_deref() == Some("database-name-trigger")));
+            .any(|e| e.key.as_deref() == Some("database-select-trigger")));
+        assert!(elements
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Choose database")));
+        assert!(!elements
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Change…")));
     }
 
     #[test]
