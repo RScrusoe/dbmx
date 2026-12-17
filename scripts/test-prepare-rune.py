@@ -46,6 +46,7 @@ class PrepareRuneTests(unittest.TestCase):
         paths = {
             "crates/rune/src/platform/reopen.rs": "base reopen\n",
             "crates/rune/src/runtime.rs": "base runtime\n",
+            "crates/rune/src/runtime/input/pointer.rs": "base pointer\n",
             "crates/rune/src/window.rs": "base window\n",
             "crates/rune/src/window/events.rs": "base events\n",
             "crates/rune/src/text.rs": "base text\n",
@@ -92,6 +93,8 @@ class PrepareRuneTests(unittest.TestCase):
                          "base select\n", "patched select\n")
         self.write_patch("double-press-modal.patch", "crates/rune/src/runtime.rs",
                          "base runtime\n", "patched runtime\n")
+        self.write_patch("wheel-chain.patch", "crates/rune/src/runtime/input/pointer.rs",
+                         "base pointer\n", "patched pointer\n")
         self.git("add", ".", cwd=self.rune)
         self.git("commit", "-qm", "fixture", cwd=self.rune)
         self.make_wrapper()
@@ -143,7 +146,7 @@ class PrepareRuneTests(unittest.TestCase):
         self.assertNotIn("sheen: Some(", actions)
         second = self.run_prepare(True)
         self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertEqual(self.git("status", "--porcelain", cwd=self.rune).stdout.count(" M "), 6)
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.rune).stdout.count(" M "), 7)
 
     def test_conflict_fails_without_reset_or_unrelated_damage(self):
         self.init_rune()

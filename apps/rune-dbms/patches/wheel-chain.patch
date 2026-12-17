@@ -1,0 +1,77 @@
+diff --git a/crates/rune/src/runtime/input/pointer.rs b/crates/rune/src/runtime/input/pointer.rs
+index 66c826c..86ed050 100644
+--- a/crates/rune/src/runtime/input/pointer.rs
++++ b/crates/rune/src/runtime/input/pointer.rs
+@@ -422,22 +422,62 @@ impl<S: 'static> Runtime<S> {
+ 
+     /// Wheel or trackpad delta in points (positive `dy` moves content down, like a browser's
+     /// negative deltaY). Applied 1:1: the platform supplies its own momentum phases.
++    ///
++    /// A viewport takes what it can and the rest passes to the scroll viewport around it, as
++    /// AppKit chains a scroll view to its enclosing one at an edge: a short inner list scrolls
++    /// first, then the page, and a wheel over text inside a viewport never goes nowhere.
+     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) {
+         self.release_hover_hold();
+         self.drop_scroll_holds();
+         self.dismiss_help();
+-        let Some(id) = self.scroll_at(x, y) else { return };
++        let chain = self.scroll_chain_at(x, y, false);
++        let mut rest = dy;
++        for id in chain {
++            if rest == 0.0 { break; }
++            rest = self.wheel_chain_step(id, rest);
++        }
++    }
++
++    /// One viewport of a wheel chain takes what it can of `dy` and returns the rest.
++    fn wheel_chain_step(&mut self, id: NodeId, dy: f32) -> f32 {
+         let stick = self.node_index.get(&id).and_then(|&i| self.nodes[i].scroll).is_some_and(|s| s.stick_bottom);
+-        if let Some(st) = self.scrolls.get_mut(&id) {
+-            let before = st.offset;
+-            st.offset = (st.offset - f64::from(dy)).clamp(0.0, st.max);
+-            st.v = 0.0;
+-            st.glide = None;
+-            st.direct = true;
+-            st.pinned = stick && st.offset >= st.max - 0.5;
+-            log_event!(self, "wheel {dy:.1}");
+-            if st.offset != before { self.scroll_cancels_press(id); }
++        let Some(st) = self.scrolls.get_mut(&id) else { return dy };
++        let before = st.offset;
++        st.offset = (st.offset - f64::from(dy)).clamp(0.0, st.max);
++        let consumed = (st.offset - before) as f32;
++        st.v = 0.0;
++        st.glide = None;
++        st.direct = true;
++        st.pinned = stick && st.offset >= st.max - 0.5;
++        if st.offset != before {
++            log_event!(self, "wheel {consumed:.1}");
++            self.scroll_cancels_press(id);
++        }
++        dy + consumed
++    }
++
++    /// `scroll_at_axis`'s viewport at (x, y), then each scroll viewport around it, nearest
++    /// first: the order a wheel delta moves them in.
++    pub(super) fn scroll_chain_at(&self, x: f32, y: f32, horizontal: bool) -> Vec<NodeId> {
++        match self.scroll_at_axis(x, y, horizontal) {
++            Some(id) => self.scroll_chain_from(id, horizontal),
++            None => Vec::new(),
++        }
++    }
++
++    /// `id` and each scroll viewport around it on the axis, nearest first.
++    pub(super) fn scroll_chain_from(&self, id: NodeId, horizontal: bool) -> Vec<NodeId> {
++        let Some(&i) = self.node_index.get(&id) else { return Vec::new() };
++        let mut chain = vec![id];
++        let mut parent = self.nodes[i].parent;
++        while let Some(p) = parent {
++            let n = &self.nodes[p];
++            if n.scroll.is_some() && n.scroll_axes.has(horizontal) && !self.subtree_exiting(p) && self.allowed(p) {
++                chain.push(n.id);
++            }
++            parent = n.parent;
+         }
++        chain
+     }
+ 
+     /// Releases a scroll with `velocity` (points per second, positive moves content down);
