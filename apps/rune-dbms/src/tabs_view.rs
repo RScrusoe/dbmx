@@ -356,7 +356,9 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
         // Keep this outside the scroller so tabs never slide under native controls.
         .pl(cx.titlebar_inset())
         .w_full()
-        .h(TAB_HEIGHT + crate::theme::size::gap_xs)
+        // Full titlebar height: the native traffic lights centre in this band,
+        // so the tab row must centre here too (see TITLEBAR_CENTER_Y).
+        .h(crate::theme::TITLEBAR_CENTER_Y * 2.0)
         .min_w(0.0)
         .items_center()
         .fill(crate::theme::surface::chrome(kit))
@@ -444,7 +446,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
                 .fill(kit.c.border_muted),
         )
         // Breathing room so the tabs never touch the breadcrumb below.
-        .pb(crate::theme::size::gap_sm)
+        .pb(crate::theme::size::titlebar_strip_bottom)
 }
 
 fn handle_key<H: TabsViewHost>(host: &mut H, event: &KeyEvent, _: &mut Tx) -> bool {
@@ -606,6 +608,51 @@ mod tests {
                 tab.rect[0] < 88.0,
                 "fullscreen should release reserved space"
             );
+        }
+    }
+
+    #[test]
+    fn titlebar_controls_share_the_native_centre_line() {
+        use rune::{Env, Runtime};
+        // Same band roles the tree verifier checks: one row of controls.
+        const BAND_ROLES: [&str; 5] = ["icon", "text", "button", "tab", "tablist"];
+        let one = vec![TabPresentation::new("one", "New tab", true)];
+        let many: Vec<_> = (0..MAX_VISIBLE_TABS)
+            .map(|index| TabPresentation::new(format!("t{index}"), format!("table_{index}"), true))
+            .collect();
+        for items in [one, many] {
+            for size in [(900.0, 620.0), (1280.0, 800.0)] {
+                for inset in [88.0, 0.0] {
+                    let host = Host {
+                        active: items[0].id.clone(),
+                        items: items.clone(),
+                        add_ok: true,
+                        ..Host::default()
+                    };
+                    let mut runtime = Runtime::new(host, runtime_view, size, Env::new(true, 1.0));
+                    runtime.set_titlebar_inset(inset);
+                    runtime.frame(0.0);
+                    let mut checked = 0;
+                    for element in runtime.elements() {
+                        let [_, y, _, height] = element.rect;
+                        if !BAND_ROLES.contains(&element.role)
+                            || y < 0.0
+                            || y + height > crate::theme::TITLEBAR_CENTER_Y * 2.0 + 0.5
+                        {
+                            continue;
+                        }
+                        let centre = y + height / 2.0;
+                        assert!(
+                            (centre - crate::theme::TITLEBAR_CENTER_Y).abs() <= 0.5,
+                            "{} centre-y {centre} != {} at {size:?} inset {inset}",
+                            element.key.as_deref().unwrap_or(&element.path),
+                            crate::theme::TITLEBAR_CENTER_Y,
+                        );
+                        checked += 1;
+                    }
+                    assert!(checked >= 3, "expected titlebar controls, found {checked}");
+                }
+            }
         }
     }
 

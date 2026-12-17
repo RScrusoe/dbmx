@@ -1376,6 +1376,40 @@ mod table_sidebar_tests {
     }
 
     #[test]
+    fn breadcrumb_row_items_share_one_centre_line() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            let mut rt = Runtime::new(state, crate::view, size, Env::new(true, 1.0));
+            rt.frame(0.0);
+            let toolbar = rect_for(&rt, "start-context-toolbar");
+            let band_centre = toolbar[1] + toolbar[3] / 2.0;
+            let mut checked = 0;
+            for element in rt.elements() {
+                if !element.path.contains("start-context-controls") {
+                    continue;
+                }
+                let [_, y, _, height] = element.rect;
+                if height == 0.0 || height > 40.0 {
+                    continue;
+                }
+                let centre = y + height / 2.0;
+                assert!(
+                    (centre - band_centre).abs() <= 1.0,
+                    "breadcrumb item {} is off the row centre at {size:?}: {centre} vs {band_centre} ({:?})",
+                    element.key.as_deref().unwrap_or(&element.path),
+                    element.rect
+                );
+                checked += 1;
+            }
+            assert!(
+                checked > 5,
+                "expected breadcrumb items at {size:?}, found {checked}"
+            );
+        }
+    }
+
+    #[test]
     fn database_name_control_opens_chooser_at_the_current_database() {
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
             let mut state = State::default();

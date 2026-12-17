@@ -7917,7 +7917,7 @@ fn main() {
         poll: Some(shell_poll),
         ..AppSpec::new("MyDBMS · Rune", (1280.0, 800.0), initial_state, view)
     })
-    .titlebar(Titlebar::new(36.0));
+    .titlebar(Titlebar::new(crate::theme::TITLEBAR_CENTER_Y * 2.0));
     ACTIVE_HANDLE.with(|h| {
         if let Ok(mut h) = h.lock() {
             *h = Some(app.handle())

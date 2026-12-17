@@ -56,6 +56,13 @@ pub mod surface {
     }
 }
 
+/// The one centre line every control drawn inside the 36 pt titlebar band must
+/// share. Rune centres the 14 pt macOS traffic lights in the band
+/// (`(36 - 14) / 2 = 11`, centre 18), so tabs, labels, close buttons and add
+/// buttons centre here too instead of drifting a point above the native
+/// controls. The band is symmetric around this line: its height is `2 * this`.
+pub const TITLEBAR_CENTER_Y: f32 = 18.0;
+
 /// Shared control, row, header and gap measurements.
 // The token names are the public API (they mirror the design-token vocabulary),
 // so lowercase is deliberate rather than an accidental global.
@@ -73,6 +80,10 @@ pub mod size {
     pub const hairline: f32 = 2.0;
     /// A 1 px separator rule (tab strip, section boundaries).
     pub const divider: f32 = 1.0;
+    /// Space under the tab-strip hairline before the breadcrumb. The strip is
+    /// a full titlebar tall so the tabs centre on the traffic lights, 2 pt more
+    /// than before, so this is `gap_sm` minus 2 to keep the toolbar in place.
+    pub const titlebar_strip_bottom: f32 = 6.0;
     /// The collapsed filter chip bar: one compact row above the grid.
     pub const filter_bar: f32 = 30.0;
     /// Live/status indicator dot in a footer control.

@@ -81,6 +81,7 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
             row()
                 .w_full()
                 .min_w(0.0)
+                .center_y()
                 .gap(10.0)
                 .padding(12.0)
                 .radius(9.0)

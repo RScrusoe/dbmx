@@ -555,14 +555,16 @@ pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>
                     ),
             );
             let cancel = Button::new("Cancel export").variant(ButtonVariant::Neutral);
-            let mut action_row = row()
-                .w_full()
-                .gap(8.0)
-                .child(if let Some(f) = actions.cancel {
-                    cancel.on_press(f).build(kit).key("complete-export-cancel")
-                } else {
-                    cancel.disabled(true).build(kit)
-                });
+            let mut action_row =
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(if let Some(f) = actions.cancel {
+                        cancel.on_press(f).build(kit).key("complete-export-cancel")
+                    } else {
+                        cancel.disabled(true).build(kit)
+                    });
             if let Some(f) = actions.background {
                 action_row = action_row.child(
                     Button::new("Move to background")

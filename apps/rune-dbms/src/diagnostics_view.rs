@@ -119,6 +119,7 @@ pub fn view<H: 'static>(
         .label_with(move |font, _ink| {
             row()
                 .gap(6.0)
+                .center_y()
                 .child(icon(capture_icon, 14.0).color(tint))
                 .child(text(label).font(font).color(tint))
         });
