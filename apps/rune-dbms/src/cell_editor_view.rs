@@ -26,6 +26,13 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// Short enough to stay on one line in the narrowest find field.
+const FIND_PLACEHOLDER: &str = "Find value";
+/// The full meaning for assistive tech; too long for the field itself.
+const FIND_ACCESSIBLE_LABEL: &str = "Find in this value";
+/// The find input's type, shared by the view and its width regression test.
+const FIND_TEXT_STYLE: TextStyle = TextStyle::new(12.0, 430.0);
+
 /// Optional renderer for an interpreted-local preview line. Absent for
 /// non-datetime cells, or when the value cannot be converted to local time.
 pub type TimestampPreview = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -1317,13 +1324,14 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                 .fill(t.layer_01)
                 .border(1.0, t.border_muted)
                 .child(
-                    rune::text_input(&model.find, TextStyle::new(12.0, 430.0))
+                    rune::text_input(&model.find, FIND_TEXT_STYLE)
                         .key("cell-editor-find")
                         .single_line()
                         .grow(1.0)
                         .shrink()
                         .color(t.text_base)
-                        .placeholder("Find in this value", t.text_faint)
+                        .placeholder(FIND_PLACEHOLDER, t.text_faint)
+                        .label(FIND_ACCESSIBLE_LABEL)
                         .on_edit(|host: &mut H| &mut host.cell_editor_mut().find)
                         .on_input_key(cell_editor_input_key::<H>)
                         .on_input_change(|host: &mut H, tx| {
@@ -1425,7 +1433,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                             .wrap_anywhere()
                             .min_h(value_viewport_height)
                             .color(t.text_base)
-                            .caret(t.text_base, kit.selection())
+                            .caret(t.text_base, crate::theme::selection(kit))
                             .placeholder(
                                 value_placeholder(model.is_null, model.editor.text.is_empty()),
                                 t.text_faint,
@@ -2719,7 +2727,7 @@ mod tests {
 
     #[test]
     fn populated_find_has_compact_aligned_geometry_in_full_modal() {
-        for (width, height) in [(900, 620), (1280, 800)] {
+        for (width, height) in [(700, 520), (900, 620), (1280, 800)] {
             let mut runtime = rune::Runtime::new(
                 populated_find_root(),
                 crate::view,
@@ -2764,6 +2772,30 @@ mod tests {
             assert!(label.rect[0] + label.rect[2] <= field.rect[0]);
             assert!(field.rect[0] + field.rect[2] <= previous.rect[0]);
             assert!(previous.rect[0] + previous.rect[2] <= next.rect[0]);
+            assert!(
+                field.rect[2] >= 72.0,
+                "find field shrank below its placeholder width: {:?}",
+                field.rect
+            );
+            assert!(
+                input.rect[2] >= 60.0,
+                "find input shrank below its placeholder width: {:?}",
+                input.rect
+            );
+            for e in elements.iter().filter(|e| {
+                e.path.contains("cell-editor-toolbar")
+                    && (center(e) - center(row)).abs() <= 2.0
+                    && e.rect[2] > 0.0
+            }) {
+                assert!(
+                    e.rect[0] >= row.rect[0] - 0.5
+                        && e.rect[0] + e.rect[2] <= row.rect[0] + row.rect[2] + 0.5,
+                    "toolbar child {:?} overflows the row: {:?} vs {:?}",
+                    e.key,
+                    e.rect,
+                    row.rect
+                );
+            }
 
             let output = std::env::temp_dir().join("mydbms-cell-find-layout");
             std::fs::create_dir_all(&output).unwrap();
@@ -2793,6 +2825,93 @@ mod tests {
             rune::tooling::headless(rune::App::new(spec), args);
             assert!(std::fs::metadata(png).unwrap().len() > 1_000);
             assert!(std::fs::read_to_string(tree).unwrap().contains("synthetic"));
+        }
+    }
+
+    #[test]
+    fn find_toolbar_keeps_every_control_visible_and_ordered_at_narrow_widths() {
+        for (width, height) in [(900, 620), (1280, 800)] {
+            let mut runtime = rune::Runtime::new(
+                populated_find_root(),
+                crate::view,
+                (width as f32, height as f32),
+                rune::Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            let keyed = |key: &str| {
+                elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} at {width}x{height}"))
+            };
+            let row = keyed("cell-editor-toolbar");
+            assert!(
+                row.rect[0] >= 0.0 && row.rect[0] + row.rect[2] <= width as f32,
+                "toolbar leaves the {width}pt window: {:?}",
+                row.rect
+            );
+            assert_eq!(
+                keyed("cell-editor-find").label.as_deref(),
+                Some(FIND_ACCESSIBLE_LABEL),
+                "the find field keeps its descriptive accessible name"
+            );
+            let (placeholder_width, _) =
+                rune::text::measure(FIND_PLACEHOLDER, &[], FIND_TEXT_STYLE, None);
+            assert!(
+                placeholder_width <= keyed("cell-editor-find").rect[2],
+                "the placeholder needs {placeholder_width}pt but the field is {:?} at {width}x{height}",
+                keyed("cell-editor-find").rect
+            );
+            let button = |name: &str| {
+                elements
+                    .iter()
+                    .find(|e| {
+                        e.role == "button"
+                            && e.label.as_deref() == Some(name)
+                            && (e.rect[1] - row.rect[1]).abs() <= 2.0
+                    })
+                    .unwrap_or_else(|| panic!("missing {name} at {width}x{height}"))
+            };
+            let controls = [
+                ("title", keyed("cell-editor-title")),
+                ("mode", keyed("cell-editor-mode-segmented")),
+                ("copy", button("Copy all")),
+                ("find label", keyed("cell-editor-find-label")),
+                ("find field", keyed("cell-editor-find-field")),
+                ("match count", keyed("cell-editor-find-match-count")),
+                ("previous", button("Previous")),
+                ("next", button("Next")),
+            ];
+            let field = keyed("cell-editor-find-field");
+            let input = keyed("cell-editor-find");
+            assert!(
+                input.rect[0] >= field.rect[0] - 0.5
+                    && input.rect[0] + input.rect[2] <= field.rect[0] + field.rect[2] + 0.5,
+                "find input escaped its field at {width}x{height}: {:?} in {:?}",
+                input.rect,
+                field.rect
+            );
+            let mut right = row.rect[0];
+            for (name, control) in controls {
+                assert!(
+                    control.rect[2] > 0.0,
+                    "{name} vanished at {width}x{height}: {:?}",
+                    control.rect
+                );
+                assert!(
+                    control.rect[0] >= right - 0.5,
+                    "{name} moved left of the previous control at {width}x{height}: {:?} after {right}",
+                    control.rect
+                );
+                right = control.rect[0] + control.rect[2];
+                assert!(
+                    right <= row.rect[0] + row.rect[2] + 0.5,
+                    "{name} overflows the toolbar at {width}x{height}: {:?} vs {:?}",
+                    control.rect,
+                    row.rect
+                );
+            }
         }
     }
 

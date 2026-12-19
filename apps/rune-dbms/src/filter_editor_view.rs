@@ -7,17 +7,19 @@ use super::filter_editor::{
 use crate::theme;
 use my_dbms_ffi::TableColumnRecord;
 use rune::{
-    col, el, row, spacer, text, Cx, El, Key, KeyEvent, LoopSpec, ScrollSpec, TextStyle, Tx,
+    col, el, icon, row, spacer, text, Cx, El, Key, KeyEvent, LoopSpec, ScrollSpec, TextStyle, Tx,
 };
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Keybind, Kit,
-    Select, SelectAppearance, TextInput,
+    popover::anchored, scrim, scroll_bar, Button, ButtonVariant, Checkbox, ControlSize, IconButton,
+    IconButtonVariant, Keybind, Kit, Placement, Select, SelectAppearance, TextInput,
 };
 
-/// The column select never gets narrower than this, nor than its longest option.
+/// The column picker never gets narrower than this, nor than its longest option.
 const COLUMN_SELECT_MIN_WIDTH: f32 = 150.0;
-/// Field inset, gap, chevron cell and trailing padding around the selected label.
+/// Option inset, gap, indicator and popup padding around a column name, plus slack.
 const COLUMN_SELECT_CHROME: f32 = 54.0;
+/// The picker list's tallest: its 4-point padding, six 30-point rows and most of a seventh.
+const COLUMN_LIST_MAX_HEIGHT: f32 = 4.0 + 6.0 * 30.0 + 22.0;
 /// Floor for a filter value field so long IDs and JSON snippets stay readable.
 const FILTER_VALUE_MIN_WIDTH: f32 = 320.0;
 
@@ -42,7 +44,6 @@ pub fn apply_filter_draft<H: FilterEditorHost>(h: &mut H) {
             .all(|row| row.operator.requires_value() && row.displayed_value().trim().is_empty());
     if every_enabled_value_cleared {
         h.filter_editor_mut().mark_applied(Vec::new());
-        h.set_filter_editor_expanded(false);
         h.filter_editor_effect(FilterEditorEffect::Apply(Vec::new()));
         return;
     }
@@ -53,7 +54,6 @@ pub fn apply_filter_draft<H: FilterEditorHost>(h: &mut H) {
     match prepared {
         Ok(filters) => {
             h.filter_editor_mut().mark_applied(filters.clone());
-            h.set_filter_editor_expanded(false);
             h.filter_editor_effect(FilterEditorEffect::Apply(filters));
         }
         Err(error) => {
@@ -101,6 +101,132 @@ fn focus_value_field(row: &mut super::filter_editor::FilterRow) {
     edit.focus = edit.text.len();
 }
 
+fn close_column_picker<H: FilterEditorHost>(h: &mut H, id: u64) {
+    if let Some(r) = h.filter_editor_mut().row_mut(id) {
+        r.column_open = false;
+    }
+    h.filter_column_select_open_changed(false);
+}
+
+fn choose_column<H: FilterEditorHost>(h: &mut H, id: u64, value: &str) {
+    let cols = h.filter_columns().to_vec();
+    h.filter_editor_mut()
+        .set_column(id, value.to_owned(), &cols);
+    h.filter_column_changed(value);
+    if let Some(r) = h.filter_editor_mut().row_mut(id) {
+        r.column_open = false;
+        r.column_typed.clear();
+        if r.operator.requires_value() {
+            focus_value_field(r);
+        }
+    }
+    h.filter_column_select_open_changed(false);
+}
+
+/// The column picker's wide popup: each column at its natural width inside a
+/// sideways viewport capped to the window, so a very long name scrolls rather
+/// than truncating. It is modal and anchored to the trigger, so arrows, Enter,
+/// Escape and focus return behave as they did inside the Select's own listbox.
+fn column_picker_popup<H: FilterEditorHost>(
+    id: u64,
+    columns: &[TableColumnRecord],
+    current: &str,
+    list_width: f32,
+    max_width: f32,
+    kit: &Kit,
+    overlays: &mut Vec<El>,
+) {
+    let anchor = format!("filter-column-{id}-trigger");
+    overlays.push(scrim(
+        format!("filter-column-{id}-scrim"),
+        move |h: &mut H| close_column_picker(h, id),
+    ));
+    let mut items = col().key("rows").padding(4.0).items_stretch();
+    for (index, column) in columns.iter().enumerate() {
+        let name = column.name.clone();
+        let selected = current == name.as_str();
+        let chosen = name.clone();
+        items = items.child(
+            row()
+                .key(format!("option{index}"))
+                .role("option")
+                .focusable(true)
+                .focus_selected(selected)
+                .label(name.clone())
+                .position_in_set(index + 1, columns.len())
+                .h(28.0)
+                .pl(12.0)
+                .pr(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(4.0)
+                .mt(if index == 0 { 0.0 } else { 2.0 })
+                .focus_highlight(kit.c.hover)
+                .on_press(move |h: &mut H| choose_column(h, id, &chosen))
+                .child(
+                    text(name)
+                        .key("label")
+                        .font(kit.ty.ui_compact)
+                        .color(kit.c.text_base)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate()
+                        .a11y_hidden(),
+                )
+                .child(
+                    el().key("indicator")
+                        .size(16.0, 16.0)
+                        .center()
+                        .a11y_hidden()
+                        .child(
+                            icon(kit.glyph.check_small, 14.0)
+                                .color(kit.c.icon_base)
+                                .opacity(if selected { 1.0 } else { 0.0 }),
+                        ),
+                ),
+        );
+    }
+    let mut content = col()
+        .key(format!("filter-column-{id}-content"))
+        .label("Column")
+        .focus_return(anchor.clone())
+        .w(max_width)
+        .radius(6.0)
+        .fill(kit.c.layer_01)
+        .child(
+            col()
+                .key("listbox")
+                .role("listbox")
+                .label("Column")
+                .focus_group()
+                .max_h(COLUMN_LIST_MAX_HEIGHT)
+                .min_h(0.0)
+                .shrink()
+                .child(
+                    scroll_bar(
+                        kit,
+                        &format!("filter-column-{id}-scroll-area"),
+                        "scroll",
+                        col()
+                            .key("scroll")
+                            .w_full()
+                            .shrink()
+                            .min_h(0.0)
+                            .scroll_xy()
+                            .child(items.w(list_width)),
+                    )
+                    .w_full()
+                    .shrink()
+                    .min_h(0.0),
+                ),
+        );
+    for shadow in kit.shadow_layers(&kit.elevation.floating) {
+        content = content.box_shadow(shadow);
+    }
+    let content = content.modal(true, move |h: &mut H| close_column_picker(h, id));
+    overlays.push(anchored(kit, content, &anchor, Placement::BottomEnd, 2.0));
+}
+
 fn open_operator<H: FilterEditorHost>(h: &mut H, id: u64, tx: &Tx) -> bool {
     let Some(row) = h
         .filter_editor_mut()
@@ -129,7 +255,7 @@ fn value_shortcut<H: FilterEditorHost>(
 ) -> bool {
     let mods = event.mods;
     if event.key == Key::Escape && mods == Default::default() {
-        h.set_filter_editor_expanded(false);
+        // Escape releases the field; the editor itself stays mounted.
         tx.blur();
         return true;
     }
@@ -139,7 +265,6 @@ fn value_shortcut<H: FilterEditorHost>(
     // inside the field, exactly as Command-R applies the draft there.
     if event.key == Key::Backspace && mods.cmd && !mods.shift && !mods.alt && !mods.ctrl {
         clear_applied_filters(h);
-        h.set_filter_editor_expanded(false);
         return true;
     }
     if operator_focus_chord(event) {
@@ -315,9 +440,6 @@ pub fn view<H: FilterEditorHost>(
     }
     let m = host.filter_editor();
     let columns = host.filter_columns();
-    let popup_max_width = cx
-        .layout_size("filter-header-scroll")
-        .map_or(250.0, |size| size[0]);
     let c = &kit.c;
     // Keep the compact checkbox legible on the filter surface without changing
     // the shared theme or other uses of the control.
@@ -402,17 +524,18 @@ pub fn view<H: FilterEditorHost>(
         .child(header);
     let columns_names = columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>();
     let column_width = column_select_width(&columns, kit.ty.ui_compact);
+    let popup_max_width = cx
+        .layout_size("filter-header-scroll")
+        .map_or(250.0, |size| size[0]);
     for row_state in &m.rows {
         let id = row_state.id;
         let first_row = m.rows.first().is_some_and(|r| r.id == id);
         let current_column = (!row_state.column.is_empty()).then_some(row_state.column.as_str());
+        let columns_for_column_keys = columns.clone();
         let column_select = Select::new(format!("filter-column-{id}"), &columns_names)
             .label("Column")
             .placeholder("Column")
-            .appearance(SelectAppearance::Field)
-            .width(column_width)
-            .popup_width(column_width)
-            .popup_max_width(popup_max_width)
+            .appearance(SelectAppearance::Inline)
             .current(current_column)
             .open(row_state.column_open)
             .on_toggle(move |h: &mut H| {
@@ -426,45 +549,100 @@ pub fn view<H: FilterEditorHost>(
                     .unwrap_or(false);
                 h.filter_column_select_open_changed(open);
             })
-            .on_close(move |h: &mut H| {
-                if let Some(r) = h.filter_editor_mut().row_mut(id) {
-                    r.column_open = false;
-                }
-                h.filter_column_select_open_changed(false);
-            })
-            .on_choose(move |h: &mut H, value: &str, _| {
-                let cols = h.filter_columns().to_vec();
-                h.filter_editor_mut()
-                    .set_column(id, value.to_owned(), &cols);
-                h.filter_column_changed(value);
-                if let Some(r) = h.filter_editor_mut().row_mut(id) {
-                    r.column_open = false;
-                    if r.operator.requires_value() {
-                        focus_value_field(r);
-                    }
-                }
-                h.filter_column_select_open_changed(false);
-            })
-            .build(kit, overlays)
+            .trigger(kit)
             .on_key(move |h: &mut H, event, tx| {
-                if event.key != Key::Enter || event.mods != Default::default() {
+                if h.filter_editor()
+                    .rows
+                    .iter()
+                    .find(|r| r.id == id)
+                    .is_some_and(|r| r.column_open)
+                {
                     return false;
                 }
-                if !tx.key_repeat() {
-                    if let Some(row) = h.filter_editor_mut().row_mut(id) {
-                        row.column_open = true;
+                if operator_focus_chord(event) {
+                    let needs_value = h
+                        .filter_editor()
+                        .rows
+                        .iter()
+                        .find(|r| r.id == id)
+                        .is_some_and(|r| r.operator.requires_value());
+                    if !tx.key_repeat() {
+                        let forward = KeyEvent {
+                            key: Key::Tab,
+                            mods: Default::default(),
+                        };
+                        tx.send_key(forward.clone());
+                        if needs_value {
+                            tx.send_key(forward);
+                        }
                     }
-                    h.filter_column_select_open_changed(true);
+                    return true;
                 }
-                true
+                if event.mods != Default::default() {
+                    return false;
+                }
+                match &event.key {
+                    Key::Down => {
+                        h.filter_editor_mut()
+                            .cycle_column(id, true, &columns_for_column_keys)
+                    }
+                    Key::Up => {
+                        h.filter_editor_mut()
+                            .cycle_column(id, false, &columns_for_column_keys)
+                    }
+                    Key::Text(typed) => {
+                        h.filter_editor_mut()
+                            .type_column(id, typed, &columns_for_column_keys);
+                        true
+                    }
+                    Key::Backspace => {
+                        h.filter_editor_mut().backspace_column_typeahead(id);
+                        true
+                    }
+                    Key::Escape => {
+                        if let Some(r) = h.filter_editor_mut().row_mut(id) {
+                            r.column_typed.clear();
+                        }
+                        false
+                    }
+                    Key::Enter => {
+                        if !tx.key_repeat() {
+                            if let Some(row) = h.filter_editor_mut().row_mut(id) {
+                                row.column_open = true;
+                            }
+                            h.filter_column_select_open_changed(true);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
             });
+        let column_select = row()
+            .key(format!("filter-column-{id}-field"))
+            .center_y()
+            .radius(kit.radius.sm)
+            .fill(kit.c.layer_02)
+            .hover(kit.c.hover)
+            .focus_within_ring(1.0, -1.0, kit.c.border_focus)
+            .child(column_select);
+        if row_state.column_open {
+            column_picker_popup::<H>(
+                id,
+                &columns,
+                &row_state.column,
+                column_width,
+                column_width.min(popup_max_width).max(160.0),
+                kit,
+                overlays,
+            );
+        }
         let operators = available_operators(columns.iter().find(|c| c.name == row_state.column));
         let op_labels = operators.iter().map(|op| op.label()).collect::<Vec<_>>();
+        let columns_for_operator_keys = columns.clone();
         let operator_select = Select::new(format!("filter-operator-{id}"), &op_labels)
             .label("Operator")
             .placeholder("Operator")
-            .appearance(SelectAppearance::Field)
-            .width(155.0)
+            .appearance(SelectAppearance::Inline)
             .current(Some(row_state.operator.label()))
             .open(row_state.operator_open)
             .disabled(row_state.column.is_empty())
@@ -484,20 +662,74 @@ pub fn view<H: FilterEditorHost>(
                 }
                 if let Some(r) = h.filter_editor_mut().row_mut(id) {
                     r.operator_open = false;
+                    r.operator_typed.clear();
                 }
             })
             .build(kit, overlays)
-            .help("Change operator · ⌥↓ from the value field")
+            .help("Change operator · type to match, ↑↓ to cycle")
             // Return opens the focused picker and makes it a regular Tab stop.
             .on_key(move |h: &mut H, event, tx| {
-                if tx.key_repeat() && operator_focus_chord(event) {
-                    return true;
-                }
-                if event.key != Key::Enter || event.mods != Default::default() {
+                if h.filter_editor()
+                    .rows
+                    .iter()
+                    .find(|r| r.id == id)
+                    .is_some_and(|r| r.operator_open)
+                {
                     return false;
                 }
-                open_operator(h, id, tx)
+                if operator_focus_chord(event) {
+                    if !tx.key_repeat() {
+                        tx.send_key(KeyEvent {
+                            key: Key::Tab,
+                            mods: rune::Mods {
+                                shift: true,
+                                ..Default::default()
+                            },
+                        });
+                    }
+                    return true;
+                }
+                if event.mods != Default::default() {
+                    return false;
+                }
+                match &event.key {
+                    Key::Down => {
+                        h.filter_editor_mut()
+                            .cycle_operator(id, true, &columns_for_operator_keys)
+                    }
+                    Key::Up => {
+                        h.filter_editor_mut()
+                            .cycle_operator(id, false, &columns_for_operator_keys)
+                    }
+                    Key::Text(typed) => {
+                        h.filter_editor_mut()
+                            .type_operator(id, typed, &columns_for_operator_keys);
+                        true
+                    }
+                    Key::Backspace => {
+                        h.filter_editor_mut().backspace_operator_typeahead(id);
+                        true
+                    }
+                    Key::Escape => {
+                        if let Some(r) = h.filter_editor_mut().row_mut(id) {
+                            r.operator_typed.clear();
+                        }
+                        false
+                    }
+                    Key::Enter => open_operator(h, id, tx),
+                    _ => false,
+                }
             });
+        // The fields read as pickers, not as two more text inputs: a filled box
+        // with the chevron beside the value, sized to its content.
+        let operator_select = row()
+            .key(format!("filter-operator-{id}-field"))
+            .center_y()
+            .radius(kit.radius.sm)
+            .fill(kit.c.layer_02)
+            .hover(kit.c.hover)
+            .focus_within_ring(1.0, -1.0, kit.c.border_focus)
+            .child(operator_select);
 
         let column_select = if first_row {
             rune::el().key("filter-column-trigger").child(column_select)
@@ -882,7 +1114,7 @@ mod runtime_tests {
     }
 
     #[test]
-    fn collapsed_bar_expands_applies_and_collapses_again() {
+    fn collapsed_bar_expands_and_stays_open_after_apply() {
         let mut host = synthetic_host();
         host.expanded = false;
         host.model.rows.truncate(1);
@@ -903,13 +1135,12 @@ mod runtime_tests {
         assert!(has(&rt, "filter-editor-apply"));
 
         click(&mut rt, "filter-editor-apply");
-        assert!(!rt.state.expanded, "Apply collapses the editor");
         assert!(
-            matches!(rt.state.effects.last(), Some(FilterEditorEffect::Apply(v)) if v.len() == 1)
+            rt.state.expanded,
+            "Apply keeps the editor mounted instead of collapsing it"
         );
         assert!(
-            has(&rt, "filter-chip-0"),
-            "the applied filter becomes a chip in the collapsed bar"
+            matches!(rt.state.effects.last(), Some(FilterEditorEffect::Apply(v)) if v.len() == 1)
         );
     }
 
@@ -981,8 +1212,7 @@ mod runtime_tests {
         assert_eq!(apply_label(&rt).as_deref(), Some("Apply (1)"));
         click(&mut rt, "filter-editor-apply");
         assert_eq!(rt.state.effects.len(), 1);
-        assert!(!rt.state.expanded);
-        click(&mut rt, "filter-add");
+        assert!(rt.state.expanded, "Apply keeps the editor mounted");
         assert_eq!(
             apply_label(&rt).as_deref(),
             Some("Apply"),
@@ -997,7 +1227,7 @@ mod runtime_tests {
     }
 
     #[test]
-    fn column_select_fits_the_longest_column_name() {
+    fn column_select_shows_the_longest_column_name_uncut() {
         let mut host = synthetic_host();
         host.columns.push(TableColumnRecord {
             name: "internal_recruiter_placement_owner_email".into(),
@@ -1007,6 +1237,16 @@ mod runtime_tests {
             is_auto_increment: false,
         });
         let id = host.model.rows[0].id;
+        let long_name = "internal_recruiter_placement_owner_email".to_owned();
+        host.columns.push(TableColumnRecord {
+            name: long_name.clone(),
+            data_type: "varchar(255)".into(),
+            nullable: true,
+            column_key: String::new(),
+            is_auto_increment: false,
+        });
+        let columns = host.columns.clone();
+        host.model.set_column(id, long_name, &columns);
         let mut rt = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let kit = crate::settings_view::appearance::kit_with_accent(
@@ -1019,52 +1259,53 @@ mod runtime_tests {
             .iter()
             .map(|c| rune::text::measure(&c.name, &[], kit.ty.ui_compact, None).0)
             .fold(0.0, f32::max);
-        let trigger = rt
+        let value = rt
             .elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some(format!("filter-column-{id}-trigger").as_str()))
-            .expect("column select")
-            .rect;
+            .find(|e| {
+                e.key.as_deref() == Some("value")
+                    && e.path.contains(&format!("filter-column-{id}-trigger"))
+            })
+            .expect("column select label");
         assert!(
-            trigger[2] >= widest + COLUMN_SELECT_CHROME,
-            "column select {trigger:?} cuts off a {widest} point name"
+            value.rect[2] >= widest - 0.5,
+            "the widest column name is cut: {} < {widest}",
+            value.rect[2]
         );
     }
 
     #[test]
-    fn filter_rows_share_one_column_select_width() {
+    fn each_filter_row_sizes_its_column_picker_to_its_own_label() {
         let host = synthetic_host();
-        let ids = host.model.rows.iter().map(|r| r.id).collect::<Vec<_>>();
-        assert!(ids.len() >= 2, "fixture needs multiple rows");
+        let targets = host
+            .model
+            .rows
+            .iter()
+            .map(|r| (r.id, r.column.clone()))
+            .collect::<Vec<_>>();
+        assert!(targets.len() >= 2, "fixture needs multiple rows");
         let mut rt = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let kit = crate::settings_view::appearance::kit_with_accent(
             &rune_theme_opencode::kit(true),
             None,
         );
-        let expected = column_select_width(&rt.state.columns, kit.ty.ui_compact);
-        let widths = ids
-            .iter()
-            .map(|id| {
-                rt.elements()
-                    .into_iter()
-                    .find(|e| {
-                        e.key.as_deref() == Some(format!("filter-column-{id}-trigger").as_str())
-                    })
-                    .expect("column select trigger")
-                    .rect[2]
-            })
-            .collect::<Vec<_>>();
-        for width in &widths {
+        for (id, column) in targets {
+            let expected = rune::text::measure(&column, &[], kit.ty.ui_compact, None).0;
+            let value = rt
+                .elements()
+                .into_iter()
+                .find(|e| {
+                    e.key.as_deref() == Some("value")
+                        && e.path.contains(&format!("filter-column-{id}-trigger"))
+                })
+                .unwrap_or_else(|| panic!("column select for row {id}"));
             assert!(
-                *width >= expected - 0.5,
-                "column select {width} narrower than computed {expected}"
+                value.rect[2] >= expected - 0.5,
+                "row {id} cuts {column:?}: {} < {expected}",
+                value.rect[2]
             );
         }
-        assert!(
-            widths.iter().all(|w| (w - widths[0]).abs() < 0.5),
-            "all filter rows share the hoisted column width: {widths:?}"
-        );
     }
 
     #[test]
@@ -1278,6 +1519,70 @@ mod runtime_tests {
     }
 
     #[test]
+    fn pickers_match_typed_prefixes_and_cycle_with_arrows() {
+        let mut host = synthetic_host();
+        host.expanded = true;
+        let id = host.model.rows[1].id;
+        let mut rt = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let value = format!("filter-value-{id}");
+        let operator = format!("filter-operator-{id}-trigger");
+        let column = format!("filter-column-{id}-trigger");
+        let focused_in = |rt: &Runtime<Host>, key: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| e.focused && e.path.split('/').any(|part| part == key))
+        };
+        let backwards = rune::Mods {
+            shift: true,
+            ..Default::default()
+        };
+        let press = |rt: &mut Runtime<Host>, key, mods| {
+            rt.key(KeyEvent { key, mods });
+            rt.frame(1.0 / 60.0);
+        };
+        let type_text = |rt: &mut Runtime<Host>, text: &str| {
+            for ch in text.chars() {
+                rt.key(KeyEvent {
+                    key: Key::Text(ch.to_string()),
+                    mods: Default::default(),
+                });
+                rt.frame(0.0);
+            }
+        };
+
+        click(&mut rt, &value);
+        press(&mut rt, Key::Tab, backwards);
+        assert!(focused_in(&rt, &operator));
+        type_text(&mut rt, "sta");
+        assert_eq!(rt.state.model.rows[1].operator, FilterOperator::StartsWith);
+        assert_eq!(rt.state.model.rows[1].operator_typed, "sta");
+
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert_ne!(rt.state.model.rows[1].operator, FilterOperator::StartsWith);
+        assert!(
+            rt.state.model.rows[1].operator_typed.is_empty(),
+            "an arrow starts a fresh type-ahead"
+        );
+
+        press(&mut rt, Key::Tab, backwards);
+        assert!(focused_in(&rt, &column));
+        type_text(&mut rt, "c");
+        assert_eq!(rt.state.model.rows[1].column, "created_at");
+        rt.key(KeyEvent {
+            key: Key::Up,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert_ne!(rt.state.model.rows[1].column, "created_at");
+        assert!(rt.state.model.rows[1].column_typed.is_empty());
+    }
+
+    #[test]
     fn runtime_second_value_operator_and_apply_keep_draft_apart_from_keystrokes() {
         let mut host = Host::default();
         host.columns = vec![TableColumnRecord {
@@ -1300,34 +1605,36 @@ mod runtime_tests {
         let mut rt = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
         rt.frame(0.0);
         click(&mut rt, &format!("filter-operator-{id}-trigger"));
-        let mut option = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.text.as_deref() == Some("Between"))
-            .unwrap_or_else(|| {
-                panic!(
-                    "Between option; operator={:?}; elements={:?}",
-                    rt.state.model.rows[0].operator,
-                    rt.elements()
-                        .iter()
-                        .map(|e| (&e.key, &e.text))
-                        .collect::<Vec<_>>()
-                )
-            })
-            .rect;
-        for _ in 0..3 {
-            rt.wheel(320.0, 160.0, -100.0);
-            rt.frame(0.1);
-            option = rt
-                .elements()
+        let rect = |rt: &Runtime<Host>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key}"))
+                .rect
+        };
+        let between = |rt: &Runtime<Host>| {
+            rt.elements()
                 .into_iter()
                 .find(|e| e.text.as_deref() == Some("Between"))
-                .expect("Between stays in popup")
-                .rect;
-            if option[1] + option[3] < 275.0 {
+                .map(|e| e.rect)
+        };
+        let popup_key = format!("filter-operator-{id}-content");
+        let mut option = between(&rt).expect("Between option");
+        for _ in 0..12 {
+            let popup = rect(&rt, &popup_key);
+            if option[1] >= popup[1] && option[1] + option[3] <= popup[1] + popup[3] {
                 break;
             }
+            let dy = if option[1] < popup[1] { 30.0 } else { -30.0 };
+            rt.wheel(popup[0] + popup[2] / 2.0, popup[1] + popup[3] / 2.0, dy);
+            rt.frame(0.1);
+            option = between(&rt).expect("Between stays in popup");
         }
+        let popup = rect(&rt, &popup_key);
+        assert!(
+            option[1] >= popup[1] && option[1] + option[3] <= popup[1] + popup[3],
+            "Between is reachable inside the popup: {option:?} / {popup:?}"
+        );
         let p = (option[0] + option[2] / 2.0, option[1] + option[3] / 2.0);
         rt.pointer_down(p.0, p.1);
         rt.pointer_up(p.0, p.1);
@@ -1543,9 +1850,7 @@ mod runtime_tests {
         assert!(
             matches!(rt.state.effects.last(), Some(FilterEditorEffect::Apply(v)) if v.len() == 1)
         );
-        // Apply now collapses the editor; the bar's + Filter reopens it.
-        click(&mut rt, "filter-add");
-        rt.frame(0.1);
+        // Apply keeps the editor mounted, so the remove control stays reachable.
         let remove_key = format!("filter-remove-{id}");
         let r = rect(&rt, &remove_key);
         let center = r[0] + r[2] / 2.0;

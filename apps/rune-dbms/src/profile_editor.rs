@@ -8,7 +8,7 @@ use my_dbms_ffi::{
     ConnectionProfileInput, ConnectionProfileRecord, ProfileAccessMode as FfiAccessMode,
     ProfileEngine as FfiEngine, ProfileTlsMode as FfiTlsMode,
 };
-use rune::{col, el, row, spacer, text, El, Key, ScrollSpec, TextEdit, Tx};
+use rune::{col, el, row, spacer, text, Color, El, Key, ScrollSpec, TextEdit, Tx};
 use rune_kit::{
     Button, ButtonVariant, Field, Kit, RadioGroup, RadioItem, Select, SelectAppearance, TextInput,
     Tooltip,
@@ -850,7 +850,9 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
         .variant(ButtonVariant::Contrast)
         .disabled(!enabled || save_blocked.is_some())
         .on_press_tx(|s: &mut S, tx| dispatch(s, ProfileEditorAction::Save, tx))
-        .build(kit);
+        .build(kit)
+        // Contrast's sheen has no kit colour hook; transparent stops leave the fill flat.
+        .gradient(Color::TRANSPARENT, Color::TRANSPARENT);
     // A disabled Save says why: the tooltip names the first missing field.
     let save_button = Tooltip::new("profile-save-tooltip")
         .trigger(save_button.on_hover_change(|s: &mut S, inside, _| {

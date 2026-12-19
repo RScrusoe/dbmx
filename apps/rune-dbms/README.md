@@ -138,11 +138,10 @@ apps/rune-dbms/target/debug/rune-dbms --scene fixture-sql \
 ```
 
 The Rune crates are compiled from the ignored checkout at
-`../../../../rune`, pinned here to
-`f73f72cdc563534e4f7de9f5a79bed007ac42384`. `vendor/*/Cargo.toml` files are
-local manifest shims whose library paths point into that checkout; they are not
-a full vendoring of Rune's source or dependency manifests. Optional Mermaid and
-test-only reference renderer manifests are resolution stubs and are not linked.
+`../../../../rune`, pinned here to upstream
+`cca5df6fafb4721d96fe105f126ebfd2ec351bb6` with no local patches.
+`vendor/*/Cargo.toml` files are local manifest shims whose library paths point
+into that checkout (see `vendor/README.md`).
 
 ## Next implementation slices
 

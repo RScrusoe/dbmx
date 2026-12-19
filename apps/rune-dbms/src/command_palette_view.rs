@@ -382,7 +382,7 @@ fn result_row<H: CommandPaletteHost>(
         .pr(14.0)
         .radius(6.0)
         .fill(if chosen {
-            kit.selection().alpha(0.28)
+            crate::theme::selection(kit).alpha(0.28)
         } else {
             rune::Color::TRANSPARENT
         })

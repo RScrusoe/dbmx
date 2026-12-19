@@ -311,6 +311,8 @@ pub fn kit_with_accent(base: &Kit, stored_color: Option<&str>) -> Kit {
     kit.c.bg_icon_button_contrast = solid;
     kit.c.submit_fg = Color::WHITE;
     kit.c.submit_icon = Color::WHITE;
+    // Submit's sheen is a highlight stop over the fill; a transparent stop leaves it flat.
+    kit.c.submit_highlight = Color::TRANSPARENT;
     kit.c.text_accent = accent;
     kit.c.icon_accent = accent;
     kit.c.border_focus = accent;

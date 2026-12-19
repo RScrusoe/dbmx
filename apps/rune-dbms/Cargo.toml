@@ -9,6 +9,8 @@ workspace = true
 
 [workspace]
 resolver = "2"
+# Rune shims are dependencies, not members: members resolve with every feature on (e.g. Linux D-Bus).
+exclude = ["vendor"]
 
 [workspace.package]
 edition = "2024"
@@ -41,5 +43,21 @@ objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std"
 objc2-foundation = { version = "0.2.2", default-features = false, features = ["std", "NSArray", "NSString"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFPreferences", "CFPropertyList", "CFString"] }
 
+# Rune's own vendored fixes to published crates (rune/Cargo.toml `[patch.crates-io]`); upstream asks
+# every app that builds Rune to repeat them because a dependency's `[patch]` doesn't propagate.
+[patch.crates-io]
+wgpu-hal = { path = "../../rune/vendor/wgpu-hal" }
+winit = { path = "../../rune/vendor/winit" }
+parley_engine = { path = "../../rune/vendor/parley_engine" }
+accesskit_windows = { path = "../../rune/vendor/accesskit_windows" }
+accesskit_macos = { path = "../../rune/vendor/accesskit_macos" }
+
 [dev-dependencies]
 png = "0.18"
+
+# On macOS, dev builds with debuginfo keep every codegen-unit .o file in target/debug/deps, and
+# incremental rebuilds orphan the old ones (this grew target/ to ~35 GB). Without debuginfo
+# rustc deletes them after linking; panics still show symbolised backtraces, just no line numbers.
+# Flip to `debug = "line-tables-only"` locally for an lldb session, then `cargo clean`.
+[profile.dev]
+debug = false

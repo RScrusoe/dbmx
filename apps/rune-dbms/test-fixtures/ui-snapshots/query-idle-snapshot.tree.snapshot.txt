@@ -106,11 +106,8 @@ route-sql|button|Query|true|false
 sidebar-divider|group||true|false
 sidebar-list|list|Tables|true|false
 sidebar-scroll|group||true|false
-sql-current-line-hidden|group||false|false
 sql-editor|textbox||true|false
 sql-editor-scroll|group||true|false
-sql-line-gutter|group||false|false
-sql-line-number-0|text||true|false
 sql-results|group||true|false
 sql-results-splitter|group||true|false
 sql-workspace|group||true|false

@@ -60,6 +60,7 @@ mod local_page_sort;
 mod navigation_host;
 mod overview;
 mod palette_highlight;
+mod popup_guard;
 mod profile_actions_host;
 mod profile_editor;
 mod profile_form;
@@ -109,6 +110,7 @@ use my_dbms_ffi::{
 };
 #[cfg(debug_assertions)]
 use my_dbms_ffi::{ColumnChunk, ColumnKind, ProfileEngine, ProfileTlsMode, TableColumnRecord};
+use popup_guard::GuardedModal;
 use rune::{
     col, el, icon, row, spacer, text, App, AppSpec, Cursor, Cx, Drag, El, FileDialogOptions, Phase,
     TextEdit, TextStyle, Titlebar, Transition, Tx,
@@ -2796,7 +2798,9 @@ fn choose_table(s: &mut State, name: String, refresh: bool) {
         };
         s.filter_editor
             .restore(&[], &s.browse.filters, &s.browse.filter_draft);
-        s.filter_editor_expanded = false;
+        // The filter editor is part of the table surface: a fresh visit always
+        // shows it, never a collapsed "+ Filter" bar.
+        s.filter_editor_expanded = true;
         s.filter_value.replace_text(
             s.browse
                 .filters
@@ -2839,7 +2843,7 @@ fn choose_table(s: &mut State, name: String, refresh: bool) {
                     }
                     state.pending_sort_preference = None;
                     if let Ok(preference) = result {
-                        apply_saved_browse_sort(&mut state.browse, preference);
+                        apply_saved_browse_preference(&mut state.browse, preference);
                     }
                     request_table_page(state, load.refresh, None);
                 });
@@ -2850,21 +2854,30 @@ fn choose_table(s: &mut State, name: String, refresh: bool) {
     request_table_page(s, refresh, None);
 }
 
-/// Apply only a saved database sort to a fresh browse session. An in-memory
-/// sort wins, and a saved record without a sort leaves the default fallback in
-/// place. Local sort is never carried by the durable record.
-fn apply_saved_browse_sort(
+/// Apply a durable browse preference to a fresh session. An in-memory sort or
+/// filter always wins over the saved record, and a saved record without one
+/// leaves the default fallback in place. Local sort is never carried by the
+/// durable record.
+fn apply_saved_browse_preference(
     browse: &mut browse::BrowseState,
     preference: Option<TableBrowsePreferenceRecord>,
 ) -> bool {
-    if browse.sort.is_some() {
-        return false;
-    }
-    let Some(sort) = preference.and_then(|preference| preference.sort) else {
+    let Some(preference) = preference else {
         return false;
     };
-    browse.sort = Some(sort);
-    true
+    let mut changed = false;
+    if browse.sort.is_none() {
+        if let Some(sort) = preference.sort {
+            browse.sort = Some(sort);
+            changed = true;
+        }
+    }
+    if browse.filters.is_empty() && browse.filter_draft.is_empty() && !preference.filters.is_empty()
+    {
+        browse.filters = preference.filters;
+        changed = true;
+    }
+    changed
 }
 
 /// A durable sort load only lands for the table and tab that started it.
@@ -2890,13 +2903,15 @@ fn bump_browse_preference_revision(state: &mut State, key: (String, String, Stri
     next
 }
 
-/// Guards the sort-only read-modify-write. Any context/sort change, revision
-/// bump, or preference change between the two reads aborts the save.
-fn sort_save_still_current(
+/// Guards the preference read-modify-write. Any context, filter or sort
+/// change, revision bump, or preference change between the two reads aborts
+/// the save.
+fn browse_save_still_current(
     state: &State,
     profile: &str,
     database: &str,
     table: &str,
+    filters: &[TableFilterInput],
     sort: &Option<TableSortInput>,
     revision: u64,
     existing: &Option<TableBrowsePreferenceRecord>,
@@ -2905,6 +2920,7 @@ fn sort_save_still_current(
     state.profile.as_deref() == Some(profile)
         && state.database.as_deref() == Some(database)
         && state.table.as_deref() == Some(table)
+        && state.browse.filters.as_slice() == filters
         && state.browse.sort == *sort
         && browse_preference_revision(
             state,
@@ -2913,10 +2929,9 @@ fn sort_save_still_current(
         && rechecked == existing
 }
 
-/// Persist only the database sort. Existing saved filters are read first and
-/// written back unchanged, so filter state never enters or leaves this path.
-/// A stale save is dropped when the context, revision or sort has moved on.
-fn persist_database_sort(s: &State, sort: Option<TableSortInput>) {
+/// Persist this table's applied filters and database sort as one snapshot.
+/// A stale save is dropped when the context, revision, sort or filters moved on.
+pub(crate) fn persist_browse_preference(s: &State) {
     let (Some(profile), Some(database), Some(table)) =
         (s.profile.clone(), s.database.clone(), s.table.clone())
     else {
@@ -2928,6 +2943,8 @@ fn persist_database_sort(s: &State, sort: Option<TableSortInput>) {
     let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
         return;
     };
+    let filters = s.browse.filters.clone();
+    let sort = s.browse.sort.clone();
     let key = (profile.clone(), database.clone(), table.clone());
     let revision = browse_preference_revision(s, &key);
     let tab_id = tabs_host::active_session_id(s);
@@ -2942,15 +2959,13 @@ fn persist_database_sort(s: &State, sort: Option<TableSortInput>) {
             .flatten();
         handle.update(move |state, _| {
             if tabs_host::active_session_id(state) != tab_id
-                || !sort_save_still_current(
-                    state, &profile, &database, &table, &sort, revision, &existing, &rechecked,
+                || !browse_save_still_current(
+                    state, &profile, &database, &table, &filters, &sort, revision, &existing,
+                    &rechecked,
                 )
             {
                 return;
             }
-            let filters = existing
-                .map(|preference| preference.filters)
-                .unwrap_or_default();
             bump_browse_preference_revision(state, key.clone());
             let engine = state.engine.clone();
             std::thread::spawn(move || {
@@ -3264,7 +3279,8 @@ fn clear_filter_editor(s: &mut State) {
     s.browse.filter_draft = s.filter_editor.draft_rows();
     s.filter_value.replace_text("");
     s.filter_column = None;
-    s.filter_editor_expanded = false;
+    // Clearing keeps the editor on screen with its reseeded default row.
+    s.filter_editor_expanded = true;
     s.browse.offset = 0;
     if s.table.is_some() {
         request_filter_page(s);
@@ -3576,7 +3592,7 @@ fn request_table_sort(s: &mut State, column: &str, direction: SortDir, _tx: &mut
         },
     });
     s.browse.offset = 0;
-    persist_database_sort(s, s.browse.sort.clone());
+    persist_browse_preference(s);
     request_table_page(s, false, s.browse.sort.clone());
 }
 
@@ -3653,7 +3669,7 @@ fn clear_table_sort(s: &mut State) {
         s.browse.secondary_sorts.clear();
         s.browse.offset = 0;
         clear_local_sort(s);
-        persist_database_sort(s, None);
+        persist_browse_preference(s);
         request_table_page(s, false, None);
     }
 }
@@ -5465,20 +5481,22 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .child(status_view)
                 .child(query::query_view::result_sql_view(s, &k).mb(2.0))
                 .child(
-                    grid::build_with_header_menu_layer(
-                        s,
-                        &k,
-                        query_grid_sort,
-                        None,
-                        Some(query::query_view::inspect_query_row::<State>),
-                        None,
-                        Some(cell_menu_host::dispatch),
-                        Some(query_header_menu_sort),
-                        Some(query_header_timestamp_options),
-                        Some(query_header_timestamp_action),
-                        Some(overlays),
+                    grid::horizontal_scroll(
+                        "query-grid",
+                        grid::build_with_header_menu_layer(
+                            s,
+                            &k,
+                            query_grid_sort,
+                            None,
+                            Some(query::query_view::inspect_query_row::<State>),
+                            None,
+                            Some(cell_menu_host::dispatch),
+                            Some(query_header_menu_sort),
+                            Some(query_header_timestamp_options),
+                            Some(query_header_timestamp_action),
+                            Some(overlays),
+                        ),
                     )
-                    .key("query-grid")
                     .grow(1.0)
                     .min_w(0.0)
                     .min_h(0.0),
@@ -5555,7 +5573,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                         Button::new("Export selected…")
                             .variant(ButtonVariant::Neutral)
                             .disabled(selected_count == 0)
-                            .on_press(|state: &mut State| {
+                            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                                popup_guard::opened(tx);
                                 state.export_open = true;
                                 state.export_all_rows = false;
                                 state.export_include_headers = true;
@@ -5570,7 +5589,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                             .variant(ButtonVariant::Neutral)
                             .disabled(s.query_grid.row_count() == 0)
                             .help("Export every row in the current query result")
-                            .on_press(|state: &mut State| {
+                            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                                popup_guard::opened(tx);
                                 state.export_open = true;
                                 state.export_all_rows = true;
                                 state.export_include_headers = true;
@@ -5939,20 +5959,22 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .build(&k)
             .key("toggle-scratchpad");
         let show_empty_state = s.grid.row_count() == 0 && !s.loading && s.error.is_none();
-        let browse_grid = grid::build_with_header_menu_layer(
-            s,
-            &k,
-            request_table_sort,
-            Some(select_grid_row),
-            Some(inspect_grid_row),
-            Some(open_grid_cell),
-            Some(cell_menu_host::dispatch),
-            Some(header_menu_sort),
-            Some(header_timestamp_options),
-            Some(header_timestamp_action),
-            Some(overlays),
+        let browse_grid = grid::horizontal_scroll(
+            "browse-grid",
+            grid::build_with_header_menu_layer(
+                s,
+                &k,
+                request_table_sort,
+                Some(select_grid_row),
+                Some(inspect_grid_row),
+                Some(open_grid_cell),
+                Some(cell_menu_host::dispatch),
+                Some(header_menu_sort),
+                Some(header_timestamp_options),
+                Some(header_timestamp_action),
+                Some(overlays),
+            ),
         )
-        .key("browse-grid")
         .min_w(0.0)
         .min_h(0.0);
         if let Some(error) = s.retained_data_error.as_deref() {
@@ -6668,7 +6690,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                         } else {
                             "browse-actions-trigger"
                         })
-                        .modal(true, |state: &mut State| state.export_open = false),
+                        .guarded_modal(true, |state: &mut State| state.export_open = false),
                 ),
         );
     }
@@ -7392,7 +7414,8 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                                     .font(kit.ty.small.mono())
                                     .color(kit.c.text_muted),
                             )
-                            .child(rune_kit::Keybind::new(&["↑", "↓"]).build(kit)),
+                            .child(inspector_walk_button(kit, -1, "↑", "Previous row"))
+                            .child(inspector_walk_button(kit, 1, "↓", "Next row")),
                     ),
             )
             .child(copy_row)
@@ -7446,10 +7469,11 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
     panel = panel.child(filter_row);
     panel = panel.child(el().h(1.0).w_full().fill(kit.c.border_muted));
 
-    // The viewport's key carries the row and filter, so changing either starts at the top
-    // instead of keeping an offset from the row before.
+    // The viewport's key carries only the filter, so walking rows keeps the
+    // current scroll level: a value you are monitoring stays where it was.
+    // Changing the filter starts at the top instead.
     let mut fields = col()
-        .key(format!("row-inspector-fields-scroll-{row_index}-{needle}"))
+        .key(format!("row-inspector-fields-scroll-{needle}"))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -7564,7 +7588,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                 .wrap()
                 .wrap_anywhere()
                 .selectable(true)
-                .selection_color(kit.selection());
+                .selection_color(theme::selection(kit));
             col()
                 .key(format!("row-inspector-json-view-{column}"))
                 .w_full()
@@ -7610,7 +7634,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                         .wrap_anywhere()
                         .grow(1.0)
                         .selectable(true)
-                        .selection_color(kit.selection()),
+                        .selection_color(theme::selection(kit)),
                 ),
             };
             col()
@@ -7632,7 +7656,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                 .font(kit.ty.text_small_medium)
                 .color(kit.c.text_muted)
                 .selectable(true)
-                .selection_color(kit.selection()),
+                .selection_color(theme::selection(kit)),
         );
         if let Some(chip) = pk_chip {
             header_row = header_row.child(chip);
@@ -7659,7 +7683,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                             .font(kit.ty.mono)
                             .color(kit.c.text_muted)
                             .selectable(true)
-                            .selection_color(kit.selection()),
+                            .selection_color(theme::selection(kit)),
                     ),
             );
         }
@@ -7738,6 +7762,46 @@ fn walk_inspector_row(s: &mut State, delta: isize) {
         return;
     };
     s.grid.table_state_mut().select(identity);
+}
+
+/// Keycap-styled walk control beside the row number. It mirrors the arrow-key
+/// shortcut and stays clickable, so the hint is also the button.
+fn inspector_walk_button(kit: &rune_kit::Kit, delta: isize, glyph: &str, label: &str) -> El {
+    row()
+        .key(if delta < 0 {
+            "row-inspector-walk-previous"
+        } else {
+            "row-inspector-walk-next"
+        })
+        .min_w(14.0)
+        .h(14.0)
+        .px(4.0)
+        .center()
+        .radius(2.0)
+        .fill(kit.c.layer_03)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .focusable(true)
+        .label(label)
+        .help(label)
+        .on_key(
+            move |state: &mut State, event: &rune::KeyEvent, _: &mut Tx| {
+                if event.key == rune::Key::Enter {
+                    walk_inspector_row(state, delta);
+                    return true;
+                }
+                false
+            },
+        )
+        .on_press(move |state: &mut State| walk_inspector_row(state, delta))
+        .child(
+            text(glyph)
+                .font(TextStyle {
+                    line_height: 11.0,
+                    ..kit.ty.small_medium
+                })
+                .color(kit.c.text_muted),
+        )
 }
 
 fn open_grid_cell(s: &mut State, row: usize, column: usize, _tx: &mut Tx) {
@@ -7926,6 +7990,8 @@ fn main() {
     if !rune::tooling::is_headless() {
         start(app.handle(), 1, 0);
     }
+    // Orderly exit so the shutdown flush below and view-state Drop saves still run.
+    rune::orderly_exit();
     app.run();
     flush_on_shutdown();
 }
@@ -8837,7 +8903,7 @@ mod tests {
             assert!(filter[1] >= heading[1] + heading[3]);
             assert!(grid[1] >= filter[1] + filter[3]);
             for key in [
-                "browse-grid",
+                "browse-grid-hscroll",
                 "browse-find-toggle",
                 "browse-grid-find",
                 "browse-actions-trigger",
@@ -9823,7 +9889,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing {key} at {width}x{height}"))
                     .rect
             };
-            let grid = rect("browse-grid");
+            let grid = rect("browse-grid-hscroll");
             let panel = rect("row-inspector");
             let fields = rect("row-inspector-fields");
             let footer = rect("browse-status-footer");
@@ -10406,7 +10472,7 @@ mod tests {
     }
 
     #[test]
-    fn mounted_row_inspector_scrolls_from_a_value_and_resets_on_row_or_filter_change() {
+    fn mounted_row_inspector_scrolls_and_keeps_the_level_across_rows() {
         fn inspector_fixture() -> State {
             let mut state = State::default();
             fixture_grid_scene(&mut state);
@@ -10438,19 +10504,6 @@ mod tests {
                 })
                 .rect
         };
-        let value_rect = |runtime: &Runtime<State>| {
-            runtime
-                .elements()
-                .into_iter()
-                .find(|element| {
-                    matches!(
-                        element.key.as_deref(),
-                        Some("row-inspector-json-text-4" | "row-inspector-value-text-4")
-                    )
-                })
-                .expect("payload value mounted")
-                .rect
-        };
         let settle = |runtime: &mut Runtime<State>| {
             for n in 1..12 {
                 runtime.frame(n as f64 / 60.0);
@@ -10459,14 +10512,12 @@ mod tests {
         runtime.frame(0.0);
         let fields = rect(&runtime, "row-inspector-fields");
         let first_top = rect(&runtime, "row-inspector-field-0")[1];
-        let value = value_rect(&runtime);
 
-        // The wheel over the value's own small viewport reaches the panel once that fills.
-        runtime.wheel(value[0] + 4.0, value[1] + 4.0, -100_000.0);
+        runtime.wheel(fields[0] + 4.0, fields[1] + 4.0, -100_000.0);
         settle(&mut runtime);
         assert!(
             rect(&runtime, "row-inspector-field-0")[1] < first_top - 50.0,
-            "the panel must scroll when the wheel is over a value"
+            "the panel must scroll under the wheel"
         );
         let last = rect(&runtime, "row-inspector-field-4");
         assert!(
@@ -10481,14 +10532,12 @@ mod tests {
             payload.rendered_value = None;
         });
         runtime.frame(0.5);
-        assert_eq!(
-            rect(&runtime, "row-inspector-field-0")[1],
-            fields[1],
-            "another row starts at the top"
+        assert!(
+            rect(&runtime, "row-inspector-field-0")[1] < first_top - 50.0,
+            "another row keeps the panel's scroll level"
         );
 
-        let value = value_rect(&runtime);
-        runtime.wheel(value[0] + 4.0, value[1] + 4.0, -100_000.0);
+        runtime.wheel(fields[0] + 4.0, fields[1] + 4.0, -100_000.0);
         settle(&mut runtime);
         assert!(rect(&runtime, "row-inspector-field-0")[1] < first_top - 50.0);
         runtime.update(|state, _| state.inspector_filter = TextEdit::new("payload".to_owned()));
@@ -10727,7 +10776,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing {key} at {size:?}"))
                     .rect
             };
-            let grid = rect("browse-grid");
+            let grid = rect("browse-grid-hscroll");
             let panel = rect("row-inspector");
             let footer = rect("browse-status-footer");
             assert!(
@@ -15834,7 +15883,12 @@ mod tests {
                 "tenant".into(),
                 "events".into(),
                 TableBrowsePreferenceRecord {
-                    filters: Vec::new(),
+                    filters: vec![TableFilterInput {
+                        column: "event".into(),
+                        operator: TableFilterOperator::Contains,
+                        value: Some("invoice".into()),
+                        second_value: None,
+                    }],
                     sort: Some(sort.clone()),
                 },
             )
@@ -15849,8 +15903,18 @@ mod tests {
             column: "note".into(),
             direction: TableSortDirection::Ascending,
         });
-        assert!(apply_saved_browse_sort(&mut fresh, Some(saved)));
+        assert!(apply_saved_browse_preference(&mut fresh, Some(saved)));
         assert_eq!(fresh.sort, Some(sort.clone()));
+        assert_eq!(
+            fresh.filters,
+            vec![TableFilterInput {
+                column: "event".into(),
+                operator: TableFilterOperator::Contains,
+                value: Some("invoice".into()),
+                second_value: None,
+            }],
+            "reopening a table restores its saved filters"
+        );
         assert!(
             fresh.secondary_sorts.is_empty(),
             "the durable preference cannot restore in-memory secondary sorts"
@@ -15882,7 +15946,7 @@ mod tests {
             column: "id".into(),
             direction: TableSortDirection::Ascending,
         });
-        assert!(!apply_saved_browse_sort(
+        assert!(!apply_saved_browse_preference(
             &mut with_memory_sort,
             Some(TableBrowsePreferenceRecord {
                 filters: Vec::new(),
@@ -15898,12 +15962,12 @@ mod tests {
             "in-memory per-tab sort wins over the durable default"
         );
         let mut unsaved = browse::BrowseState::default();
-        assert!(!apply_saved_browse_sort(&mut unsaved, None));
+        assert!(!apply_saved_browse_preference(&mut unsaved, None));
         assert!(unsaved.sort.is_none());
     }
 
     #[test]
-    fn sort_save_guard_aborts_on_preference_or_revision_change() {
+    fn browse_save_guard_aborts_on_preference_or_revision_change() {
         let mut state = State::default();
         state.profile = Some("p".into());
         state.database = Some("d".into());
@@ -15925,7 +15989,17 @@ mod tests {
             sort: None,
         });
         let check = |state: &State| {
-            sort_save_still_current(state, "p", "d", "t", &sort, revision, &existing, &existing)
+            browse_save_still_current(
+                state,
+                "p",
+                "d",
+                "t",
+                &[],
+                &sort,
+                revision,
+                &existing,
+                &existing,
+            )
         };
         assert!(check(&state), "an unchanged preference is safe to write");
 
@@ -15934,8 +16008,34 @@ mod tests {
             sort: None,
         });
         assert!(
-            !sort_save_still_current(&state, "p", "d", "t", &sort, revision, &existing, &rechecked),
+            !browse_save_still_current(
+                &state,
+                "p",
+                "d",
+                "t",
+                &[],
+                &sort,
+                revision,
+                &existing,
+                &rechecked
+            ),
             "a preference changed between reads aborts the sort write"
+        );
+
+        let mut filter_moved = State::default();
+        filter_moved.profile = Some("p".into());
+        filter_moved.database = Some("d".into());
+        filter_moved.table = Some("t".into());
+        filter_moved.browse.sort = sort.clone();
+        filter_moved.browse.filters = vec![TableFilterInput {
+            column: "id".into(),
+            operator: TableFilterOperator::Equal,
+            value: Some("5".into()),
+            second_value: None,
+        }];
+        assert!(
+            !check(&filter_moved),
+            "a filter change aborts the snapshot write"
         );
 
         bump_browse_preference_revision(&mut state, key);
@@ -17301,16 +17401,25 @@ mod tests {
             &mut runtime,
             &format!("filter-operator-{between_id}-trigger"),
         );
-        for _ in 0..8 {
+        let popup_key = format!("filter-operator-{between_id}-content");
+        for _ in 0..12 {
+            let popup = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(popup_key.as_str()))
+                .expect("operator popup")
+                .rect;
             let option = runtime
                 .elements()
                 .into_iter()
                 .find(|element| element.key.as_deref() == Some("option8"))
-                .expect("Between is in the integer operator list");
-            if option.rect[1] + option.rect[3] <= 436.0 {
+                .expect("Between is in the integer operator list")
+                .rect;
+            if option[1] >= popup[1] && option[1] + option[3] <= popup[1] + popup[3] {
                 break;
             }
-            runtime.wheel(600.0, 330.0, -100.0);
+            let dy = if option[1] < popup[1] { 30.0 } else { -30.0 };
+            runtime.wheel(popup[0] + popup[2] / 2.0, popup[1] + popup[3] / 2.0, dy);
             runtime.frame(1.0 / 60.0);
         }
         click_element(&mut runtime, "option8");
@@ -17372,8 +17481,7 @@ mod tests {
             Some("invoice.created")
         );
 
-        // Apply collapsed the editor; reopen it for the clear and draft steps.
-        click_element(&mut runtime, "filter-add");
+        // The editor stays mounted after Apply, so Clear is immediately available.
         click_element(&mut runtime, "filter-editor-clear");
         assert!(runtime.state.browse.filters.is_empty());
         assert_eq!(runtime.state.browse.offset, 0);
@@ -18178,10 +18286,17 @@ mod tests {
         let end = rows[1].rect[1] + rows[1].rect[3] / 2.0;
         runtime.pointer_move(x, y);
         runtime.pointer_down(x, y);
-        runtime.pointer_move(x, end);
+        runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
+        runtime.physical_input(rune::PhysicalInput::Modifiers(rune::Mods {
+            shift: true,
+            ..Default::default()
+        }));
+        runtime.pointer_move(x, end);
+        runtime.pointer_down(x, end);
         runtime.pointer_up(x, end);
         runtime.frame(1.0 / 60.0);
+        runtime.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::default()));
         assert_eq!(runtime.state.grid.selected_row_indices().len(), 2);
 
         let elements = runtime.elements();
@@ -18902,7 +19017,7 @@ mod escape_routing_runtime_tests {
     }
 
     #[test]
-    fn escape_from_filter_editor_collapses_without_keeping_focus() {
+    fn escape_from_filter_editor_releases_focus_and_keeps_the_editor() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
         state.filter_editor_expanded = true;
@@ -18910,13 +19025,12 @@ mod escape_routing_runtime_tests {
         let id = runtime.state.filter_editor.rows[0].id;
         click(&mut runtime, &format!("filter-value-{id}"));
 
-        // Rune has no focus request; the collapsed row's old path is reused by
-        // the chip bar, so `focus_return` cannot restore the grid here. This
-        // test pins the current (unchanged) outcome so a future Rune hook
-        // shows up as an intentional change.
         press_escape(&mut runtime);
 
-        assert!(!runtime.state.filter_editor_expanded);
+        assert!(
+            runtime.state.filter_editor_expanded,
+            "the filter editor stays mounted; Escape only releases the field"
+        );
         let focused: Vec<String> = runtime
             .elements()
             .into_iter()
@@ -18966,6 +19080,71 @@ mod escape_routing_runtime_tests {
             press_key(&mut runtime, Key::Down);
         }
         assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 11);
+    }
+
+    #[test]
+    fn mounted_inspector_walk_buttons_move_the_same_way_as_the_arrows() {
+        let mut state = State::default();
+        fixture_inspector_scene(&mut state);
+        let mut runtime = mounted(state);
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 2);
+
+        click(&mut runtime, "row-inspector-walk-next");
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 3);
+        assert_eq!(runtime.state.grid.selected_row_indices(), [3]);
+
+        click(&mut runtime, "row-inspector-walk-previous");
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 2);
+        assert_eq!(runtime.state.grid.selected_row_indices(), [2]);
+    }
+
+    #[test]
+    fn mounted_inspector_walk_keeps_one_scroll_viewport_for_every_row() {
+        let mut state = State::default();
+        fixture_inspector_scene(&mut state);
+        let mut runtime = mounted(state);
+        let scroll_key = |runtime: &Runtime<State>| {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    element
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("row-inspector-fields-scroll-"))
+                })
+                .and_then(|element| element.key)
+                .expect("inspector field viewport")
+        };
+        let initial = scroll_key(&runtime);
+        for step in [Key::Down, Key::Down, Key::Up] {
+            press_key(&mut runtime, step);
+            assert_eq!(
+                scroll_key(&runtime),
+                initial,
+                "an arrow walk must reuse the same scroll viewport"
+            );
+        }
+        click(&mut runtime, "row-inspector-walk-next");
+        assert_eq!(
+            scroll_key(&runtime),
+            initial,
+            "the next-row button keeps the scroll viewport"
+        );
+        click(&mut runtime, "row-inspector-walk-previous");
+        assert_eq!(
+            scroll_key(&runtime),
+            initial,
+            "the previous-row button keeps the scroll viewport"
+        );
+
+        runtime.update(|state, _| state.inspector_filter = TextEdit::new("payload".to_owned()));
+        runtime.frame(0.5);
+        assert_ne!(
+            scroll_key(&runtime),
+            initial,
+            "a filter change starts a fresh viewport at the top"
+        );
     }
 
     #[test]
@@ -19509,10 +19688,17 @@ mod query_results_footer_tests {
             let end = rows[1].rect[1] + rows[1].rect[3] / 2.0;
             rt.pointer_move(x, y);
             rt.pointer_down(x, y);
-            rt.pointer_move(x, end);
+            rt.pointer_up(x, y);
             rt.frame(1.0 / 60.0);
+            rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods {
+                shift: true,
+                ..Default::default()
+            }));
+            rt.pointer_move(x, end);
+            rt.pointer_down(x, end);
             rt.pointer_up(x, end);
             rt.frame(1.0 / 60.0);
+            rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::default()));
             assert_eq!(rt.state.query_grid.selected_row_indices().len(), 2);
             let elements = rt.elements();
             let footer = elements
@@ -22030,7 +22216,7 @@ mod frontend_coverage_tests {
         reload_database_catalog(&mut state);
         choose_table(&mut state, "events".into(), false);
         assert_eq!(state.table.as_deref(), Some("events"));
-        persist_database_sort(&mut state, None);
+        persist_browse_preference(&state);
         schedule_local_sort(&mut state, "email", SortDir::Ascending);
         schedule_query_local_sort(&mut state, "email", SortDir::Descending);
         let load = browse::SortPreferenceLoad {

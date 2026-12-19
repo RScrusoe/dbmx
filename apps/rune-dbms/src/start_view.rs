@@ -1,11 +1,13 @@
 //! Faithful port of Swift's Connections / Quick Connect startup composition.
+use crate::popup_guard::GuardedModal;
 use crate::*;
 
 /// The connection name keeps a readable line in the breadcrumb while leaving
 /// room for the access-mode badge and the database controls at 900 px.
 const BREADCRUMB_CONNECTION_WIDTH: f32 = 80.0;
 
-fn open_database_chooser(s: &mut State) {
+fn open_database_chooser(s: &mut State, tx: &mut rune::Tx) {
+    crate::popup_guard::opened(tx);
     s.database_select_open = true;
     s.database_search.focused = true;
     s.database_chooser_highlight = s.database.clone();
@@ -92,7 +94,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .variant(ButtonVariant::Ghost)
                 .disabled(chooser_disabled)
                 .help("Change database")
-                .on_press(open_database_chooser)
+                .on_press_tx(open_database_chooser)
                 .label_with(move |font, ink| {
                     row()
                         .center_y()
@@ -242,6 +244,11 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn database_recent_names(s: &State) -> Vec<String> {
+    // Recently used entries are a browsing aid only. Once a query is typed the
+    // ranked matches own the list, so the recent section disappears.
+    if !s.database_search.text.trim().is_empty() {
+        return Vec::new();
+    }
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     s.recent_databases
         .iter()
@@ -544,7 +551,7 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
     panel = panel
         .child(rows)
         .on_key(database_chooser_key)
-        .modal(true, |s: &mut State| {
+        .guarded_modal(true, |s: &mut State| {
             s.database_select_open = false;
             s.database_chooser_highlight = None;
         })
@@ -1496,6 +1503,44 @@ mod table_sidebar_tests {
     }
 
     #[test]
+    fn outside_press_dismisses_chooser_unless_it_completes_the_opening_double_click() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let trigger = rect_for(&rt, "database-select-trigger");
+        let (x, y) = (trigger[0] + trigger[2] / 2.0, trigger[1] + trigger[3] / 2.0);
+        let press = |rt: &mut Runtime<State>| {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+
+        press(&mut rt);
+        rt.frame(1.0 / 60.0);
+        rt.frame(0.6);
+        assert!(rt.state.database_select_open);
+        press(&mut rt);
+        rt.frame(0.2);
+        assert!(
+            !rt.state.database_select_open,
+            "a press after the double click window dismisses"
+        );
+
+        rt.frame(1.0);
+        press(&mut rt);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0);
+        assert!(rt.state.database_select_open);
+        rt.pointer_down(5.0, 795.0);
+        rt.pointer_up(5.0, 795.0);
+        rt.frame(0.2);
+        assert!(
+            !rt.state.database_select_open,
+            "a single outside click dismisses"
+        );
+    }
+
+    #[test]
     fn database_chooser_search_and_keyboard_selection_work() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
@@ -1533,6 +1578,23 @@ mod table_sidebar_tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.database.as_deref(), Some("fixture_archive"));
         assert!(!rt.state.database_select_open);
+    }
+
+    #[test]
+    fn typing_hides_recent_databases_and_keeps_ranked_matches() {
+        let mut state = State::default();
+        state.databases = vec![
+            "north_multitenant".into(),
+            "north_multitenant_resume".into(),
+            "north_archived".into(),
+        ];
+        state.recent_databases = vec!["north_archived".into()];
+        state.database_search.text = "mult".into();
+        assert_eq!(
+            database_chooser_names(&state),
+            ["north_multitenant", "north_multitenant_resume"],
+            "the recent section yields to ranked matches while typing"
+        );
     }
 
     #[test]

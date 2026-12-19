@@ -72,6 +72,9 @@ case "$mode" in
 </plist>
 PLIST
         chmod 755 "$app_executable"
+        # The copied executable keeps its linker signature, sealed over the old
+        # bundle resources; re-sign so launchd accepts the rewritten Info.plist.
+        codesign --force --sign - "$app_bundle" >/dev/null
         open -n "$app_bundle"
         ;;
     *)

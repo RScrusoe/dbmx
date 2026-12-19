@@ -175,6 +175,10 @@ pub struct FilterRow {
     pub second_value_draft: Option<String>,
     pub column_open: bool,
     pub operator_open: bool,
+    /// Type-ahead buffers for the closed column and operator pickers. They
+    /// accumulate printable keys until an arrow, a choice or Escape resets them.
+    pub column_typed: String,
+    pub operator_typed: String,
 }
 
 /// Small, cloneable draft payload retained with the bounded per-table UI
@@ -209,6 +213,8 @@ impl FilterRow {
             second_value_draft: None,
             column_open: false,
             operator_open: false,
+            column_typed: String::new(),
+            operator_typed: String::new(),
         }
     }
     pub fn displayed_value(&self) -> &str {
@@ -529,6 +535,112 @@ impl FilterEditorModel {
         }
         self.validation = None;
     }
+
+    /// Cycle the row's column through the catalog, wrapping at either end.
+    /// Clears any type-ahead so the next typed key starts a fresh match.
+    pub fn cycle_column(&mut self, id: u64, forward: bool, columns: &[TableColumnRecord]) -> bool {
+        if columns.is_empty() {
+            return false;
+        }
+        let Some(row) = self.rows.iter_mut().find(|row| row.id == id) else {
+            return false;
+        };
+        row.column_typed.clear();
+        let current = columns
+            .iter()
+            .position(|column| column.name == row.column)
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % columns.len()
+        } else {
+            (current + columns.len() - 1) % columns.len()
+        };
+        let name = columns[next].name.clone();
+        self.set_column(id, name, columns);
+        true
+    }
+
+    /// Extend the column type-ahead with one typed character and select the
+    /// first catalog name that starts with the accumulated prefix.
+    pub fn type_column(&mut self, id: u64, typed: &str, columns: &[TableColumnRecord]) -> bool {
+        let Some(row) = self.rows.iter_mut().find(|row| row.id == id) else {
+            return false;
+        };
+        row.column_typed.push_str(typed);
+        let prefix = row.column_typed.to_lowercase();
+        let Some(name) = columns
+            .iter()
+            .find(|column| column.name.to_lowercase().starts_with(&prefix))
+            .map(|column| column.name.clone())
+        else {
+            return false;
+        };
+        self.set_column(id, name, columns);
+        true
+    }
+
+    /// Pop one character from the column type-ahead. The chosen column stays.
+    pub fn backspace_column_typeahead(&mut self, id: u64) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+            row.column_typed.pop();
+        }
+    }
+
+    /// Cycle the row's operator through the ones this column supports.
+    pub fn cycle_operator(
+        &mut self,
+        id: u64,
+        forward: bool,
+        columns: &[TableColumnRecord],
+    ) -> bool {
+        let Some(row) = self.rows.iter_mut().find(|row| row.id == id) else {
+            return false;
+        };
+        row.operator_typed.clear();
+        let column = row.column.clone();
+        let operators = available_operators(columns.iter().find(|c| c.name == column));
+        if operators.is_empty() {
+            return false;
+        }
+        let current = operators
+            .iter()
+            .position(|operator| *operator == row.operator)
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % operators.len()
+        } else {
+            (current + operators.len() - 1) % operators.len()
+        };
+        self.set_operator(id, operators[next]);
+        true
+    }
+
+    /// Extend the operator type-ahead and select the first supported operator
+    /// whose label starts with the accumulated prefix.
+    pub fn type_operator(&mut self, id: u64, typed: &str, columns: &[TableColumnRecord]) -> bool {
+        let Some(row) = self.rows.iter_mut().find(|row| row.id == id) else {
+            return false;
+        };
+        row.operator_typed.push_str(typed);
+        let prefix = row.operator_typed.to_lowercase();
+        let column = row.column.clone();
+        let Some(operator) = available_operators(columns.iter().find(|c| c.name == column))
+            .into_iter()
+            .find(|operator| operator.label().to_lowercase().starts_with(&prefix))
+        else {
+            return false;
+        };
+        self.set_operator(id, operator);
+        true
+    }
+
+    /// Pop one character from the operator type-ahead. The chosen operator stays.
+    pub fn backspace_operator_typeahead(&mut self, id: u64) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+            row.operator_typed.pop();
+        }
+    }
+
     pub fn edit_value(&mut self, id: u64, second: bool, value: String) {
         self.selected_row = Some(id);
         if let Some(r) = self.row_mut(id) {
@@ -1310,5 +1422,47 @@ mod tests {
             "caret is clamped back inside the truncated buffer"
         );
         assert_eq!(row.value_edit.focus, row.value_edit.text.len());
+    }
+
+    #[test]
+    fn picker_typeahead_selects_prefix_matches_and_cycles_in_order() {
+        let cols = vec![
+            col("id", "int", false, "PRI"),
+            col("email", "varchar(255)", true, ""),
+            col("created_at", "datetime", false, ""),
+        ];
+        let mut m = FilterEditorModel::default();
+        m.rows.push(FilterRow::new(
+            "email".into(),
+            FilterOperator::Contains,
+            true,
+            String::new(),
+            String::new(),
+        ));
+        let id = m.rows[0].id;
+
+        assert!(m.type_operator(id, "s", &cols));
+        assert_eq!(m.rows[0].operator, FilterOperator::StartsWith);
+        assert!(m.type_operator(id, "t", &cols));
+        assert_eq!(
+            m.rows[0].operator,
+            FilterOperator::StartsWith,
+            "a longer prefix keeps the match"
+        );
+        assert!(m.type_operator(id, "a", &cols));
+        assert_eq!(m.rows[0].operator_typed, "sta");
+
+        assert!(m.cycle_operator(id, true, &cols));
+        assert_eq!(m.rows[0].operator, FilterOperator::DoesNotStartWith);
+        assert!(m.rows[0].operator_typed.is_empty());
+
+        assert!(m.type_column(id, "c", &cols));
+        assert_eq!(m.rows[0].column, "created_at");
+        m.backspace_column_typeahead(id);
+        assert!(m.rows[0].column_typed.is_empty());
+        assert!(m.cycle_column(id, false, &cols));
+        assert_eq!(m.rows[0].column, "email", "cycling wraps backwards");
+        assert!(m.cycle_column(id, true, &cols));
+        assert_eq!(m.rows[0].column, "created_at");
     }
 }

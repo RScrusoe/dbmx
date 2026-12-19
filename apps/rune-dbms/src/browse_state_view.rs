@@ -96,7 +96,7 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
                         .color(k.c.text_base)
                         .wrap()
                         .selectable(true)
-                        .selection_color(k.selection())
+                        .selection_color(crate::theme::selection(k))
                         .key("browse-page-error"),
                 ),
         );

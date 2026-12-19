@@ -464,10 +464,10 @@ fn e2e_filter_validation_error_and_retry() {
     assert!(runtime.state.filter_editor.validation.is_none());
     assert_eq!(runtime.state.status, filter_host::FILTER_APPLIED_STATUS);
     assert!(
-        !active_key(&runtime, "filter-editor-apply"),
-        "a successful apply collapses the editor"
+        active_key(&runtime, "filter-editor-apply"),
+        "a successful apply keeps the editor mounted"
     );
-    assert!(active_key(&runtime, "filter-add"));
+    assert!(!active_key(&runtime, "filter-add"));
     assert!(active_key(&runtime, "browse-grid"));
     assert!(
         runtime.state.grid.row_count() > 0,

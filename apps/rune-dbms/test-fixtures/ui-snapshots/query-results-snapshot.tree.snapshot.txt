@@ -53,7 +53,6 @@ browse-table-heading|heading||true|false
 chevron|icon||true|false
 chevron|icon||true|false
 connection-edit|button|Edit connection|true|false
-content|group||true|false
 context-tab-body-rune-tab-1|group||true|false
 context-tab-close-rune-tab-1|button|Close fixture_events|true|false
 context-tab-color-cap-rune-tab-1|group||true|false
@@ -69,7 +68,6 @@ explain-plan-empty|group||false|false
 fixture_events|listitem|fixture_events|true|false
 grid-cell-0-0|text||true|false
 header|row||true|false
-horizontal|group||true|false
 icon|icon||true|false
 icon|icon||true|false
 icon|icon||true|false
@@ -113,6 +111,7 @@ query-find-toggle|button|Find in results|true|false
 query-format|button|Format|true|false
 query-goto-line|textbox||true|false
 query-grid|grid|Database table rows|true|false
+query-grid-hscroll|none||true|false
 query-history-open|button|History|true|false
 query-previous-run-hint-hidden|group||false|false
 query-result-sql-hidden|group||false|false
@@ -135,11 +134,8 @@ rule|group||true|false
 sidebar-divider|group||true|false
 sidebar-list|list|Tables|true|false
 sidebar-scroll|group||true|false
-sql-current-line-hidden|group||false|false
 sql-editor|textbox||true|false
 sql-editor-scroll|group||true|false
-sql-line-gutter|group||false|false
-sql-line-number-0|text||true|false
 sql-results|group||true|false
 sql-results-splitter|group||true|false
 sql-workspace|group||true|false

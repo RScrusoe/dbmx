@@ -14,6 +14,9 @@ pub const MAX_VISIBLE_TABS: usize = 8;
 const TAB_MIN_WIDTH: f32 = 84.0;
 const TAB_MAX_WIDTH: f32 = 176.0;
 const TAB_HEIGHT: f32 = 30.0;
+/// Leading colour stub an inactive connection-coloured tab keeps; the active
+/// tab's indicator spans the whole tab instead.
+const TAB_INDICATOR_STUB_WIDTH: f32 = 14.0;
 
 /// Critically damped spring shared by the G10 panel reveal and the G11 shared-element
 /// morphs. 160 ms, zero bounce: no scale overshoot, inside the 200 ms guardrail.
@@ -207,12 +210,12 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
             .grow(1.0)
             .shrink()
             .radius(kit.radius.sm)
-            // The active tab is one step lighter than the strip so it reads as
-            // the open surface; colour is carried only by the top indicator.
+            // Every tab is a box on the strip, and the open tab carries the
+            // connection's accent wash so it is unmistakably the active one.
             .fill(if active {
-                kit.c.layer_02
+                tab_accent.wash
             } else {
-                rune::Color::TRANSPARENT
+                kit.c.layer_02
             })
             .hover(kit.c.hover)
             .cursor(Cursor::Pointer)
@@ -275,17 +278,21 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
         if drop_target_id.as_deref() == Some(item.id.as_str()) {
             tab = tab.border(1.5, accent.color);
         }
-        // One colour indicator per tab: a 2 px top line in the connection's
-        // colour, painted over the top edge without taking layout space.
-        tab = tab.child(
-            row()
-                .key(format!("context-tab-color-cap-{}", item.id))
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h(2.0)
-                .radius(1.0)
-                .fill(tab_accent.color),
-        );
+        // A 2 px top line in the connection's colour, painted over the top edge
+        // without taking layout space. Only the active tab spans the tab; an
+        // inactive connection-coloured tab keeps a short leading stub, and an
+        // untagged inactive tab carries no line at all.
+        let cap = row()
+            .key(format!("context-tab-color-cap-{}", item.id))
+            .absolute(0.0, 0.0)
+            .h(2.0)
+            .radius(1.0)
+            .fill(tab_accent.color);
+        if active {
+            tab = tab.child(cap.w_full());
+        } else if tag_color.is_some() {
+            tab = tab.child(cap.w(TAB_INDICATOR_STUB_WIDTH));
+        }
         let body = row()
             .key(format!("context-tab-body-{}", item.id))
             .h(TAB_HEIGHT)
@@ -1114,14 +1121,15 @@ mod tests {
     }
 
     #[test]
-    fn tabs_carry_exactly_one_top_indicator_and_no_underline() {
+    fn only_the_active_tab_spans_the_top_indicator() {
         use rune::{Env, Runtime};
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
             let host = Host {
                 items: vec![
                     TabPresentation::new("one", "Local · tenant › customers", true),
                     TabPresentation::new("two", "Local · tenant › orders", true),
-                    TabPresentation::new("three", "Local · tenant › invoices", true),
+                    TabPresentation::new("three", "Local · tenant › invoices", true)
+                        .with_color_token(Some("red".into())),
                 ],
                 active: "two".into(),
                 add_ok: true,
@@ -1130,23 +1138,49 @@ mod tests {
             let mut runtime = Runtime::new(host, runtime_view, size, Env::new(true, 1.0));
             runtime.frame(0.0);
             let elements = runtime.elements();
+            let rect = |key: &str| {
+                elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key}"))
+                    .rect
+            };
+            let cap = |id: &str| format!("context-tab-color-cap-{id}");
+
+            assert!(
+                !elements
+                    .iter()
+                    .any(|element| element.key.as_deref() == Some(cap("one").as_str())),
+                "an untagged inactive tab carries no indicator"
+            );
+
+            let active_tab = rect("context-tab-two");
+            let active_cap = rect(&cap("two"));
+            assert_eq!(active_cap[3], 2.0, "the indicator is a 2 pt line");
+            assert_eq!(active_cap[1], active_tab[1], "the indicator sits on top");
+            assert!(
+                (active_cap[2] - active_tab[2]).abs() <= 0.5,
+                "the active indicator spans the tab: {active_cap:?} vs {active_tab:?}"
+            );
+
+            let tagged_tab = rect("context-tab-three");
+            let tagged_cap = rect(&cap("three"));
+            assert_eq!(tagged_cap[3], 2.0, "the stub is a 2 pt line");
+            assert_eq!(tagged_cap[1], tagged_tab[1], "the stub sits on top");
+            assert_eq!(
+                tagged_cap[2], TAB_INDICATOR_STUB_WIDTH,
+                "an inactive tagged tab keeps a short stub"
+            );
+            assert_eq!(tagged_cap[0], tagged_tab[0], "the stub leads the tab");
+
             for id in ["one", "two", "three"] {
-                let cap = format!("context-tab-color-cap-{id}");
-                assert_eq!(
-                    elements
-                        .iter()
-                        .filter(|element| element.key.as_deref() == Some(cap.as_str()))
-                        .count(),
-                    1,
-                    "exactly one colour indicator on {id}"
-                );
                 assert!(
                     !elements.iter().any(|element| element
                         .key
                         .as_deref()
                         .is_some_and(|key| key.contains(&format!("-mark-{id}"))
                             || key.contains(&format!("-underline-{id}")))),
-                    "no underline or stub on {id}"
+                    "no underline or mark on {id}"
                 );
             }
             let fill = |id: &str| {
@@ -1158,22 +1192,72 @@ mod tests {
                     .unwrap()
                     .fill
             };
-            assert_eq!(fill("one").a, 0.0, "inactive tabs are transparent");
-            assert_eq!(fill("three").a, 0.0, "inactive tabs are transparent");
-            assert_ne!(fill("two"), fill("one"), "the active tab is lighter");
-            assert!(fill("two").a > 0.9, "the active fill is a solid surface");
+            assert!(
+                fill("one").a > 0.9 && fill("three").a > 0.9,
+                "inactive tabs are boxed surfaces"
+            );
+            assert_ne!(fill("two"), fill("one"), "the active tab is accented");
+            assert!(
+                fill("two").a > 0.0 && fill("two").a < fill("one").a,
+                "the active wash tints the tab over the strip"
+            );
             let center = |key: &str| {
-                let rect = elements
-                    .iter()
-                    .find(|element| element.key.as_deref() == Some(key))
-                    .unwrap()
-                    .rect;
+                let rect = rect(key);
                 rect[1] + rect[3] / 2.0
             };
             let add = center("add-context-tab");
             assert!((center("context-tab-body-two") - add).abs() <= 1.0);
             assert!((center("context-tab-close-two") - add).abs() <= 1.0);
         }
+    }
+
+    #[test]
+    fn the_active_tab_wears_its_connection_colour_wash() {
+        use rune::{Env, Runtime};
+        let host = Host {
+            items: vec![
+                TabPresentation::new("one", "Local · tenant › customers", true),
+                TabPresentation::new("two", "Local · tenant › orders", true)
+                    .with_color_token(Some("red".into())),
+            ],
+            active: "two".into(),
+            add_ok: true,
+            ..Host::default()
+        };
+        let mut runtime = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let fill = |id: &str| {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    element.key.as_deref() == Some(format!("context-tab-{id}").as_str())
+                })
+                .unwrap()
+                .fill
+        };
+        let red = crate::theme::color("#E5484D");
+        let active = fill("two");
+        assert_eq!(
+            (active.r, active.g, active.b),
+            (red.r, red.g, red.b),
+            "the active box carries the connection colour"
+        );
+        assert!(
+            active.a > 0.0 && active.a < 0.5,
+            "as a wash, not a solid slab: {active:?}"
+        );
+        let inactive = fill("one");
+        assert!(
+            (inactive.r - inactive.g).abs() < f32::EPSILON
+                && (inactive.g - inactive.b).abs() < f32::EPSILON,
+            "inactive tabs stay neutral: {inactive:?}"
+        );
+        assert!(
+            inactive.a > 0.9,
+            "inactive tabs are solid boxes: {inactive:?}"
+        );
+        assert_ne!(active, inactive);
     }
 
     #[test]

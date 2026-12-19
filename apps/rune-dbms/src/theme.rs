@@ -165,6 +165,13 @@ pub fn scrim(dark: bool) -> Color {
     color(if dark { ABYSS } else { ABYSS_LIGHT }).alpha(0.55)
 }
 
+/// The text selection highlight: the kit's accent at a stronger opacity than
+/// upstream's 0.3 default, so selected text stays readable on the grid and in
+/// the editors.
+pub fn selection(kit: &rune_kit::Kit) -> Color {
+    kit.alpha(kit.c.text_accent, 0.6)
+}
+
 pub fn dark() -> Brand {
     Brand {
         base: color(ABYSS),

@@ -46,8 +46,6 @@ use std::time::Duration;
 
 #[path = "sql_formatter.rs"]
 pub(crate) mod sql_formatter;
-#[path = "sql_gutter.rs"]
-mod sql_gutter;
 #[path = "sql_highlighter.rs"]
 mod sql_highlighter;
 
@@ -943,9 +941,6 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
         _ => None,
     };
 
-    let gutter = sql_gutter::view(cx, t.text_faint);
-    let current_line = sql_gutter::current_line_band(cx, kit.selection().alpha(0.09));
-
     let run_split = row().center_y().gap(2.0).child(run_current).child(run_menu);
     let explain_split = row().center_y().gap(2.0).child(explain).child(explain_menu);
     let export_split = row()
@@ -1024,8 +1019,6 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
                 .radius(9.0)
                 .fill(t.layer_01)
                 .border(1.0, t.border_muted)
-                // First child paints behind the text and line numbers.
-                .child(current_line)
                 .child(
                     col()
                         .key("sql-editor-scroll")
@@ -1033,7 +1026,6 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
                         .h_full()
                         .min_h(0.0)
                         .padding(12.0)
-                        .pl(54.0)
                         .scroll(ScrollSpec {
                             stick_bottom: false,
                         })
@@ -1046,7 +1038,7 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
                             .w_full()
                             .spans(sql_highlighter::spans(&model.editor.text, kit.dark))
                             .color(t.text_base)
-                            .caret(t.text_base, kit.selection())
+                            .caret(t.text_base, crate::theme::selection(kit))
                             .placeholder(
                                 "-- Write SQL. ⌘↵ runs the statement at the cursor",
                                 t.text_faint,
@@ -1063,7 +1055,6 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
                             }),
                         ),
                 )
-                .child(gutter)
                 .child(
                     if let Some(placement) =
                         completion_position.filter(|p| p.width > 0.0 && p.height > 0.0)
@@ -2972,10 +2963,10 @@ mod tests {
             Env::new(true, 2.0),
         );
         rt.frame(0.0);
-        rt.ime(Ime::Preedit("あ😀い".into(), Some((3, 3))));
+        rt.ime(Ime::Preedit("あ😀い".into(), Some((3, 3)), Vec::new()));
         rt.frame(1.0 / 60.0);
         let mid = runtime_element(&rt, "sql-editor").caret.unwrap();
-        rt.ime(Ime::Preedit("あ😀い".into(), Some((9, 9))));
+        rt.ime(Ime::Preedit("あ😀い".into(), Some((9, 9)), Vec::new()));
         rt.frame(1.0 / 60.0);
         let end = runtime_element(&rt, "sql-editor").caret.unwrap();
         assert!(
@@ -3020,7 +3011,7 @@ mod tests {
             assert_eq!((state.editor.anchor, state.editor.focus), (7, 11));
         });
 
-        rt.ime(rune::Ime::Preedit("値".into(), Some((0, 3))));
+        rt.ime(rune::Ime::Preedit("値".into(), Some((0, 3)), Vec::new()));
         rt.frame(3.0 / 60.0);
         rt.ime(rune::Ime::Commit("値".into()));
         rt.frame(4.0 / 60.0);
@@ -5078,45 +5069,6 @@ mod tests {
             selected.scrolled[1] < 20.0 * 24.0,
             "moving back up must scroll the popup back toward the top: {:?}",
             selected.scrolled
-        );
-    }
-
-    #[test]
-    fn current_line_band_tracks_the_caret_row() {
-        let mut host = QueryRunHost::default();
-        host.model.editor = TextEdit::new("SELECT 1;\nSELECT 2;\nSELECT 3;");
-        host.model.editor.focused = true;
-        host.model.editor.set_caret(0);
-        let mut runtime = query_console_runtime(host, (900.0, 620.0), false);
-        let first = mounted_element(&runtime, "sql-current-line");
-        assert!(
-            first.rect[3] >= 10.0 && first.rect[3] <= 30.0,
-            "band is one line tall: {:?}",
-            first.rect
-        );
-        let caret = mounted_element(&runtime, "sql-editor").caret.unwrap();
-        assert!(
-            caret[1] >= first.rect[1] - 1.0 && caret[1] <= first.rect[1] + first.rect[3] + 1.0,
-            "band covers the caret line: {:?} vs {:?}",
-            first.rect,
-            caret
-        );
-
-        runtime.update(|host, _| host.model.editor.set_caret("SELECT 1;\n".len()));
-        runtime.frame(1.0 / 60.0);
-        let second = mounted_element(&runtime, "sql-current-line");
-        let caret = mounted_element(&runtime, "sql-editor").caret.unwrap();
-        assert!(
-            second.rect[1] > first.rect[1] + 10.0,
-            "band follows the caret to the next row: {:?} -> {:?}",
-            first.rect,
-            second.rect
-        );
-        assert!(
-            caret[1] >= second.rect[1] - 1.0 && caret[1] <= second.rect[1] + second.rect[3] + 1.0,
-            "band still covers the moved caret: {:?} vs {:?}",
-            second.rect,
-            caret
         );
     }
 

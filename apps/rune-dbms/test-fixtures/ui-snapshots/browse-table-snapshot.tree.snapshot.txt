@@ -188,6 +188,7 @@ browse-auto-refresh-menu-trigger|group||true|false
 browse-filter-editor|group||true|false
 browse-find-toggle|button|Find in page|true|false
 browse-grid|grid|Database table rows|true|false
+browse-grid-hscroll|none||true|false
 browse-grid-inspector|group||true|false
 browse-main-column|group||true|false
 browse-page-cluster|group||true|false
@@ -200,7 +201,6 @@ browse-status-footer|group||true|false
 browse-table-heading|heading||true|false
 chevron|icon||true|false
 connection-edit|button|Edit connection|true|false
-content|group||true|false
 context-tab-body-rune-tab-1|group||true|false
 context-tab-close-rune-tab-1|button|Close fixture_events|true|false
 context-tab-color-cap-rune-tab-1|group||true|false
@@ -276,7 +276,6 @@ grid-cell-9-2|text||true|false
 grid-cell-9-3|text||true|false
 grid-cell-9-4|text||true|false
 header|row||true|false
-horizontal|group||true|false
 icon|icon||true|false
 icon|icon||true|false
 icon|icon||true|false

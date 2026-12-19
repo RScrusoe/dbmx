@@ -245,7 +245,7 @@ fn entry_row<H: ScratchpadHost>(entry: &ScratchpadEntry, selected: bool, kit: &K
         .build(kit)
         .key(format!("scratchpad-remove-{}", id_key(id)));
     let selected_fill = if selected {
-        kit.selection()
+        crate::theme::selection(kit)
     } else {
         kit.c.bg_base
     };

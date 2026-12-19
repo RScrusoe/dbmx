@@ -143,6 +143,9 @@ impl FilterEditorHost for State {
             .filters
             .first()
             .map(|filter| filter.column.clone());
+        // Filters are part of the table's durable snapshot: reopening the same
+        // database/table starts with them applied.
+        crate::persist_browse_preference(self);
         if self.table.is_some() {
             crate::request_filter_page(self);
         }

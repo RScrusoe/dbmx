@@ -200,8 +200,7 @@ fn e2e_add_filter_apply_and_clear() {
     let event_key = h.rt.state.grid.column_identity_at(1).unwrap().to_owned();
     h.assert_first_cell(&event_key, "invoice.created");
 
-    // Apply collapses the editor; reopen it to reach the clear action.
-    h.click_key("filter-add");
+    // The editor stays mounted after Apply, so Clear is immediately reachable.
     h.click_key("filter-editor-clear");
     assert!(h.rt.state.browse.filters.is_empty());
     assert!(h.rt.state.filter_editor.applied.is_empty());
@@ -217,7 +216,7 @@ fn e2e_add_filter_apply_and_clear() {
 }
 
 #[test]
-fn e2e_filter_chip_bar_slash_enter_remove_and_clear_all() {
+fn e2e_filter_slash_enter_remove_and_clear() {
     let mut h = Harness::fixture();
     h.rt.on_key = Some(copy_shortcut);
     // Rest the filter area as the compact chip bar first.
@@ -248,30 +247,26 @@ fn e2e_filter_chip_bar_slash_enter_remove_and_clear_all() {
     );
     h.type_text("invoice");
 
-    // Enter applies the draft and collapses the editor back to the chip bar.
+    // Enter applies the draft and the editor stays mounted on the table.
     h.key(Key::Enter);
-    assert!(!h.rt.state.filter_editor_expanded);
+    assert!(h.rt.state.filter_editor_expanded);
     assert_eq!(h.rt.state.browse.filters.len(), 1);
     assert_eq!(
         h.rt.state.browse.filters[0].value.as_deref(),
         Some("/invoice")
     );
     h.complete_page(page(&["invoice.created"], 0, 25, false));
-    h.assert_mounted("filter-chip-0", "group");
-    h.assert_mounted("filter-chip-remove-0", "button");
-    h.assert_mounted("filter-clear-all", "button");
+    h.assert_mounted(&format!("filter-remove-{id}"), "button");
 
-    // The chip's × removes just that filter and restores the resting bar.
-    h.click_key("filter-chip-remove-0");
+    // The row's × removes just that filter and refetches.
+    h.click_key(&format!("filter-remove-{id}"));
     assert!(h.rt.state.browse.filters.is_empty());
-    assert!(!h.has("filter-chip-0"));
-    assert!(!h.has("filter-clear-all"));
     h.complete_page(page(ALL_EVENTS, 0, 25, false));
     assert_eq!(h.rt.state.grid.visible_row_count(), 12);
 }
 
 #[test]
-fn e2e_filter_chip_bar_shift_cmd_l_opens_and_cmd_backspace_clears() {
+fn e2e_filter_shift_cmd_l_opens_and_cmd_backspace_clears() {
     let mut h = Harness::fixture();
     h.rt.on_key = Some(copy_shortcut);
     h.click_key("filter-editor-add");
@@ -281,7 +276,7 @@ fn e2e_filter_chip_bar_shift_cmd_l_opens_and_cmd_backspace_clears() {
     h.key(Key::Enter);
     assert_eq!(h.rt.state.browse.filters.len(), 1);
     h.complete_page(page(&["invoice.created"], 0, 25, false));
-    h.assert_mounted("filter-chip-0", "group");
+    assert!(h.has(&format!("filter-remove-{id}")));
 
     // Shift-Cmd-L is the filter-editor chord and reopens it.
     h.chord(
@@ -303,8 +298,10 @@ fn e2e_filter_chip_bar_shift_cmd_l_opens_and_cmd_backspace_clears() {
         },
     );
     assert!(h.rt.state.browse.filters.is_empty());
-    assert!(!h.rt.state.filter_editor_expanded);
-    assert!(!h.has("filter-chip-0"));
+    assert!(
+        h.rt.state.filter_editor_expanded,
+        "clearing keeps the filter editor mounted"
+    );
     h.complete_page(page(ALL_EVENTS, 0, 25, false));
     assert_eq!(h.rt.state.grid.visible_row_count(), 12);
 }
@@ -321,7 +318,11 @@ fn e2e_header_sort_then_page_next_and_back() {
     );
     h.assert_mounted("browse-page-next", "button");
 
-    h.click_key(&header_key);
+    let header = Harness::center(&h.find(&header_key));
+    h.rt.pointer_move(header.0, header.1);
+    h.rt.secondary_down(header.0, header.1);
+    h.rt.secondary_up(header.0, header.1);
+    h.frame(1.0 / 60.0);
     h.assert_mounted("grid-column-header-menu", "menu");
     let item = h
         .elements()

@@ -148,11 +148,9 @@ pub struct GridState {
     /// secondary sort was added; the header then shows each key's priority.
     database_sort_keys: Vec<(String, SortDir)>,
     diff: Option<Arc<SnapshotDiff>>,
-    diff_added_rows: HashSet<usize>,
     header_menu: Option<(usize, (f32, f32))>,
     menu_origin: (f32, f32),
     selected_columns: std::collections::BTreeSet<usize>,
-    column_anchor: Option<usize>,
     /// Per-tab, process-lifetime names hidden from the grid presentation only.
     /// Copy/export/inspector keep reading every column from `columns`/`rows`.
     hidden_columns: HashSet<String>,
@@ -391,7 +389,6 @@ impl GridState {
         self.rows = prepared.rows;
         self.local_order = None;
         self.diff = None;
-        self.diff_added_rows.clear();
         self.hovered_cell = None;
         self.pending_cell_activation = None;
         self.header_menu = None;
@@ -550,10 +547,6 @@ impl GridState {
     }
 
     pub fn install_diff(&mut self, diff: Option<Arc<SnapshotDiff>>) {
-        self.diff_added_rows = diff
-            .as_ref()
-            .map(|diff| diff.added_rows.iter().copied().collect())
-            .unwrap_or_default();
         self.diff = diff;
     }
 
@@ -563,7 +556,6 @@ impl GridState {
 
     pub fn reset_diff(&mut self) {
         self.diff = None;
-        self.diff_added_rows.clear();
     }
 
     pub fn apply_local_sort(&mut self, column_name: &str, direction: SortDir) -> bool {
@@ -795,30 +787,10 @@ impl GridState {
         self.clear_column_selection();
         if column < self.columns.len() {
             self.selected_columns.insert(column);
-            self.column_anchor = Some(column);
         }
-    }
-    /// Command-click toggles a column; command takes precedence over shift.
-    pub fn toggle_column(&mut self, column: usize) {
-        if column >= self.columns.len() {
-            return;
-        }
-        if !self.selected_columns.remove(&column) {
-            self.selected_columns.insert(column);
-        }
-        self.column_anchor = Some(column);
-    }
-    /// Shift-click replaces the scope with a range from the stable anchor.
-    pub fn extend_column(&mut self, column: usize) {
-        if column >= self.columns.len() {
-            return;
-        }
-        let anchor = *self.column_anchor.get_or_insert(column);
-        self.selected_columns = (anchor.min(column)..=anchor.max(column)).collect();
     }
     pub fn clear_column_selection(&mut self) {
         self.selected_columns.clear();
-        self.column_anchor = None;
     }
     pub fn export_column_scope(&self) -> Option<Vec<usize>> {
         (!self.selected_columns.is_empty()).then(|| self.selected_columns.iter().copied().collect())
@@ -1614,14 +1586,14 @@ fn find_match_highlights(
         .collect()
 }
 
-fn refresh_highlight_colors(dark: bool) -> (rune::Color, rune::Color, rune::Color) {
+fn refresh_highlight_colors(dark: bool) -> (rune::Color, rune::Color) {
     let colors = if dark {
-        ["#194632", "#245E41", "#A7F3C2"]
+        ["#245E41", "#A7F3C2"]
     } else {
-        ["#D4F2DF", "#A8E7BC", "#0D482A"]
+        ["#A8E7BC", "#0D482A"]
     };
-    let [row, cell, text] = colors.map(crate::theme::color);
-    (row.alpha(0.94), cell, text)
+    let [cell, text] = colors.map(crate::theme::color);
+    (cell, text)
 }
 
 /// Mount menu surfaces above surrounding toolbars while keeping their point anchors
@@ -1645,7 +1617,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
     let cell_text = kit.c.text_base;
     let muted_text = kit.c.text_muted;
     let find_accent = kit.c.text_accent;
-    let (new_row_fill, diff_wash, diff_text) = refresh_highlight_colors(kit.dark);
+    let (diff_wash, diff_text) = refresh_highlight_colors(kit.dark);
     // Keep the cell wash behind the value so only the fill animates.
     let with_wash = move |base: El, changed: bool| {
         if changed {
@@ -1735,18 +1707,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
     let mut table = Table::new(table_state, table_state_mut, row_count, row_id::<S>)
         .name("Database table rows")
         .style(grid_style)
-        .row_drag_select(true)
         .zebra(true)
-        .row_highlight(
-            move |state: &S, row| {
-                let grid = state.grid_state();
-                let source_row = grid.visible_source_row(row)?;
-                grid.diff_added_rows
-                    .contains(&source_row)
-                    .then_some(new_row_fill)
-            },
-            DIFF_WASH_FADE,
-        )
         .cell(move |state: &S, row, column_id| {
             let Some(column_index) = state.grid_state().column_indices.get(column_id).copied()
             else {
@@ -1882,26 +1843,6 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                 on_sort(state, &name, direction, tx);
             }
         });
-    // The header-sort adapter identifies Browse; other grid builders retain
-    // their existing header behavior (including SQL results).
-    if on_header_sort.is_some() {
-        table = table.on_header_press(|state, id, anchor, tx| {
-            let Some(column) = state.grid_state().column_indices.get(id).copied() else {
-                return false;
-            };
-            let modifiers = tx.modifiers();
-            if modifiers.cmd {
-                state.grid_state_mut().toggle_column(column);
-            } else if modifiers.shift {
-                state.grid_state_mut().extend_column(column);
-            } else {
-                let [x, y, _, height] = anchor.unwrap_or([0.0; 4]);
-                let (ox, oy) = state.grid_state().menu_origin;
-                state.grid_state_mut().header_menu = Some((column, (x - ox, y + height - oy)));
-            }
-            true
-        });
-    }
     if let Some(callback) = on_select {
         table = table.on_select(move |state, id, tx| {
             if let Some(row) = row_index_for_id(state.grid_state(), id) {
@@ -1929,24 +1870,12 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
             }
         });
     }
-    if on_header_sort.is_some() {
-        table = table.selected_columns(state.grid_state().selected_columns.iter().filter_map(
-            |&index| {
-                let grid = state.grid_state();
-                let column = grid.columns.get(index)?;
-                (!grid.hidden_columns.contains(&column.name)).then(|| column.id.clone())
-            },
-        ));
-    }
     for column in columns {
         table = table.column(column);
     }
     let flush_pending = autofit_enabled && !state.grid_state().autofit_pending.borrow().is_empty();
     let table = table
-        .horizontal_scroll(true)
         .build(state, &sort_kit)
-        // The table owns x, so its header and vertical body move together.
-        // Keep the focusable table as the root (callers assign browse-grid).
         .on_layout_tx(|state: &mut S, [x, y, _, _], tx| {
             state.grid_state_mut().menu_origin = (x, y);
             tx.live_only();
@@ -1974,13 +1903,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
             state.grid_state_mut().header_menu = None;
             state.grid_state_mut().cell_menu = None;
             if (0.0..30.0).contains(&event.y) {
-                // Hit the actual drawn header, including horizontal scrolling and resizing.
-                let point = event.window();
-                let column = state
-                    .grid_state()
-                    .table
-                    .header_at(point.x, point.y)
-                    .and_then(|id| state.grid_state().column_indices.get(id).copied());
+                let column = header_column_at(state.grid_state(), event.x);
                 if let Some(column) = column {
                     state.grid_state_mut().header_menu = Some((column, (event.x, event.y)));
                 }
@@ -2407,6 +2330,36 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
     } else {
         table.children(overlays)
     }
+}
+
+/// The visible column under a table-local x, from the same widths the table draws.
+fn header_column_at(grid: &GridState, x: f32) -> Option<usize> {
+    let mut right = 0.0;
+    for (index, column) in grid.columns.iter().enumerate() {
+        if grid.hidden_columns.contains(&column.name) {
+            continue;
+        }
+        right += grid
+            .table_state()
+            .column_width(&column.id)
+            .unwrap_or_else(|| default_column_width(column))
+            .max(72.0);
+        if x < right {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Scrolls a built grid sideways while `key` (focus target, `role("grid")`) stays on the
+/// table itself. The header and body live in one table subtree, so they move together, and
+/// table-local pointer x already includes the offset.
+pub fn horizontal_scroll(key: &'static str, table: El) -> El {
+    rune::col()
+        .key(format!("{key}-hscroll"))
+        .role("none")
+        .scroll_x()
+        .child(table.key(key).h_full())
 }
 
 fn cell_column_for_row(grid: &GridState, row: usize) -> Option<usize> {
@@ -4320,38 +4273,6 @@ mod tests {
     }
 
     #[test]
-    fn column_scope_toggle_range_and_reset_keep_schema_order() {
-        let mut fixture = activation_page();
-        let mut third_column = fixture.columns.as_ref().unwrap()[1].clone();
-        third_column.name = "third".into();
-        fixture.columns.as_mut().unwrap().push(third_column);
-        fixture.column_chunks.push(fixture.column_chunks[1].clone());
-        fixture.column_count = 3;
-        let mut state = GridState::default();
-        state.install_page(prepare_page("profile/db/table", &fixture, None).unwrap());
-        state.toggle_column(2);
-        state.toggle_column(0);
-        assert_eq!(state.export_column_scope(), Some(vec![0, 2]));
-        state.extend_column(2);
-        assert_eq!(state.export_column_scope(), Some(vec![0, 1, 2]));
-        state.extend_column(1);
-        assert_eq!(state.export_column_scope(), Some(vec![0, 1]));
-        state.toggle_column(0);
-        assert_eq!(state.export_column_scope(), Some(vec![1]));
-        state.select_column(2);
-        assert_eq!(state.export_column_scope(), Some(vec![2]));
-        state.install_page(prepare_page("profile/db/table", &fixture, None).unwrap());
-        assert_eq!(state.export_column_scope(), Some(vec![2]));
-        fixture.schema_generation += 1;
-        state.install_page(prepare_page("profile/db/table", &fixture, None).unwrap());
-        assert_eq!(state.export_column_scope(), None);
-        state.extend_column(1);
-        assert_eq!(state.export_column_scope(), Some(vec![1]));
-        state.install_page(prepare_page("profile/db/other", &fixture, None).unwrap());
-        assert_eq!(state.export_column_scope(), None);
-    }
-
-    #[test]
     fn multi_column_copy_uses_source_row_and_preserves_null_and_types() {
         let mut fixture = activation_page();
         fixture.column_chunks[1].null_bitmap = vec![0b10];
@@ -4366,15 +4287,13 @@ mod tests {
         )));
         let row = state.row_identity_at(1).unwrap().to_owned();
         state.table_state_mut().select(row);
-        state.toggle_column(1);
-        state.toggle_column(0);
-        assert_eq!(state.export_column_scope(), Some(vec![0, 1]));
         assert_eq!(state.selected_rows_csv().unwrap(), "id,note\r\n29,\r\n");
         assert_eq!(
             state.selected_rows_json().unwrap(),
             r#"[{"id":29,"note":null}]"#
         );
-        state.toggle_column(1);
+        state.select_column(0);
+        assert_eq!(state.export_column_scope(), Some(vec![0]));
         assert_eq!(state.selected_rows_json().unwrap(), r#"[{"id":29}]"#);
     }
 
@@ -4919,8 +4838,7 @@ mod tests {
                     .min_h(0.0)
                     .child(el().w(180.0).h_full().child(text("Tables")))
                     .child(
-                        activation_view(state, cx)
-                            .key("browse-grid")
+                        horizontal_scroll("browse-grid", activation_view(state, cx))
                             .grow(1.0)
                             .min_w(0.0)
                             .h_full(),
@@ -5026,30 +4944,6 @@ mod tests {
                     h.rect,
                     "closing the menu retains horizontal position"
                 );
-                // Primary header menus use the header's window rect, converted
-                // back to grid-local points rather than adding the sidebar twice.
-                rt.pointer_down(point.0, point.1);
-                rt.pointer_up(point.0, point.1);
-                // A reopened keyed menu springs from its previous placement.
-                rt.settle_all();
-                for _ in 0..4 {
-                    rt.frame(1.0 / 120.0);
-                }
-                let menu = rt
-                    .elements()
-                    .into_iter()
-                    .find(|e| e.role == "menu")
-                    .unwrap();
-                assert!(
-                    (menu.rect[0] - h.rect[0]).abs() < 2.0
-                        && (menu.rect[1] - h.rect[1] - h.rect[3]).abs() < 2.0,
-                    "primary menu {:?} header {:?} origin {:?} stored {:?}",
-                    menu.rect,
-                    h.rect,
-                    rt.state.grid.menu_origin,
-                    rt.state.grid.header_menu
-                );
-                rt.update(|s, _| s.grid.header_menu = None);
                 rt.frame(1.0 / 120.0);
                 rt.wheel_event(
                     rune::WheelEvent::new(0.0, -1000.0)
@@ -5177,23 +5071,18 @@ mod tests {
                 Some(0),
                 "no row virtualization from a horizontal gesture (scale={scale})"
             );
-            // The drawn header and the source-column hit target agree at the final offset.
+            // Right-click inside the scrolled header resolves the drawn column.
             let inside = (end[0] + end[2] / 2.0, end[1] + end[3] / 2.0);
+            rt.secondary_down(inside.0, inside.1);
+            rt.secondary_up(inside.0, inside.1);
+            rt.frame(1.0 / 120.0);
             assert_eq!(
-                rt.state.grid.table.header_at(inside.0, inside.1),
-                Some(anchor.as_str()),
-                "hit target inside the scrolled header (scale={scale})"
+                rt.state.grid.header_menu.as_ref().map(|m| m.0),
+                Some(2),
+                "header hit target follows the scrolled offset (scale={scale})"
             );
-            assert_eq!(
-                rt.state.grid.column_indices.get(anchor.as_str()).copied(),
-                Some(2)
-            );
-            let left_edge = (end[0] - 1.0, inside.1);
-            assert_eq!(
-                rt.state.grid.table.header_at(left_edge.0, left_edge.1),
-                rt.state.grid.column_identity_at(1),
-                "the hit target boundary follows the scrolled offset exactly (scale={scale})"
-            );
+            rt.update(|s, _| s.grid.header_menu = None);
+            rt.frame(1.0 / 120.0);
             assert!(
                 end[0] >= 180.0 && end[0] + end[2] <= width - 240.0 + 1.0,
                 "the scrolled header stays inside the grid viewport (scale={scale}): {:?}",
@@ -5202,61 +5091,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn secondary_cell_menu_preserves_scrolled_source_target_and_position_at_retina_scale() {
-        let mut state = CellMenuState {
-            grid: wide_scrolling_state().grid,
-            intents: Vec::new(),
-        };
-        state.grid.rows[40].nulls[11] = true;
-        let view = |s: &CellMenuState, cx: &mut rune::Cx<CellMenuState>| {
-            rune::col()
-                .w_full()
-                .h_full()
-                .pt(76.0)
-                .pl(180.0)
-                .pr(240.0)
-                .child(cell_menu_view(s, cx).key("browse-grid").w_full().h_full())
-        };
-        let mut rt = rune::Runtime::new(state, view, (900.0, 620.0), rune::Env::new(true, 2.0));
-        rt.frame(0.0);
-        let last = rt.state.grid.column_identity_at(11).unwrap().to_owned();
-        rt.wheel_xy(260.0, 190.0, -10000.0, 0.0);
-        for _ in 0..4 {
-            rt.frame(1.0 / 120.0);
-        }
-        rt.wheel_xy(260.0, 190.0, 0.0, -1000.0);
-        for _ in 0..4 {
-            rt.frame(1.0 / 120.0);
-        }
-        let cell = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(&last) && e.path.contains("synthetic-row-40/"))
-            .expect("source row 40, final column visible after both-axis scroll");
-        let press = (cell.rect[0] + 24.0, cell.rect[1] + 10.0);
-        rt.pointer_move(press.0, press.1);
-        rt.frame(1.0 / 120.0);
-        rt.secondary_down(press.0, press.1);
-        rt.secondary_up(press.0, press.1);
-        for _ in 0..4 {
-            rt.frame(1.0 / 120.0);
-        }
-        let target = &rt.state.grid.cell_menu.as_ref().expect("exact cell menu").0;
-        assert_eq!((target.source_row, target.schema_column), (40, 11));
-        assert_eq!(target.value, cell_menu::CellValue::Null);
-        let menu = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.role == "menu")
-            .unwrap();
-        assert!(
-            (menu.rect[0] - press.0).abs() < 2.0 && (menu.rect[1] - press.1).abs() < 2.0,
-            "menu {:?} follows scrolled cell press {:?}",
-            menu.rect,
-            press
-        );
-    }
+    // A trackpad sends a long run of small, precise, two-axis deltas whose horizontal part
+    // dominates. Each one must move the grid's own horizontal viewport by its own dx, leave
+    // the vertical position alone, and keep the header over its body cells.
 
     #[test]
     fn mounted_scrolled_grid_menu_captures_synthetic_shell_sizes() {
@@ -5772,43 +5609,6 @@ mod tests {
         assert!(width.is_some_and(|w| w > 220.0 && w <= 1200.0));
     }
 
-    #[test]
-    fn plain_header_click_opens_menu_without_autofit() {
-        let mut state = CellActivationState {
-            grid: GridState::default(),
-            opened: Vec::new(),
-            header_sorts: Vec::new(),
-        };
-        state.grid.install_page(
-            prepare_page("db/table", &long_value_page(&"x".repeat(40)), None).unwrap(),
-        );
-        let column_id = state.grid.column_identity_at(1).unwrap().to_owned();
-        let mut runtime = rune::Runtime::new(
-            state,
-            activation_view,
-            (900.0, 620.0),
-            rune::Env::new(false, 1.0),
-        );
-        runtime.frame(0.0);
-        let header = runtime
-            .elements()
-            .into_iter()
-            .find(|element| {
-                element.role == "columnheader" && element.key.as_deref() == Some(&column_id)
-            })
-            .expect("column header is mounted");
-        let (x, y) = (header.rect[0] + 40.0, header.rect[1] + header.rect[3] / 2.0);
-        runtime.pointer_down(x, y);
-        runtime.frame(1.0 / 120.0);
-        runtime.pointer_up(x, y);
-        runtime.frame(1.0 / 120.0);
-        assert_eq!(
-            runtime.state.grid.header_menu.as_ref().map(|menu| menu.0),
-            Some(1)
-        );
-        assert!(runtime.state.grid.table.column_width(&column_id).is_none());
-    }
-
     fn refresh_visual_state() -> CellActivationState {
         let mut state = CellActivationState {
             grid: GridState::default(),
@@ -5850,17 +5650,9 @@ mod tests {
                 .text_color
                 .unwrap()
         };
-        let (_, _, expected) = refresh_highlight_colors(false);
+        let (_, expected) = refresh_highlight_colors(false);
         assert_eq!(color("first row"), expected);
         assert_ne!(color("second row"), expected);
-        let (row_fill, _, _) = refresh_highlight_colors(false);
-        let elements = runtime.elements();
-        let band = elements.iter().find(|e| e.fill == row_fill).unwrap();
-        let new_row = elements
-            .iter()
-            .find(|e| e.text.as_deref() == Some("second row"))
-            .unwrap();
-        assert!((band.rect[1]..band.rect[1] + band.rect[3]).contains(&new_row.rect[1]));
         runtime.update(|state, _| state.grid.reset_diff());
         runtime.frame(1.0);
         assert_ne!(color_after_refresh(&runtime, "first row"), expected);
@@ -5877,48 +5669,6 @@ mod tests {
             .unwrap()
             .text_color
             .unwrap()
-    }
-
-    #[test]
-    fn row_drag_selects_visible_range_after_sort_and_find() {
-        let mut state = refresh_visual_state();
-        let mut page = activation_page();
-        page.row_count = 3;
-        page.column_chunks[0].int64_values.push(50);
-        page.column_chunks[1].string_values.push("unmatched".into());
-        state
-            .grid
-            .install_page(prepare_page("profile/db/table", &page, None).unwrap());
-        state.grid.set_local_sort_enabled(true);
-        assert!(state.grid.apply_local_sort("id", SortDir::Descending));
-        state.grid.set_find_query("row".into());
-        let mut runtime = rune::Runtime::new(
-            state,
-            activation_view,
-            (900.0, 620.0),
-            rune::Env::new(false, 1.0),
-        );
-        runtime.frame(0.0);
-        let row_ids: Vec<_> = (0..2)
-            .map(|i| runtime.state.grid.row_identity_at(i).unwrap().to_owned())
-            .collect();
-        let mut rows: Vec<_> = runtime
-            .elements()
-            .into_iter()
-            .filter(|e| e.role == "row" && e.key.as_ref().is_some_and(|key| row_ids.contains(key)))
-            .collect();
-        rows.sort_by(|a, b| a.rect[1].total_cmp(&b.rect[1]));
-        assert_eq!(rows.len(), 2);
-        let x = rows[0].rect[0] + 30.0;
-        let y = rows[0].rect[1] + rows[0].rect[3] / 2.0;
-        let end = rows[1].rect[1] + rows[1].rect[3] / 2.0;
-        runtime.pointer_move(x, y);
-        runtime.pointer_down(x, y);
-        runtime.pointer_move(x, end);
-        runtime.frame(1.0 / 60.0);
-        runtime.pointer_up(x, end);
-        runtime.frame(1.0 / 60.0);
-        assert_eq!(runtime.state.grid.selected_row_indices(), vec![0, 1]);
     }
 
     #[test]
@@ -5983,7 +5733,7 @@ mod tests {
             );
             runtime.frame(0.0);
             runtime.frame(1.0);
-            let (row_fill, cell_fill, green) = refresh_highlight_colors(dark);
+            let (cell_fill, green) = refresh_highlight_colors(dark);
             let elements = runtime.elements();
             let changed = elements
                 .iter()
@@ -5994,7 +5744,6 @@ mod tests {
                 elements.iter().any(|e| e.fill == cell_fill),
                 "stronger changed-cell fill rendered"
             );
-            assert!(elements.iter().any(|e| e.fill == row_fill));
             let path = output.join(format!("{theme}-{width}x{height}.png"));
             let spec = rune::AppSpec::new(
                 "Full shell refresh",
@@ -6023,7 +5772,7 @@ mod tests {
     }
 
     #[test]
-    fn mounted_refresh_uses_a_continuous_row_band_and_distinct_cell_and_find_fills() {
+    fn mounted_refresh_uses_distinct_cell_and_find_fills() {
         for dark in [false, true] {
             let mut state = refresh_visual_state();
             // Keep both fixture rows visible while testing the find layer.
@@ -6037,16 +5786,7 @@ mod tests {
             runtime.frame(0.0);
             runtime.frame(1.0);
             let elements = runtime.elements();
-            let (row_fill, diff_fill, diff_text) = refresh_highlight_colors(dark);
-            let band = elements
-                .iter()
-                .find(|e| e.fill == row_fill)
-                .expect("new row band");
-            let added_row = elements
-                .iter()
-                .find(|e| e.role == "row" && e.rect == band.rect)
-                .expect("the band spans the full row");
-            let row_id = added_row.key.clone().unwrap();
+            let (diff_fill, diff_text) = refresh_highlight_colors(dark);
             assert_eq!(elements.iter().filter(|e| e.fill == diff_fill).count(), 1);
             // Find is now a run highlight on the matched substring: the mark
             // carries the run text, and the old full-cell wash is gone.
@@ -6061,216 +5801,7 @@ mod tests {
                 .any(|e| e.key.as_deref() == Some("find-wash")));
             let (a, b) = (diff_fill.luminance(), diff_text.luminance());
             assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
-
-            runtime.update(move |state, _| state.grid.table.select(row_id.clone()));
-            runtime.frame(1.0);
-            assert!(!runtime.elements().iter().any(|e| e.fill == row_fill));
-            assert!(runtime.elements().iter().any(|e| e.fill == diff_fill));
         }
-    }
-
-    #[test]
-    fn mounted_selected_column_tints_header_and_cells() {
-        let mut state = CellActivationState {
-            grid: GridState::default(),
-            opened: Vec::new(),
-            header_sorts: Vec::new(),
-        };
-        state
-            .grid
-            .install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
-        let ids: Vec<_> = (0..2)
-            .map(|i| state.grid.column_identity_at(i).unwrap().to_owned())
-            .collect();
-        let mut runtime = rune::Runtime::new(
-            state,
-            activation_view,
-            (900.0, 620.0),
-            rune::Env::new(false, 1.0),
-        );
-        runtime.frame(0.0);
-        runtime.frame(1.0);
-        let fills = |runtime: &rune::Runtime<CellActivationState>| {
-            let elements = runtime.elements();
-            let find = |role, id: &str| {
-                elements
-                    .iter()
-                    .find(|e| e.role == role && e.key.as_deref() == Some(id) && !e.exiting)
-                    .unwrap()
-                    .fill
-            };
-            (
-                find("columnheader", &ids[0]),
-                find("columnheader", &ids[1]),
-                find("gridcell", &ids[0]),
-                find("gridcell", &ids[1]),
-            )
-        };
-        let before = fills(&runtime);
-        runtime.update(|state, _| state.grid.toggle_column(1));
-        runtime.frame(1.0);
-        runtime.frame(1.0);
-        let after = fills(&runtime);
-        assert_ne!(before.1, after.1);
-        assert_ne!(before.3, after.3);
-        assert_eq!(before.0, after.0);
-        assert_eq!(before.2, after.2);
-    }
-
-    #[test]
-    fn selected_columns_render_at_shell_sizes() {
-        use rune::tooling::{headless, Args};
-        let output =
-            std::env::temp_dir().join(format!("mydbms-grid-selection-{}", std::process::id()));
-        std::fs::create_dir_all(&output).unwrap();
-        for (width, height) in [(900u32, 620u32), (1280, 800)] {
-            let png = output.join(format!("{width}x{height}.png"));
-            let tree = output.join(format!("{width}x{height}.json"));
-            let args = Args::parse_from(
-                [
-                    "--snap".into(),
-                    png.to_string_lossy().into_owned(),
-                    "--tree".into(),
-                    tree.to_string_lossy().into_owned(),
-                    "--size".into(),
-                    format!("{width}x{height}"),
-                    "--scale".into(),
-                    "1".into(),
-                    "--theme".into(),
-                    "dark".into(),
-                ]
-                .into(),
-            );
-            let spec = rune::AppSpec::new(
-                "Selected columns",
-                (width as f32, height as f32),
-                || {
-                    let mut state = CellActivationState {
-                        grid: GridState::default(),
-                        opened: Vec::new(),
-                        header_sorts: Vec::new(),
-                    };
-                    state.grid.install_page(
-                        prepare_page("profile/db/table", &activation_page(), None).unwrap(),
-                    );
-                    state.grid.toggle_column(1);
-                    state
-                },
-                activation_view,
-            );
-            headless(rune::App::new(spec).windowless(), args);
-            let image = std::fs::read(&png).unwrap();
-            assert_eq!(&image[..8], b"\x89PNG\r\n\x1a\n");
-            assert_eq!(u32::from_be_bytes(image[16..20].try_into().unwrap()), width);
-            assert_eq!(
-                u32::from_be_bytes(image[20..24].try_into().unwrap()),
-                height
-            );
-            let tree = std::fs::read_to_string(tree).unwrap();
-            assert!(
-                tree.contains("columnheader")
-                    && tree.contains("note")
-                    && tree.contains("first row"),
-                "{tree}"
-            );
-        }
-        eprintln!("selected-column render artifacts: {}", output.display());
-    }
-
-    #[test]
-    fn mounted_header_modifier_gestures_keep_sort_and_stable_anchor() {
-        let mut fixture = activation_page();
-        let mut third = fixture.columns.as_ref().unwrap()[1].clone();
-        third.name = "third".into();
-        fixture.columns.as_mut().unwrap().push(third);
-        fixture.column_chunks.push(fixture.column_chunks[1].clone());
-        fixture.column_count = 3;
-        let mut state = CellActivationState {
-            grid: GridState::default(),
-            opened: Vec::new(),
-            header_sorts: Vec::new(),
-        };
-        state
-            .grid
-            .install_page(prepare_page("profile/db/table", &fixture, None).unwrap());
-        let ids: Vec<_> = (0..3)
-            .map(|i| state.grid.column_identity_at(i).unwrap().to_owned())
-            .collect();
-        let mut runtime = rune::Runtime::new(
-            state,
-            activation_view,
-            (900.0, 620.0),
-            rune::Env::new(false, 1.0),
-        );
-        runtime.frame(0.0);
-        fn click(runtime: &mut rune::Runtime<CellActivationState>, id: &str, mods: rune::Mods) {
-            runtime.physical_input(rune::PhysicalInput::Modifiers(mods));
-            let header = runtime
-                .elements()
-                .into_iter()
-                .find(|e| e.role == "columnheader" && e.key.as_deref() == Some(id))
-                .unwrap();
-            let (x, y) = (header.rect[0] + 30.0, header.rect[1] + header.rect[3] / 2.0);
-            runtime.pointer_down(x, y);
-            runtime.pointer_up(x, y);
-            runtime.frame(1.0 / 120.0);
-        }
-        let cmd = rune::Mods {
-            cmd: true,
-            ..Default::default()
-        };
-        let shift = rune::Mods {
-            shift: true,
-            ..Default::default()
-        };
-        click(&mut runtime, &ids[0], cmd);
-        click(
-            &mut runtime,
-            &ids[2],
-            rune::Mods {
-                cmd: true,
-                shift: true,
-                ..Default::default()
-            },
-        );
-        assert_eq!(runtime.state.grid.export_column_scope(), Some(vec![0, 2]));
-        click(&mut runtime, &ids[1], shift);
-        assert_eq!(runtime.state.grid.export_column_scope(), Some(vec![1, 2]));
-        click(&mut runtime, &ids[0], shift);
-        assert_eq!(
-            runtime.state.grid.export_column_scope(),
-            Some(vec![0, 1, 2])
-        );
-        assert!(runtime.state.grid.table_state().sort().is_none());
-        click(&mut runtime, &ids[0], rune::Mods::default());
-        assert!(runtime.state.grid.table_state().sort().is_none());
-        assert_eq!(runtime.state.grid.header_menu, Some((0, (0.0, 30.0))));
-        assert!(runtime
-            .elements()
-            .iter()
-            .any(|element| element.label.as_deref() == Some("Sort Database Ascending")));
-        let sort = runtime
-            .elements()
-            .into_iter()
-            .find(|element| element.label.as_deref() == Some("Sort Database Ascending"))
-            .unwrap();
-        let (x, y) = (sort.rect[0] + 30.0, sort.rect[1] + sort.rect[3] / 2.0);
-        runtime.pointer_down(x, y);
-        runtime.frame(1.0 / 120.0);
-        runtime.pointer_up(x, y);
-        runtime.frame(1.0 / 120.0);
-        assert_eq!(
-            runtime.state.header_sorts,
-            vec![(
-                "id".to_owned(),
-                HeaderSortScope::Database,
-                SortDir::Ascending
-            )]
-        );
-        assert_eq!(
-            runtime.state.grid.export_column_scope(),
-            Some(vec![0, 1, 2])
-        );
     }
 
     #[test]

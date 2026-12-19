@@ -1,21 +1,41 @@
 [package]
+build = "../../../../rune/crates/rune/build.rs"
 name = "rune"
 version = "0.0.1"
 edition = "2024"
 license = "MIT"
 
 [features]
-default = []
-dbus = []
-# On web, bundle Inter (Regular, Medium, SemiBold) and IBM Plex Mono as built-in fallback fonts.
-# Disable when AppSpec::fonts supplies the app's own fonts to omit the bytes from the wasm.
-# Native builds always bundle Inter.
+default = ["accessibility", "dbus", "embedded-fonts", "metal-backend", "ogg-audio", "svg"]
+# Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
+# to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
+# the bytes (about 1.25 MB native).
 embedded-fonts = []
 # Fall back to WebGL2 on wasm32 when WebGPU is unavailable.
 webgl = ["wgpu/webgl"]
+# Agent tooling in release builds: `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`,
+# `--html`, `--desktop` and the other headless runs `run` takes from the command line (README, "Agent
+# tooling"). Debug builds always have it. Off, a release app links only its window (examples/hello:
+# 3,480,576 B less), and a headless argument makes `run` fail saying so; `rune::tooling::headless_run`
+# and the test helpers work either way.
+tooling = []
+# `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos) in release builds.
+# They draw with a second `Runtime`, about 1.46 MB of an app's exe, so `tooling` leaves them out;
+# debug builds always have them.
+keys-overlay = ["tooling"]
+# Windows: link ICU4X's word dictionaries (Chinese and Japanese words above all: 1,939,456 B of a
+# minimal release exe) instead of asking Windows' own ICU (`icu.dll`, Windows 10 1903 and later) for
+# the words a double-click and word movement take. For an app that runs where `icu.dll` isn't
+# (Server Core). Line breaks never need it: Thai, Lao, Khmer and Burmese keep their baked line
+# dictionaries either way. Other native platforms always link the word dictionaries.
+segmenter-dictionaries = ["parley/complex-scripts"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
-frame-profile = ["dep:procwatch"]
+frame-profile = ["tooling", "dep:procwatch"]
+# A measuring build's heap dumps (procwatch's `alloc-sites`) also list the GPU device's allocations.
+alloc-sites = ["dep:procwatch", "procwatch/alloc-sites", "wgpu/counters"]
 # Native Open, Save and folder dialogs: rfd on macOS and Windows, the XDG desktop portal over zbus on Linux.
+# Shim deviation: upstream adds "dbus" (Linux portal only); omitted so zbus's tokio requirement
+# never meets MyDBMS's exact tokio pin. macOS dialogs are unaffected.
 native-file-dialog = ["dep:rfd"]
 hot = ["dep:subsecond", "dep:dioxus-devtools"]
 # macOS: let an overlay set its element's cursor while its app isn't frontmost. macOS ignores
@@ -31,12 +51,18 @@ ogg-audio = ["dep:symphonia", "dep:opuscule"]
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes), and
 # scalable Linux app icons, rasterized by resvg. Off, those images resolve to `Image::error`.
 svg = ["dep:resvg"]
+# AVIF images (`ImageCache::load` on AVIF bytes), decoded natively by rav1d, a Rust port of
+# dav1d; an animated AVIF shows its first frame. Building it for x86 needs NASM on the PATH for
+# rav1d's assembly. Off, AVIF bytes resolve to `Image::error`. No effect on web, where the
+# browser decodes AVIF.
+avif = ["dep:avif-decode"]
 # Linux desktop services over D-Bus (zbus, with a tokio runtime on each service's thread): the
 # desktop's light or dark preference (the Settings portal), the system tray (`Tray`), global
 # shortcuts on Wayland (the GlobalShortcuts portal) and, with `native-file-dialog`, the
 # FileChooser portal. Off, neither crate is compiled: a window winit gives no theme draws dark,
 # `Tray::new` returns `TrayError::Unsupported` on Linux and a Wayland session's global shortcuts
 # return `ShortcutError::Unsupported`; X11 shortcuts keep working. No effect on other platforms.
+dbus = ["dep:zbus", "dep:tokio", "dep:futures-util"]
 # macOS and iOS: Rune's native Metal backend (research/34). Mac apps draw with it by default; an
 # app opts out with `App::gpu_backend(GpuBackend::Wgpu)`, or a launch with `RUNE_GPU_BACKEND=wgpu`,
 # and an app built with `default-features = false` draws with wgpu unless it adds this feature.
@@ -66,27 +92,53 @@ wgpu = { version = "~30.0.1", default-features = false, features = ["std", "park
 # Keep Wayland client-side frames/buttons without the title font's ab_glyph/ttf-parser.
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
 taffy = { version = "0.15", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
+# Natively with `complex-scripts` (below): ICU4X's word and line dictionaries, as a browser's ICU
+# has them.
 parley = { version = "0.12", default-features = false, features = ["std"] }
 swash = "0.2.10"
+# Skia's paths and stroker, for icons covered as Chromium covers them (text/area.rs): tiny-skia-path
+# as published plus `vendor/tiny-skia-path.patch` (Skia's conic splitting and stroker steps), re-made
+# by `scripts/vendor-tiny-skia-path.sh <version>`. A path dependency, not a patch, so resvg keeps its own.
+tiny-skia-path = { path = "../../../../rune/vendor/tiny-skia-path" }
+skrifa = "0.44"
 bytemuck = { version = "1.25", features = ["derive"] }
 png = "0.18"
 serde = "1"
 serde_json = "1"
 portable-atomic = "1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 blake3 = "1"
 rustc-hash = "2"
 zeroize = "1.8"
 half = "2"
 unicode-segmentation = "1.13"
+# Bidi classes for `Direction::Auto` (Parley already builds it, with its data).
+icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
+# Words for a double-click, natively with the dictionaries Parley's `complex-scripts` links.
+icu_segmenter = { version = "2.3", default-features = false, features = ["compiled_data"] }
 resvg = { version = "0.45", default-features = false, optional = true }
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
 # The thread CPU clock for frame profiles and debug builds' stall warnings.
 libc = "0.2"
 
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
+# `complex-scripts`: Chinese and Japanese words (2.0 MB) and Thai, Lao, Khmer and Burmese words and
+# line breaks (1.8 MB); without them a Thai phrase never wraps and every CJK line logs a missing
+# segmentation model. A browser has its own (`Intl.Segmenter`), which the page gives Parley
+# (`platform/web/segmenter.rs`), and Windows has its own (`icu.dll`, `platform/win32/segmenter.rs`);
+# neither links them.
+parley = { version = "0.12", default-features = false, features = ["std", "complex-scripts"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "1"
+# JPEG, GIF, WebP, BMP and ICO decoding; a web build hands them to the browser's codecs instead.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+avif-decode = { version = "3", optional = true }
+# Installed fonts by family name (`text::system_fonts::installed_family_files`): fontique's
+# DirectWrite, CoreText and fontconfig backends, in a collection apart from the app's, which
+# keeps system fonts off. Fontconfig opens at run time, so a build needs no headers for it.
+fontique = { version = "0.12", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
 
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
 arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
@@ -96,13 +148,17 @@ arboard = { version = "3.6", default-features = false, features = ["wayland-data
 arboard = { version = "3.6", default-features = false, features = ["wayland-data-control", "image-data"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# `dictionary::set_dictionary_segmenter` (vendor/parley_engine), for `Intl.Segmenter`'s words.
+parley_engine = { version = "0.12", default-features = false }
+# A page's spell checker: Hunspell dictionaries, fetched when a field first checks (`spell/web.rs`).
+spellbook = "0.4"
 web-time = "1"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 console_error_panic_hook = "0.1"
 wgpu = { version = "30", default-features = false, features = ["webgpu"] }
-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CssStyleDeclaration", "MediaQueryList", "console"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "CssStyleDeclaration", "MediaQueryList", "Node", "console"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 rfd = { version = "0.17", optional = true, default-features = false }
@@ -111,6 +167,8 @@ rfd = { version = "0.17", optional = true, default-features = false }
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2-video = { package = "objc2", version = "0.6" }
 objc2-core-foundation = "0.3"
+# CoreText's font fallback and family lookups (`text/system_fonts/core_text.rs`); fontique already builds it.
+objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFont", "CTFontDescriptor", "CTFontManager"] }
 objc2-metal = "0.3"
 objc2-quartz-core = { version = "0.3.2", optional = true, default-features = false, features = ["std", "bitflags", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }
 parking_lot = { version = "0.12", optional = true }
@@ -130,7 +188,7 @@ wgpu-core = { version = "~30.0.1", default-features = false }
 objc2 = "0.5.2"
 block2 = "0.5"
 objc2-foundation = { version = "0.2.2", features = ["NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSObject", "NSRange", "NSValue", "NSProcessInfo", "NSString", "NSThread", "NSURL", "NSUserDefaults"] }
-objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSButton", "NSCell", "NSControl", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "NSColor", "NSGraphics", "NSPanel", "NSScreen", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString"] }
+objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSButton", "NSCell", "NSControl", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "NSColor", "NSGraphics", "NSPanel", "NSScreen", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSAttributedString", "NSSpellChecker"] }
 objc2-core-video = { version = "0.3", features = ["CVPixelBufferIOSurface", "objc2-io-surface"] }
 # Unused by name: its default features give IOSurfaceRef the CF `Type` impl objc2-core-video needs.
 objc2-io-surface = "0.3"
@@ -153,26 +211,42 @@ x11rb = { version = "0.13", features = ["shape", "xinput", "randr", "allow-unsaf
 xkbcommon = "0.9"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# `dictionary::set_dictionary_segmenter` (vendor/parley_engine), for `icu.dll`'s words, and
+# `line-dictionaries`: Thai, Lao, Khmer and Burmese line breaks from ICU4X's baked line dictionaries,
+# so no line ever waits for `icu.dll`.
+parley_engine = { version = "0.12", default-features = false, features = ["line-dictionaries"] }
 # D3D12 shared textures for `NativeSurface` (`native_surface::windows`), on wgpu-hal's version.
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_Security"] }
+# Media Foundation, D3D11 and WASAPI for video playback (`video::windows`): COM interfaces only;
+# their DLLs load on the first clip, through `GetProcAddress`, so the import table gains nothing.
+# OLE drag and drop, the shell's data object and drag image (`drag_out::windows`); the taskbar
+# button's progress and badge (`platform::win32::taskbar`).
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_DirectComposition", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+# `#[windows::core::implement]` (the OLE drop target, `platform::win32::drop_target`) names this crate.
+windows-core = "0.62"
+# D3D12 alone: a machine without a hardware D3D12 adapter draws on WARP, D3D12's own software
+# adapter. Vulkan was only that fallback here, and it compiled in `ash`, `libloading` and the
+# Vulkan backend.
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
 accesskit_windows = { version = "0.35.2", optional = true }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Time"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Time", "Win32_Globalization"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # AT-SPI over D-Bus on its own async-io thread, started only when the desktop's accessibility bus is on.
 accesskit_unix = { version = "0.24.1", optional = true }
 libc = "0.2"
 libloading = "0.8"
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"], optional = true }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"], optional = true }
+futures-util = { version = "0.3", optional = true }
 
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32")))'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["vulkan", "dx12"] }
+# wgpu's Vulkan backend everywhere but Windows (D3D12 there, below) and Apple (Metal).
+[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
 
-[target.'cfg(target_os = "windows")'.dev-dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility"] }
+# build.rs hashes the uber shader's WGSL; the portable code builds without a C compiler.
 
-# A GPU-free device whose surfaces refuse every configuration, for `window::configure`'s test.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-wgpu = { version = "~30.0.1", default-features = false, features = ["noop"] }
+[build-dependencies]
+blake3 = { version = "1", features = ["pure"] }
 
 [lib]
 path = "../../../../rune/crates/rune/src/lib.rs"

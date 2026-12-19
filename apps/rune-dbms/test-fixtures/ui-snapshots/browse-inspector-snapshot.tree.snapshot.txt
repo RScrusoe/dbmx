@@ -99,7 +99,6 @@
 |button|Next|true|false
 |group||true|false
 |group||true|false
-|group|↑ ↓|true|false
 |text||true|false
 |text||true|false
 |button|Copy JSON|true|false
@@ -226,6 +225,7 @@ browse-auto-refresh-menu-trigger|group||true|false
 browse-filter-editor|group||true|false
 browse-find-toggle|button|Find in page|true|false
 browse-grid|grid|Database table rows|true|false
+browse-grid-hscroll|none||true|false
 browse-grid-inspector|group||true|false
 browse-main-column|group||true|false
 browse-page-cluster|group||true|false
@@ -238,7 +238,6 @@ browse-status-footer|group||true|false
 browse-table-heading|heading||true|false
 chevron|icon||true|false
 connection-edit|button|Edit connection|true|false
-content|group||true|false
 context-tab-body-rune-tab-1|group||true|false
 context-tab-close-rune-tab-1|button|Close fixture_events|true|false
 context-tab-color-cap-rune-tab-1|group||true|false
@@ -314,7 +313,6 @@ grid-cell-9-2|text||true|false
 grid-cell-9-3|text||true|false
 grid-cell-9-4|text||false|false
 header|row||true|false
-horizontal|group||true|false
 icon|icon||true|false
 icon|icon||true|false
 icon|icon||true|false
@@ -343,8 +341,6 @@ inner|group||true|false
 input|textbox|Filter row fields|true|false
 input|textbox|Filter tables|true|false
 key0|group||true|false
-key0|group||true|false
-key1|group||true|false
 kit-root|group||true|false
 label|text||true|false
 label|text||true|false
@@ -396,8 +392,8 @@ row-inspector-field-2|group||true|false
 row-inspector-field-3|group||true|false
 row-inspector-field-4|group||true|false
 row-inspector-fields|group||true|false
-row-inspector-fields-scroll-0-|group||true|false
-row-inspector-fields-scroll-0--scroll-area|group||true|false
+row-inspector-fields-scroll-|group||true|false
+row-inspector-fields-scroll--scroll-area|group||true|false
 row-inspector-filter|textbox||true|false
 row-inspector-footer|group||true|false
 row-inspector-header|group||true|false
@@ -415,6 +411,8 @@ row-inspector-value-text-0|text||true|false
 row-inspector-value-text-1|text||true|false
 row-inspector-value-text-2|text||true|false
 row-inspector-value-text-3|text||true|false
+row-inspector-walk-next|button|Next row|true|false
+row-inspector-walk-previous|button|Previous row|true|false
 rows|group||true|false
 rule|group||true|false
 scroll-bar|group||false|false

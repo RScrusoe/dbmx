@@ -144,7 +144,7 @@ fn source_revision<H: CompletionHost>(host: &H) -> Option<u64> {
     editor.text.hash(&mut hasher);
     editor.anchor.hash(&mut hasher);
     editor.focus.hash(&mut hasher);
-    editor.preedit.hash(&mut hasher);
+    editor.preedit().hash(&mut hasher);
     context.profile_id.hash(&mut hasher);
     context.database.hash(&mut hasher);
     (context.access_mode == my_dbms_ffi::ProfileAccessMode::ReadOnly).hash(&mut hasher);
@@ -338,7 +338,7 @@ pub fn accept_selected<H: CompletionHost>(host: &mut H) {
 /// While an IME composition is active, all keys belong to the input method's
 /// candidate picker, so the popup yields them to the editor instead.
 pub fn handle_key<H: CompletionHost>(host: &mut H, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if host.query_model().editor.preedit.is_some() {
+    if host.query_model().editor.is_composing() {
         return false;
     }
     let manual = event.mods.ctrl && matches!(&event.key, Key::Text(s) if s == " ");
@@ -792,7 +792,9 @@ mod tests {
     fn composing_ime_keeps_popup_keys_from_being_consumed() {
         let mut host = FakeHost::default();
         host.model.editor = TextEdit::new("SELECT us");
-        host.model.editor.preedit = Some(("あ".into(), Some((3, 3))));
+        host.model
+            .editor
+            .ime(&rune::Ime::Preedit("あ".into(), Some((3, 3)), Vec::new()));
         host.model.completion.items = vec![suggestion("users"), suggestion("usage")];
         host.model.completion.visible = true;
         host.model.completion.explicit_selection = true;
@@ -809,7 +811,9 @@ mod tests {
         assert_eq!(host.model.completion.selected_index, 0);
         assert!(host.model.completion.explicit_selection);
 
-        host.model.editor.preedit = None;
+        host.model
+            .editor
+            .ime(&rune::Ime::Preedit(String::new(), None, Vec::new()));
         assert!(handle_key(
             &mut host,
             &KeyEvent::from(Key::Down),
