@@ -1,0 +1,166 @@
+|icon||true|false
+|icon||true|false
+|text||true|false
+|group||true|false
+|group||true|false
+|group||true|false
+|heading||true|false
+|text||true|false
+|group||false|false
+|group||true|false
+|group||true|false
+|button|Run options|true|false
+|group||true|false
+|button|Explain options|true|false
+|group||true|false
+|button|Export options|true|false
+|group||false|false
+|group||false|false
+|group||true|false
+|group||true|false
+|text||true|false
+|group||true|false
+|group||false|false
+|text||true|false
+|group||true|false
+|group||true|false
+|text||true|false
+|text||true|false
+|text||true|false
+|icon||true|false
+|group||true|false
+|text||true|false
+|text||true|false
+|text||true|false
+|text||true|false
+|text||true|false
+|group||true|false
+|text||true|false
+|icon||true|false
+|group||true|false
+|group||true|false
+|group||true|false
+|button|Refresh tables|true|false
+|group||false|false
+|text||true|false
+15\|schema:synthetic-query\|column:1:email|columnheader|email|true|false
+15\|schema:synthetic-query\|column:1:email|gridcell||true|false
+access-mode-badge|group||true|false
+add-context-tab|button|New tab|true|false
+app-mounted-overlays|group||true|false
+autofit-flush|none||false|false
+browse-table-heading|heading||true|false
+chevron|icon||true|false
+chevron|icon||true|false
+connection-edit|button|Edit connection|true|false
+context-tab-body-rune-tab-1|group||true|false
+context-tab-close-rune-tab-1|button|Close fixture_events|true|false
+context-tab-color-cap-rune-tab-1|group||true|false
+context-tab-rune-tab-1|tab|fixture_events|true|false
+context-tab-shell|group||true|false
+context-tab-strip|tablist|Context tabs|true|false
+context-tab-strip-frame|group||true|false
+context-tab-strip-hairline|group||true|false
+context-tab-strip-items|group||true|false
+context-tab-strip-scroll|group||true|false
+database-select-trigger|button|fixture_database|true|false
+explain-plan-empty|group||false|false
+fixture_events|listitem|fixture_events|true|false
+grid-cell-0-0|text||true|false
+header|row||true|false
+icon|icon||true|false
+icon|icon||true|false
+icon|icon||true|false
+icon|icon||true|false
+icon|icon||true|false
+icon|icon||true|false
+icon|icon||true|false
+icon|icon||true|false
+icon|icon||true|false
+icon|icon||true|false
+inner|group||true|false
+input|textbox|Go to line|true|false
+input|textbox|Filter tables|true|false
+kit-root|group||true|false
+kit-root|group||true|false
+label|text||true|false
+label|text||true|false
+label|text||true|false
+label|text||true|false
+label|text||true|false
+label|text||true|false
+label|text||true|false
+label|text||true|false
+label|text||true|false
+label|text||true|false
+label|text||true|false
+label|text||true|false
+line|group||true|false
+query-completion-hidden|group||false|false
+query-console|group||true|false
+query-copy-selected|button|Copy rows|true|false
+query-editor-frame|group||true|false
+query-editor-tools-trigger|combobox|Editor tools|true|false
+query-explain|button|Explain|true|false
+query-explain-menu-trigger|group||true|false
+query-export|button|Export|true|false
+query-export-menu-trigger|group||true|false
+query-export-open|button|Export selected…|true|false
+query-export-results-open|button|Export results…|true|false
+query-find-toggle|button|Find in results|true|false
+query-format|button|Format|true|false
+query-goto-line|textbox||true|false
+query-grid|grid|Database table rows|true|false
+query-grid-hscroll|none||true|false
+query-history-open|button|History|true|false
+query-previous-run-hint-hidden|group||false|false
+query-result-sql-hidden|group||false|false
+query-results-actions|group||true|false
+query-results-count|text||true|false
+query-results-footer|group||true|false
+query-row-limit-trigger|combobox|Query row limit|true|false
+query-run-current|button|Run|true|false
+query-run-menu-trigger|group||true|false
+query-status-copy|text||true|false
+query-toggle-scratchpad|button|Scratchpad|true|false
+query-toolbar|group||true|false
+resize|separator|Resize email|true|false
+route-browse|button|Browse|true|false
+route-overview|button|Overview|true|false
+route-settings|listitem|Settings|true|false
+route-sql|button|Query|true|false
+rows|group||true|false
+rule|group||true|false
+sidebar-divider|group||true|false
+sidebar-list|list|Tables|true|false
+sidebar-scroll|group||true|false
+sql-editor|textbox||true|false
+sql-editor-scroll|group||true|false
+sql-results|group||true|false
+sql-results-splitter|group||true|false
+sql-workspace|group||true|false
+start-context-controls|group||true|false
+start-context-controls-scroll|group||true|false
+start-context-toolbar|group||true|false
+start-main-pane|group||true|false
+start-shell|group||true|false
+start-sidebar|group||true|false
+synthetic-query:row:2da157be61bc7217|row||true|false
+table-context|group||true|false
+table-context-count|text||true|false
+table-context-database|text||true|false
+table-context-divider|group||true|false
+table-context-profile|text||true|false
+table-context-status|text||true|false
+table-context-status-dot|group||true|false
+table-context-status-row|group||true|false
+table-reconnect|button|Reconnect|true|false
+table-search|textbox||true|false
+table-section-all|group||true|false
+table-sidebar-list|group||true|false
+title|text||true|false
+value|text||true|false
+value|text||true|false
+value|group||true|false
+value|group||true|false
+viewport|group||true|false

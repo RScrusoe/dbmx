@@ -17,6 +17,9 @@ target/*
 
 # Machine-local secrets and connection bootstrap data
 /.local/
+/.cloudflare/
+# wrangler writes a local account cache into whichever directory it runs from
+.wrangler/
 /SequelAceFavorites.plist
 
 # Xcode / IDE
@@ -36,3 +39,6 @@ ZEN-REVERT.md
 # local dbx review (temp)
 /tmp-dbx-review/
 /ref/
+
+# Local upstream Rune checkout
+/rune/

@@ -1,0 +1,28 @@
+[package]
+name = "rune-kit"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+description = "Generic, themable components for Rune. Components read only semantic tokens (`Kit`); a theme crate supplies them."
+
+[dependencies]
+rune = { path = "../rune", default-features = false }
+# The built-in syntax highlighter: Desktop's own lexers (syntax).
+rune-highlights = { path = "../rune-highlights" }
+rune-mermaid = { path = "../rune-mermaid", optional = true }
+rune-motion = { path = "../rune-motion" }
+# Search's accent folding (`search`): NFD, the data Parley already links.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+unicode-segmentation = "1.13"
+pulldown-cmark = { version = "0.13", default-features = false, optional = true }
+
+[features]
+# `Markdown` and `MarkdownStyle`.
+markdown = ["dep:pulldown-cmark"]
+# Native ```mermaid diagrams in `Markdown` (flowcharts, sequence and state diagrams), and `mermaid`.
+mermaid = ["markdown", "dep:rune-mermaid"]
+# Phase timings for the headless benches (`markdown_resize`).
+frame-profile = ["rune/frame-profile"]
+
+[lib]
+path = "../../../../rune/crates/rune-kit/src/lib.rs"

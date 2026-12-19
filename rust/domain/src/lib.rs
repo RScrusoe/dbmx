@@ -18,6 +18,13 @@ pub enum TlsMode {
     Required,
 }
 
+/// Which database engine a connection profile talks to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectionEngine {
+    MySql,
+    D1,
+}
+
 /// Direction for the one user-selected table sort.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SortDirection {

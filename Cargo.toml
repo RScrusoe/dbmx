@@ -13,6 +13,10 @@ edition = "2021"
 publish = false
 rust-version = "1.75"
 
+# See apps/rune-dbms/Cargo.toml: debuginfo on macOS leaves orphaned .o files in target/.
+[profile.dev]
+debug = false
+
 [profile.release]
 opt-level = 3
 lto = "fat"

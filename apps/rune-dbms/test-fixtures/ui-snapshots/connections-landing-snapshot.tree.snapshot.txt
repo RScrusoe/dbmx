@@ -1,0 +1,180 @@
+|icon||true|false
+|group||true|false
+|group||true|false
+|group||true|false
+|group||true|false
+|icon||true|false
+|text||true|false
+|group||false|false
+|text||true|false
+|group||true|false
+|group||true|false
+|group||true|false
+|group||true|false
+|group||true|false
+|icon||true|false
+|group||true|false
+|group||true|false
+|icon||true|false
+|group||true|false
+|group||true|false
+|icon||true|false
+|group||true|false
+|group||true|false
+|icon||true|false
+|group||true|false
+|group||true|false
+|icon||true|false
+|group||true|false
+|group||true|false
+|icon||true|false
+|group||true|false
+|group||true|false
+|group||true|false
+|icon||true|false
+|group||true|false
+|group||true|false
+|icon||true|false
+|group||true|false
+|group||true|false
+|icon||true|false
+|group||true|false
+|group||true|false
+|icon||true|false
+|button|Browse databases|true|false
+|button|Add connection|true|false
+|group||true|false
+|group||true|false
+|group||true|false
+|text||true|false
+|heading||true|false
+|text||true|false
+|icon||true|false
+|group||true|false
+|group||true|false
+|text||true|false
+|text||true|false
+|text||true|false
+|icon||true|false
+|text||true|false
+|group||true|false
+|group||true|false
+|text||true|false
+|text||true|false
+|group||false|false
+|group||true|false
+|icon||true|false
+|text||true|false
+|group||true|false
+|icon||true|false
+|text||true|false
+|group||true|false
+|icon||true|false
+|text||true|false
+|group||true|false
+|icon||true|false
+|text||true|false
+|group||false|false
+|text||true|false
+|group||true|false
+|icon||true|false
+|text||true|false
+|group||true|false
+|icon||true|false
+|text||true|false
+|group||true|false
+|icon||true|false
+|text||true|false
+|text||true|false
+|group||false|false
+|text||true|false
+|group||true|false
+|icon||true|false
+|text||true|false
+|group||true|false
+|icon||true|false
+|text||true|false
+|group||true|false
+|icon||true|false
+|text||true|false
+|text||true|false
+|group||false|false
+|text||true|false
+|icon||true|false
+|text||true|false
+add-context-tab|button|Maximum 8 tabs|true|false
+app-mounted-overlays|group||true|false
+connection-add|button|Add connection|true|false
+connection-group-Connections|group||true|false
+connection-group-Production|group||true|false
+connection-group-Staging|group||true|false
+connection-group-header-Connections|group||true|false
+connection-group-header-Production|group||true|false
+connection-group-header-Staging|group||true|false
+connection-import|button|Import Sequel Ace favorites|true|false
+connection-profile-fixture-profile-01|button|Demo cluster 01|true|false
+connection-profile-fixture-profile-02|button|Demo cluster 02|true|false
+connection-profile-fixture-profile-03|button|Demo cluster 03|true|false
+connection-profile-fixture-profile-04|button|Demo cluster 04|true|false
+connection-profile-fixture-profile-05|button|Demo cluster 05|true|false
+connection-profile-fixture-profile-06|button|Demo cluster 06|true|false
+connection-profile-fixture-profile-07|button|Demo cluster 07|true|false
+connection-profile-fixture-profile-08|button|Demo cluster 08|true|false
+connection-profile-fixture-profile-09|button|Demo cluster 09|true|false
+connection-profile-fixture-profile-10|button|Demo cluster 10|true|false
+connection-profile-list|list|Connections|true|false
+connection-root-drop|group||true|false
+connection-sidebar|group||true|false
+connection-sidebar-content|group||true|false
+connection-sidebar-scroll|group||true|false
+context-tab-shell|group||true|false
+context-tab-strip|tablist|Context tabs|true|false
+context-tab-strip-frame|group||true|false
+context-tab-strip-hairline|group||true|false
+context-tab-strip-items|group||true|false
+context-tab-strip-scroll|group||true|false
+icon|icon||true|false
+icon|icon||true|false
+kit-root|group||true|false
+label|text||true|false
+label|text||true|false
+quick-connect-card-0|button|Demo cluster 01, tenant_01, orders|true|false
+quick-connect-card-0-access|text||true|false
+quick-connect-card-0-host|text||true|false
+quick-connect-card-0-last-used|text||true|false
+quick-connect-card-0-name|text||true|false
+quick-connect-card-1|button|Demo cluster 02, tenant_02, events|true|false
+quick-connect-card-1-access|text||true|false
+quick-connect-card-1-host|text||true|false
+quick-connect-card-1-last-used|text||true|false
+quick-connect-card-1-name|text||true|false
+quick-connect-card-2|button|Demo cluster 05, tenant_05, customers|true|false
+quick-connect-card-2-access|text||true|false
+quick-connect-card-2-host|text||true|false
+quick-connect-card-2-last-used|text||true|false
+quick-connect-card-2-name|text||true|false
+quick-connect-card-3|button|Demo cluster 08, tenant_08, invoices|true|false
+quick-connect-card-3-access|text||true|false
+quick-connect-card-3-host|text||true|false
+quick-connect-card-3-last-used|text||true|false
+quick-connect-card-3-name|text||true|false
+quick-connect-card-4|button|Demo cluster 03, tenant_03, audit_log|true|false
+quick-connect-card-4-access|text||true|false
+quick-connect-card-4-host|text||true|false
+quick-connect-card-4-last-used|text||true|false
+quick-connect-card-4-name|text||true|false
+quick-connect-footer|group||true|false
+quick-connect-hero|group||true|false
+quick-connect-hero-icon|group||true|false
+quick-connect-landing|group||true|false
+route-browse|button|Browse|true|false
+route-overview|button|Overview|true|false
+route-settings|button|Settings|true|false
+route-sql|button|Query|true|false
+sidebar-divider|group||true|false
+start-context-controls|group||true|false
+start-context-controls-scroll|group||true|false
+start-context-toolbar|group||true|false
+start-main-pane|group||true|false
+start-shell|group||true|false
+start-sidebar|group||true|false

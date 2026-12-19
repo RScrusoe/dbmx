@@ -34,10 +34,10 @@ use std::{
 use my_dbms_connectors::{ConnectorError, DatabaseExplorer, MySqlExplorer};
 use my_dbms_domain::{AccessMode, CellUpdateRequest, ConnectionConfig, PrimaryKeyValue, TlsMode};
 use my_dbms_ffi::{
-    BrowsePageSize, CellUpdateInput, ColumnKind, ConnectionProfileInput, ExplorerEngine,
-    ExplorerError, PrimaryKeyValueInput, ProfileAccessMode, ProfileTlsMode, QueryInput,
-    TableBrowseInput, TableFilterInput, TableFilterOperator, TablePageRecord, TableSortDirection,
-    TableSortInput,
+    BrowsePageSize, CellUpdateInput, ColumnKind, ConnectionProfileInput, DiagnosticsEventOutcome,
+    ExplorerEngine, ExplorerError, PrimaryKeyValueInput, ProfileAccessMode, ProfileEngine,
+    ProfileTlsMode, QueryInput, SchemaFindingSeverity, TableBrowseInput, TableFilterInput,
+    TableFilterOperator, TablePageRecord, TableSortDirection, TableSortInput,
 };
 use my_dbms_persistence::{ConnectionProfileId, PersistentStore};
 
@@ -146,6 +146,8 @@ fn profile_input(
         tls_mode: ProfileTlsMode::Disabled,
         default_database: database.map(ToOwned::to_owned),
         folder: None,
+        engine: ProfileEngine::MySql,
+        d1_account_id: None,
     }
 }
 
@@ -2218,5 +2220,196 @@ fn overview_persists_stats_and_indexes_and_invalidation_clears_them() {
         persisted_schema(&state_path, &profile.id, &env.database, "stats_kitchen"),
         None,
         "profile re-save must tear down its durable schema-cache rows"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 16. Live schema diagnostics (missing primary key + charset mismatch)
+//
+// A dedicated scratch database keeps the exact catalogue assertions in the
+// connector suite untouched. It carries a latin1 table without a primary key
+// and a utf8mb4 table with one, so one bounded metadata scan must report the
+// two distinct finding shapes and nothing for the healthy table.
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+fn schema_diagnostics_reports_missing_index_and_charset() {
+    let env = mysql_env();
+    let (_state_dir, state_path) = state_dir();
+    let scratch = ScratchDatabase::create(&env, "mydbms_schema_probe");
+    mysql_ddl(
+        &env.password,
+        &[
+            format!(
+                "CREATE TABLE `{db}`.`legacy_events` (label VARCHAR(64)) \
+                 ENGINE=InnoDB CHARACTER SET latin1 COLLATE latin1_swedish_ci",
+                db = scratch.name
+            ),
+            format!(
+                "CREATE TABLE `{db}`.`indexed_events` (id INT NOT NULL, PRIMARY KEY (id)) \
+                 ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+                db = scratch.name
+            ),
+        ],
+    );
+
+    let engine = open_engine(&state_path);
+    let profile = engine
+        .save_profile(profile_input(
+            &env,
+            "schema-diag-main",
+            Some(&scratch.name),
+            ProfileAccessMode::ReadOnly,
+        ))
+        .expect("profile saves");
+    let scan = engine
+        .scan_schema(profile.id.clone(), scratch.name.clone())
+        .expect("schema scan runs");
+
+    assert_eq!(scan.tables_examined, 2);
+    assert!(!scan.truncated);
+
+    let missing_pk = scan
+        .findings
+        .iter()
+        .find(|finding| {
+            finding.check_id == "no-primary-key" && finding.object_name == "legacy_events"
+        })
+        .expect("missing primary key finding");
+    assert_eq!(missing_pk.severity, SchemaFindingSeverity::Warning);
+    assert!(missing_pk
+        .suggested_sql
+        .as_deref()
+        .is_some_and(|sql| sql.starts_with("ALTER TABLE") && sql.contains("PRIMARY KEY")));
+
+    let charset = scan
+        .findings
+        .iter()
+        .find(|finding| {
+            finding.check_id == "collation-mismatch" && finding.object_name == "legacy_events"
+        })
+        .expect("charset mismatch finding");
+    assert_eq!(charset.severity, SchemaFindingSeverity::Notice);
+    assert!(charset.explanation.contains("latin1_swedish_ci"));
+    assert!(charset
+        .suggested_sql
+        .as_deref()
+        .is_some_and(|sql| sql.contains("CONVERT TO CHARACTER SET `latin1`")));
+
+    assert!(
+        scan.findings
+            .iter()
+            .all(|finding| finding.object_name != "indexed_events"),
+        "the healthy table must produce no finding"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 17. Diagnostics capture through the FFI engine (spans + parameter handling)
+//
+// The recorder is memory-only and disabled by default. Enabling it from the
+// test host must capture bounded statement spans; bound values are retained as
+// display parameters only, never inlined into the SQL template, and error kinds
+// stay stable categories without server text.
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+fn diagnostics_capture_records_spans_and_redacts_params() {
+    let env = mysql_env();
+    let (_state_dir, state_path) = state_dir();
+    let engine = open_engine(&state_path);
+
+    let initially = engine.diagnostics_snapshot(50);
+    assert!(!initially.stats.enabled);
+    assert!(initially.events.is_empty());
+
+    engine.diagnostics_clear();
+    engine.diagnostics_set_enabled(true);
+    let profile = engine
+        .save_profile(profile_input(
+            &env,
+            "diag-main",
+            Some(&env.database),
+            ProfileAccessMode::ReadWrite,
+        ))
+        .expect("profile saves");
+
+    let sentinel = "DIAGNOSTICS_SENTINEL_🚀";
+    let mut request = browse_input(0);
+    request.filters = vec![TableFilterInput {
+        column: "name".to_owned(),
+        operator: TableFilterOperator::Contains,
+        value: Some(sentinel.to_owned()),
+        second_value: None,
+    }];
+    engine
+        .browse_page_in_session(
+            "tab-diag".to_owned(),
+            profile.id.clone(),
+            env.database.clone(),
+            "background_workflow".to_owned(),
+            request,
+            false,
+            None,
+        )
+        .expect("diagnostics browse succeeds");
+    assert!(
+        engine
+            .execute_query(
+                profile.id.clone(),
+                env.database.clone(),
+                QueryInput {
+                    sql: "SELECT definitely_missing_column FROM wide_rows".to_owned(),
+                    row_limit: 10,
+                },
+            )
+            .is_err(),
+        "a server-rejected statement must surface as an error"
+    );
+
+    let snapshot = engine.diagnostics_snapshot(100);
+    assert!(snapshot.stats.enabled);
+    assert!(snapshot.stats.statement_count >= 2);
+    assert!(!snapshot.events.is_empty());
+
+    let page = snapshot
+        .events
+        .iter()
+        .find(|event| event.operation == "fetch table page")
+        .expect("a browse must record a statement span");
+    assert_eq!(page.database.as_deref(), Some(env.database.as_str()));
+    assert_eq!(page.table.as_deref(), Some("background_workflow"));
+    assert_eq!(page.outcome, DiagnosticsEventOutcome::Success);
+    let sql = page.sql.as_deref().unwrap_or_default();
+    assert!(sql.contains('?'), "SQL must be a bound template: {sql}");
+    assert!(
+        !sql.contains(sentinel),
+        "a bound value must never be inlined into the SQL template"
+    );
+    assert!(
+        page.parameters.iter().any(|value| value == sentinel),
+        "the bound value is retained only in diagnostics display parameters"
+    );
+
+    let failed = snapshot
+        .events
+        .iter()
+        .find(|event| event.outcome == DiagnosticsEventOutcome::Error)
+        .expect("the rejected statement must record an error outcome");
+    let kind = failed.error_kind.as_deref().unwrap_or_default();
+    assert!(!kind.is_empty(), "errors carry a stable category");
+    assert!(
+        !kind.contains("definitely_missing_column"),
+        "an error kind must not echo server text: {kind}"
+    );
+
+    engine.diagnostics_set_enabled(false);
+    let after = engine.diagnostics_snapshot(50);
+    assert!(!after.stats.enabled);
+    assert!(
+        after.events.is_empty(),
+        "disabling must clear retained events"
     );
 }

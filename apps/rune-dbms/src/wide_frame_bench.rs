@@ -1,0 +1,118 @@
+//! F-113 / T-104 R2 step 1: wide-table build+layout frame timing.
+//!
+//! Measurement only. Uses the pinned Rune headless `Runtime`: each sample forces a
+//! view rebuild (`invalidate`) and times `frame`, which re-runs the view, lays it
+//! out and builds the frame's instances. No GPU paint, no database, no new deps.
+
+use crate::*;
+use std::time::Instant;
+
+const ROWS: usize = 25;
+const WINDOW: (f32, f32) = (1280.0, 800.0);
+
+fn wide_page(columns: usize) -> TablePageRecord {
+    let mut metadata = vec![TableColumnRecord {
+        name: "id".into(),
+        data_type: "BIGINT".into(),
+        nullable: false,
+        column_key: "PRI".into(),
+        is_auto_increment: true,
+    }];
+    let mut chunks = vec![ColumnChunk {
+        kind: ColumnKind::SignedInteger,
+        null_bitmap: Vec::new(),
+        int64_values: (0..ROWS as i64).collect(),
+        float64_values: Vec::new(),
+        string_values: Vec::new(),
+        binary_values: Vec::new(),
+        truncated_bitmap: Vec::new(),
+    }];
+    for column in 1..columns {
+        metadata.push(TableColumnRecord {
+            name: format!("col_{column:04}"),
+            data_type: "VARCHAR(64)".into(),
+            nullable: true,
+            column_key: String::new(),
+            is_auto_increment: false,
+        });
+        chunks.push(ColumnChunk {
+            kind: ColumnKind::Text,
+            null_bitmap: Vec::new(),
+            int64_values: Vec::new(),
+            float64_values: Vec::new(),
+            string_values: (0..ROWS)
+                .map(|row| format!("value-{row}-{column}"))
+                .collect(),
+            binary_values: Vec::new(),
+            truncated_bitmap: Vec::new(),
+        });
+    }
+    TablePageRecord {
+        columns: Some(metadata),
+        column_chunks: chunks,
+        offset: 0,
+        page_size: ROWS as u32,
+        has_more: false,
+        connection_acquire_ms: 0,
+        metadata_ms: 0,
+        query_decode_ms: 0,
+        pool_reused: false,
+        row_count: ROWS as u32,
+        column_count: columns as u32,
+        schema_generation: 1,
+        effective_sort: None,
+    }
+}
+
+fn wide_state(columns: usize) -> State {
+    let mut state = State::default();
+    fixture_grid_scene(&mut state);
+    let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+    let prepared = grid::prepare_page(key.clone(), &wide_page(columns), None)
+        .expect("wide benchmark fixture is valid");
+    state.grid.install_page(prepared);
+    state.grid_key = Some(key);
+    state
+}
+
+fn measure(columns: usize) -> (f64, f64, usize) {
+    let mut runtime = rune::Runtime::new(
+        wide_state(columns),
+        crate::view,
+        WINDOW,
+        rune::Env::new(true, 1.0),
+    );
+    for _ in 0..5 {
+        runtime.invalidate();
+        runtime.frame(1.0 / 120.0);
+    }
+    let frames = if columns <= 200 { 60 } else { 24 };
+    let mut samples = Vec::with_capacity(frames);
+    for _ in 0..frames {
+        runtime.invalidate();
+        let started = Instant::now();
+        runtime.frame(1.0 / 120.0);
+        samples.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples.sort_by(f64::total_cmp);
+    let p50 = samples[samples.len() / 2];
+    let p95 = samples[(samples.len() * 95) / 100];
+    (p50, p95, samples.len())
+}
+
+#[test]
+#[ignore = "reports frame timings; run explicitly with --ignored --nocapture"]
+fn wide_table_build_layout_frame_benchmark() {
+    println!(
+        "wide-table build+layout frame benchmark: {ROWS} rows, {:?} window, forced view rebuild each frame",
+        WINDOW
+    );
+    println!("columns | samples |   p50 ms |   p95 ms | 120Hz budget 8.33ms");
+    for columns in [60usize, 200, 500, 1000] {
+        let (p50, p95, samples) = measure(columns);
+        println!(
+            "{columns:>7} | {samples:>7} | {p50:>8.3} | {p95:>8.3} | {}",
+            if p95 <= 8.33 { "within" } else { "MISSED" }
+        );
+    }
+}

@@ -4,7 +4,6 @@
 # Usage:
 #   ./scripts/test-integration.sh            # ensure mysql, seed, cargo test, teardown
 #   ./scripts/test-integration.sh --keep     # leave the container running for iteration
-#   ./scripts/test-integration.sh --swift    # additionally run Swift live-engine tests
 set -eu
 
 project_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -18,11 +17,9 @@ image="mysql:8.0"
 seed_file="$project_root/tests/support/mysql_seed.sql"
 
 keep=0
-run_swift=0
 for arg in "$@"; do
     case "$arg" in
         --keep) keep=1 ;;
-        --swift) run_swift=1 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
@@ -98,8 +95,6 @@ while :; do
 done
 
 export MYDBMS_TEST_MYSQL_URL="mysql://root:${root_password}@127.0.0.1:${host_port}/${database}"
-# Swift live tests use the same disposable endpoint but open their own state
-# file, so the generated bindings exercise the real engine boundary.
 export MYDBMS_IT_ENGINE_URL="$MYDBMS_TEST_MYSQL_URL"
 # Legacy discrete-variable contract used by older #[ignore] tests.
 export MYSQL_TEST_HOST="127.0.0.1"
@@ -111,15 +106,6 @@ export MYSQL_TEST_DATABASE="$database"
 status=0
 echo "running cargo integration tests (--ignored) ..."
 cargo test --locked --workspace -- --ignored || status=$?
-
-if [ "$run_swift" -eq 1 ]; then
-    export CLANG_MODULE_CACHE_PATH="$project_root/.build/clang-module-cache"
-    export SWIFTPM_MODULECACHE_OVERRIDE="$CLANG_MODULE_CACHE_PATH"
-    export MYDBMS_IT_STATE_PATH="$(mktemp -d)/state.sqlite"
-    echo "running swift live-engine tests ..."
-    swift test --disable-sandbox -Xswiftc -warnings-as-errors \
-        --filter LiveEngineInteractionTests || status=$?
-fi
 
 if [ "$keep" -eq 1 ]; then
     echo "keeping $container_name running (connect: mysql -h 127.0.0.1 -P $host_port -u root -p)"

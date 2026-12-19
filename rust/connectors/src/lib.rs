@@ -2,33 +2,107 @@
 
 use std::{
     fmt::Write as _,
+    future::Future,
     io::ErrorKind,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 use futures_util::StreamExt;
 use my_dbms_domain::{
-    AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator, QueryRequest,
-    RowDeleteRequest, SortDirection, TableBrowseRequest, TableExportRequest, TableFilter,
-    TableSort, TlsMode,
+    AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
+    PrimaryKeyValue, QueryRequest, RowDeleteRequest, SortDirection, TableBrowseRequest,
+    TableExportRequest, TableFilter, TableSort, TlsMode,
 };
 use sqlx::{
     mysql::{
         MySql, MySqlColumn, MySqlConnectOptions, MySqlConnection, MySqlDatabaseError, MySqlPool,
         MySqlPoolOptions, MySqlRow, MySqlSslMode,
     },
-    pool::PoolConnection,
+    pool::{PoolConnection, PoolConnectionMetadata},
     Column as _, Executor as _, Row, Statement as _, TypeInfo as _,
 };
 use thiserror::Error;
 
 pub mod completion;
+pub mod cross_tenant_compare;
+pub mod d1;
+pub mod data_quality;
 pub mod diagnostics;
+pub mod explain_tree;
+pub mod object_search;
+pub mod query_cancel;
+pub mod schema_diagnostics;
+pub mod triggers;
+
+pub use query_cancel::{cancel_mysql_query, MysqlCancelOutcome};
 
 use diagnostics::{DiagnosticDetails, DiagnosticOutcome, DiagnosticsRecorder};
 
 /// Stable identifier for this workspace component.
 pub const COMPONENT_NAME: &str = "connectors";
+
+/// The numeric prefix of a `MySQL` `SELECT VERSION()` string. Distribution
+/// suffixes such as `-log` or `-MariaDB` are intentionally ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ServerVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+impl ServerVersion {
+    /// `EXPLAIN ANALYZE` was introduced in `MySQL` 8.0.18.
+    pub const EXPLAIN_ANALYZE_MIN: Self = Self {
+        major: 8,
+        minor: 0,
+        patch: 18,
+    };
+
+    /// `EXPLAIN FORMAT=TREE` was introduced in `MySQL` 8.0.16.
+    pub const EXPLAIN_TREE_MIN: Self = Self {
+        major: 8,
+        minor: 0,
+        patch: 16,
+    };
+
+    #[must_use]
+    pub fn supports_explain_analyze(self) -> bool {
+        self >= Self::EXPLAIN_ANALYZE_MIN
+    }
+
+    #[must_use]
+    pub fn supports_explain_tree(self) -> bool {
+        self >= Self::EXPLAIN_TREE_MIN
+    }
+}
+
+fn parse_version_component(raw: Option<&str>) -> Option<u32> {
+    let Some(raw) = raw else {
+        return Some(0);
+    };
+    let digits = raw
+        .as_bytes()
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits == 0 {
+        return None;
+    }
+    raw[..digits].parse().ok()
+}
+
+/// Parses the leading `major.minor.patch` of a server version string. Missing
+/// trailing components default to zero; non-numeric text is rejected.
+#[must_use]
+pub fn parse_mysql_version(text: &str) -> Option<ServerVersion> {
+    let mut components = text.trim().split('.');
+    Some(ServerVersion {
+        major: parse_version_component(components.next())?,
+        minor: parse_version_component(components.next())?,
+        patch: parse_version_component(components.next())?,
+    })
+}
 
 /// Catalog results are bounded in memory, while remaining large enough for the
 /// multi-tenant clusters this application is designed to inspect.
@@ -36,6 +110,11 @@ pub const MAX_LIST_RESULTS: u32 = 5_000;
 const MAX_PAGE_ROWS: u32 = 500;
 const ALLOWED_PAGE_ROWS: [u32; 4] = [25, 50, 100, 200];
 const MAX_PREVIEW_CHARACTERS: u32 = 1_024;
+/// Preview bound for cells of `EXPLAIN FORMAT=JSON` result pages. Realistic
+/// plan JSON exceeds the ordinary grid cell bound, so the engine uses this
+/// wider — but still bounded — limit for EXPLAIN statements. `truncated` is
+/// still reported when a plan exceeds it, so callers can reject partial JSON.
+pub const MAX_EXPLAIN_PREVIEW_CHARACTERS: u32 = 64 * 1024;
 const MAX_FILTER_CHARACTERS: usize = 4_096;
 /// Upper bound on how many comma-separated values one `IN` / `NOT IN` filter
 /// may carry. Well beyond any hand-typed list, but small enough to keep one
@@ -61,13 +140,33 @@ pub const MAX_QUERY_TEXT_CHARACTERS: usize = 32_768;
 /// Ad-hoc queries reuse the browse page bound so one result page can never
 /// exhaust memory.
 pub const MAX_QUERY_ROWS: u32 = MAX_PAGE_ROWS;
+/// Hard cap on rows buffered in memory for one ad-hoc query continuation. A
+/// continuation decodes this many rows once and serves later pages from that
+/// bounded snapshot; it never re-executes or rewrites the user's SQL.
+pub const MAX_QUERY_CONTINUATION_ROWS: u32 = 5_000;
 /// Default connect timeout, used when a [`ConnectionConfig`] does not carry
 /// an explicit override.
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u32 = 10;
 /// Default page/general query timeout, used when a [`ConnectionConfig`] does
-/// not carry an explicit override.
-pub const DEFAULT_QUERY_TIMEOUT_SECS: u32 = 60;
+/// not carry an explicit override. Explicit user-requested database sorts use
+/// the wider explicit-sort budget instead.
+pub const DEFAULT_QUERY_TIMEOUT_SECS: u32 = 15;
+/// Floor for an explicit user-requested database sort: unindexed investigation
+/// sorts can take far longer than an ordinary bounded page query.
+const EXPLICIT_SORT_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Substring scans cannot use a normal index, so their page budget is widened.
+const CONTAINS_QUERY_TIMEOUT_MULTIPLIER: u32 = 3;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_POOL_CONNECTIONS: u32 = 4;
+/// One repeatable read view for the whole multi-page export. `READ ONLY` is
+/// compatible with the session-level read-only default applied at connect.
+const EXPORT_SNAPSHOT_START: &str = "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY";
+const EXPORT_SNAPSHOT_ROLLBACK: &str = "ROLLBACK";
+const EXPORT_SNAPSHOT_WARNINGS: &str = "SELECT @@warning_count";
+/// An idle connection older than this is pinged once before it is handed out.
+/// Back-to-back queries never pay for a ping; 240s idle reaping stays in place.
+const LIVENESS_PING_IDLE_THRESHOLD: Duration = Duration::from_secs(30);
+const LIVENESS_PING_TIMEOUT: Duration = Duration::from_secs(2);
 // Drops pool connections that sat idle for this long before the MySQL
 // server's own `wait_timeout` kills them from underneath us, so acquiring a
 // connection never races a server-side close. No ping is added to the hot
@@ -80,6 +179,11 @@ const EXACT_COUNT_ROW_LIMIT: u64 = 1_000_000;
 /// A row count is an enrichment, not the page. It degrades to nothing rather
 /// than holding a connection for as long as an ordinary query may.
 const COUNT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Capturing the server connection id of an in-flight ad-hoc query is an
+/// enrichment for `KILL QUERY`, never a correctness dependency. A short bound
+/// keeps a slow metadata round-trip from adding meaningful latency to every
+/// query; on timeout the id is simply left unset.
+const CONNECTION_ID_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const POOL_MAX_LIFETIME: Duration = Duration::from_secs(1_800);
 const STATEMENT_CACHE_CAPACITY: usize = 300;
 
@@ -109,6 +213,18 @@ pub struct ColumnDescription {
     pub is_auto_increment: bool,
 }
 
+/// One single-column foreign key from the in-memory schema catalog.
+///
+/// Composite constraints are deliberately omitted: a related-row jump needs an
+/// unambiguous column-to-column mapping, so only keys with exactly one source
+/// column and one referencing constraint are retained by extraction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForeignKeyDescription {
+    pub column: String,
+    pub referenced_table: String,
+    pub referenced_column: String,
+}
+
 /// A typed, bounded value returned for one visible table cell.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TableCellValue {
@@ -125,6 +241,22 @@ pub enum TableCellValue {
     DateTime(String),
     Time(String),
     Json { value: String, truncated: bool },
+}
+
+/// Rust-only outcome of one optimistic-concurrency cell write. Deliberately
+/// not a `UniFFI` record: only the Rune app calls the guarded entry point, so
+/// the Swift ABI is unchanged.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GuardedCellUpdateOutcome {
+    /// The value still matched the loaded snapshot and the `UPDATE` committed.
+    Written,
+    /// The server value changed since the page was loaded. Nothing was written;
+    /// the UI can present the three values and ask for an explicit choice.
+    Conflict {
+        loaded: Option<String>,
+        server: Option<String>,
+        mine: Option<String>,
+    },
 }
 
 /// One complete index definition as reported by `information_schema`.
@@ -198,10 +330,25 @@ pub struct TableExportPage {
     pub page_size: u32,
     pub has_more: bool,
     /// The last row's primary key, to start the following page. `None` when the
-    /// table has no primary key (the caller then advances by row count, which
-    /// is the only stable option left) and `None` once the table is exhausted.
+    /// table has no primary key or a binary key column (the caller then advances
+    /// by row count, the only correct option left) and `None` once the table is
+    /// exhausted.
     pub next_primary_key: Option<Vec<my_dbms_domain::PrimaryKeyValue>>,
     pub metrics: TableLoadMetrics,
+}
+
+/// One bounded grid page that can continue by primary key instead of by row
+/// offset. Rust-only: it is deliberately not a `UniFFI` record so the native app
+/// contract stays unchanged until a future product decision wires the cursor
+/// through the exported browse request and page records.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeysetBrowsePage {
+    /// The ordinary bounded grid page, identical in shape to an OFFSET page.
+    pub page: TablePage,
+    /// Exclusive lower bound for the following page. `None` when the table has
+    /// no usable key, a custom sort is active, this is an explicit page jump,
+    /// or the table is exhausted.
+    pub next_primary_key: Option<Vec<PrimaryKeyValue>>,
 }
 
 /// How many rows the current browse request matches in total.
@@ -256,6 +403,8 @@ pub enum ConnectorError {
     CellDecode,
     #[error("query statement is not allowed on this connection")]
     InvalidQuery,
+    #[error("{operation} is not supported on this connection")]
+    UnsupportedOperation { operation: &'static str },
     #[error("write statement affected {actual} rows; expected {expected}")]
     RowCountMismatch { expected: u64, actual: u64 },
 }
@@ -289,6 +438,52 @@ fn map_sqlx_error(error: &sqlx::Error, operation: &'static str) -> ConnectorErro
     } else {
         ConnectorError::DatabaseOperation { operation }
     }
+}
+
+/// Pool counters sampled at the moment an acquire timed out. Kept as a small
+/// value type so the saturation rule is unit-testable without a live server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PoolStateAtFailure {
+    pub size: u32,
+    pub idle: u32,
+}
+
+fn is_pool_saturated(state: PoolStateAtFailure) -> bool {
+    state.size >= MAX_POOL_CONNECTIONS && state.idle == 0
+}
+
+/// Maps one `sqlx` failure using the owning pool's state at failure time.
+///
+/// A `PoolTimedOut` with every connection checked out and none idle means the
+/// pool is merely saturated: the timeout-class error is returned so callers
+/// keep the healthy pool and skip the fresh-state retry. Any other
+/// `PoolTimedOut` (the pool is below its cap, so a connect is hanging on a
+/// dropped VPN) stays `ConnectionFailed` with today's retry/reconnect path.
+/// Callers without pool state keep the historical mapping verbatim.
+pub fn map_sqlx_error_with_pool_state(
+    error: &sqlx::Error,
+    operation: &'static str,
+    state: Option<PoolStateAtFailure>,
+) -> ConnectorError {
+    if matches!(error, sqlx::Error::PoolTimedOut) && state.is_some_and(is_pool_saturated) {
+        return ConnectorError::OperationTimedOut { operation };
+    }
+    map_sqlx_error(error, operation)
+}
+
+fn map_acquire_error(
+    pool: &MySqlPool,
+    error: &sqlx::Error,
+    operation: &'static str,
+) -> ConnectorError {
+    map_sqlx_error_with_pool_state(
+        error,
+        operation,
+        Some(PoolStateAtFailure {
+            size: pool.size(),
+            idle: u32::try_from(pool.num_idle()).unwrap_or(u32::MAX),
+        }),
+    )
 }
 
 /// Minimal explorer interface, allowing callers to inject a fake in tests.
@@ -334,6 +529,22 @@ pub trait DatabaseExplorer {
         columns: &[ColumnDescription],
         request: &TableBrowseRequest,
     ) -> Result<TablePage, ConnectorError>;
+    /// Rust-only multi-key variant of [`DatabaseExplorer::fetch_page_with_columns`].
+    /// `extra_sorts` are validated secondary keys appended after the request's
+    /// primary sort, in descending priority. The default ignores them so every
+    /// existing connector keeps its single-sort behavior unchanged.
+    async fn fetch_page_with_columns_and_sorts(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+        extra_sorts: &[TableSort],
+    ) -> Result<TablePage, ConnectorError> {
+        let _ = extra_sorts;
+        self.fetch_page_with_columns(database, table, columns, request)
+            .await
+    }
     /// Reads one page of complete row values for a complete-table export.
     ///
     /// Deliberately not [`Self::fetch_page_with_columns`]: this projects no
@@ -456,6 +667,14 @@ pub struct MySqlExplorer {
     access_mode: AccessMode,
     diagnostics: std::sync::Arc<DiagnosticsRecorder>,
     query_timeout: Duration,
+    /// Server connection id of the pooled connection most recently used by an
+    /// ad-hoc query on this profile. Shared across clones of this explorer and
+    /// kept only for the lifetime of the process; never persisted. Captured so
+    /// an explicit `KILL QUERY` can target the connection running a query.
+    query_connection_id: std::sync::Arc<Mutex<Option<u64>>>,
+    /// Process-lifetime memo of `SELECT VERSION()` for this profile. Shared
+    /// across clones; never persisted and never prewarmed.
+    server_version: std::sync::Arc<OnceLock<ServerVersion>>,
 }
 
 impl MySqlExplorer {
@@ -477,6 +696,11 @@ impl MySqlExplorer {
         self.pool.size()
     }
 
+    #[cfg(test)]
+    pub(crate) fn pool_for_test(&self) -> &MySqlPool {
+        &self.pool
+    }
+
     /// Opens a pool using a caller-owned diagnostics recorder. The recorder is
     /// off by default; cloning this shared handle occurs only during pool
     /// construction, never per query.
@@ -488,6 +712,15 @@ impl MySqlExplorer {
     pub async fn connect_with_diagnostics(
         config: &ConnectionConfig,
         diagnostics: std::sync::Arc<DiagnosticsRecorder>,
+    ) -> Result<Self, ConnectorError> {
+        Self::connect_with_liveness_threshold(config, diagnostics, LIVENESS_PING_IDLE_THRESHOLD)
+            .await
+    }
+
+    async fn connect_with_liveness_threshold(
+        config: &ConnectionConfig,
+        diagnostics: std::sync::Arc<DiagnosticsRecorder>,
+        idle_threshold: Duration,
     ) -> Result<Self, ConnectorError> {
         let started = Instant::now();
         let tls_mode = match config.tls_mode {
@@ -514,16 +747,7 @@ impl MySqlExplorer {
             return Err(ConnectorError::InvalidIdentifier { kind: "host" });
         }
 
-        let options = MySqlConnectOptions::new()
-            .host(&config.host)
-            .port(config.port)
-            .username(&config.username)
-            .password(&config.password)
-            .ssl_mode(to_sqlx_tls_mode(config.tls_mode))
-            .statement_cache_capacity(STATEMENT_CACHE_CAPACITY)
-            // Pin the session clock so TIMESTAMP values arrive as
-            // deterministic UTC regardless of server defaults.
-            .timezone(Some("+00:00".to_string()));
+        let options = mysql_connect_options(config);
         let connect_timeout = Duration::from_secs(u64::from(
             config
                 .connect_timeout_secs
@@ -539,10 +763,13 @@ impl MySqlExplorer {
         // page by a full handshake. One keeps a connection ready for the page
         // that opens first; the pool grows on demand for concurrent queries.
         let pool_options = MySqlPoolOptions::new()
-            .max_connections(4)
+            .max_connections(MAX_POOL_CONNECTIONS)
             .min_connections(1)
             .acquire_timeout(ACQUIRE_TIMEOUT)
             .test_before_acquire(false)
+            .before_acquire(move |connection, metadata| {
+                before_acquire_liveness_with_threshold(connection, &metadata, idle_threshold)
+            })
             .idle_timeout(Some(POOL_IDLE_TIMEOUT))
             .max_lifetime(Some(POOL_MAX_LIFETIME));
         // Server-side enforcement, not just client policy: every connection a
@@ -594,6 +821,8 @@ impl MySqlExplorer {
             access_mode: config.access_mode,
             diagnostics,
             query_timeout,
+            query_connection_id: std::sync::Arc::new(Mutex::new(None)),
+            server_version: std::sync::Arc::new(OnceLock::new()),
         })
     }
 
@@ -605,6 +834,8 @@ impl MySqlExplorer {
             access_mode: AccessMode::ReadWrite,
             diagnostics: std::sync::Arc::new(DiagnosticsRecorder::new()),
             query_timeout: Duration::from_secs(u64::from(DEFAULT_QUERY_TIMEOUT_SECS)),
+            query_connection_id: std::sync::Arc::new(Mutex::new(None)),
+            server_version: std::sync::Arc::new(OnceLock::new()),
         }
     }
 
@@ -616,7 +847,56 @@ impl MySqlExplorer {
             access_mode,
             diagnostics: std::sync::Arc::new(DiagnosticsRecorder::new()),
             query_timeout: Duration::from_secs(u64::from(DEFAULT_QUERY_TIMEOUT_SECS)),
+            query_connection_id: std::sync::Arc::new(Mutex::new(None)),
+            server_version: std::sync::Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Reads and parses the server version once per profile, memoizing the
+    /// result for the lifetime of the process. A failed query is not memoized,
+    /// so a transient connection problem can be retried on the next call.
+    pub async fn server_version(&self) -> Option<ServerVersion> {
+        if let Some(version) = self.server_version.get() {
+            return Some(*version);
+        }
+        let raw: Option<String> = sqlx::query_scalar("SELECT VERSION()")
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()?;
+        let version = parse_mysql_version(raw.as_deref()?)?;
+        // Two concurrent callers may both fetch; either value is identical and
+        // `OnceLock` keeps the first one deterministically.
+        let _ = self.server_version.set(version);
+        Some(version)
+    }
+
+    /// Records the server connection id of the pooled connection that is about
+    /// to run an ad-hoc query. Only ids in the non-zero `u32` range accepted by
+    /// `KILL QUERY` are stored; a poisoned lock is ignored rather than failing
+    /// the query. Shared across clones of this explorer.
+    fn remember_query_connection_id(&self, connection_id: u64) {
+        if crate::query_cancel::valid_connection_id(connection_id) {
+            if let Ok(mut guard) = self.query_connection_id.lock() {
+                *guard = Some(connection_id);
+            }
+        }
+    }
+
+    /// Server connection id of the most recent ad-hoc query's connection, or
+    /// `None` when no ad-hoc query has run yet (or its id could not be read).
+    ///
+    /// This is a point-in-time snapshot of the last query's connection, not a
+    /// live handle: with concurrent ad-hoc queries on one profile the last
+    /// capture wins, and after a query completes the pool may reuse its id for
+    /// unrelated work. It is intended for the single in-flight query the UI
+    /// lets the user cancel.
+    #[must_use]
+    pub fn last_query_connection_id(&self) -> Option<u64> {
+        self.query_connection_id
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
     }
 
     /// Reads the optimizer's estimate for how many rows the count query will
@@ -634,6 +914,7 @@ impl MySqlExplorer {
         table: &str,
         count_sql: &str,
         filter_values: &[&str],
+        count_timeout: CountTimeout,
     ) -> Result<u64, ConnectorError> {
         let sql = format!("EXPLAIN {count_sql}");
         let mut span =
@@ -647,11 +928,9 @@ impl MySqlExplorer {
         for value in filter_values {
             query = query.bind(*value);
         }
-        let rows = tokio::time::timeout(COUNT_QUERY_TIMEOUT, query.fetch_all(&mut **connection))
+        let rows = count_timeout
+            .wait("estimate rows", query.fetch_all(&mut **connection))
             .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "estimate rows",
-            })
             .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "estimate rows")));
         let rows = complete_diagnostic(&self.diagnostics, span, rows, |rows| DiagnosticDetails {
             rows: Some(rows.len() as u64),
@@ -661,16 +940,17 @@ impl MySqlExplorer {
         Ok(rows.first().map_or(0, explained_row_estimate))
     }
 
-    /// Acquires one connection for a count enrichment under the short count
-    /// timeout. Counts degrade to nothing rather than holding a connection
-    /// as long as an ordinary query may.
-    async fn acquire_count_connection(&self) -> Result<PoolConnection<MySql>, ConnectorError> {
-        tokio::time::timeout(COUNT_QUERY_TIMEOUT, self.pool.acquire())
-            .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "acquire connection",
-            })?
-            .map_err(|error| map_sqlx_error(&error, "acquire connection"))
+    /// Acquires one connection for a count enrichment under the count budget
+    /// derived from the request filters. Counts degrade to nothing rather
+    /// than holding a connection as long as an ordinary query may.
+    async fn acquire_count_connection(
+        &self,
+        count_timeout: CountTimeout,
+    ) -> Result<PoolConnection<MySql>, ConnectorError> {
+        count_timeout
+            .wait("acquire connection", self.pool.acquire())
+            .await?
+            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))
     }
 
     /// Runs the measured `COUNT(*)` for one already-built count query.
@@ -681,6 +961,7 @@ impl MySqlExplorer {
         table: &str,
         count_sql: &str,
         filter_values: &[&str],
+        count_timeout: CountTimeout,
     ) -> Result<TableRowCount, ConnectorError> {
         let mut span = self.diagnostics.begin_statement(
             "count rows",
@@ -697,11 +978,9 @@ impl MySqlExplorer {
         for value in filter_values {
             query = query.bind(*value);
         }
-        let counted = tokio::time::timeout(COUNT_QUERY_TIMEOUT, query.fetch_one(&mut **connection))
+        let counted = count_timeout
+            .wait("count rows", query.fetch_one(&mut **connection))
             .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "count rows",
-            })
             .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "count rows")));
         let counted =
             complete_diagnostic(&self.diagnostics, span, counted, |_| DiagnosticDetails {
@@ -740,6 +1019,34 @@ impl MySqlExplorer {
         validate_identifier(database, "database")?;
         validate_identifier(table, "table")?;
         fetch_primary_key_columns(
+            &self.pool,
+            database,
+            table,
+            &self.diagnostics,
+            self.query_timeout,
+        )
+        .await
+    }
+
+    /// Fetches the table's unambiguous single-column foreign keys.
+    ///
+    /// The result belongs to the in-memory schema tier only: it is never
+    /// written to durable state. Composite constraints and columns referenced
+    /// by more than one constraint are dropped so a related-row jump can never
+    /// guess which target table to open.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable connector error for an invalid identifier or a failed
+    /// or timed-out metadata query.
+    pub async fn foreign_keys(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Vec<ForeignKeyDescription>, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+        fetch_foreign_keys(
             &self.pool,
             database,
             table,
@@ -896,74 +1203,166 @@ impl MySqlExplorer {
             metadata_ms,
         ))
     }
+
+    /// Executes a read-only plan statement as one raw `COM_QUERY` and returns
+    /// its result set as an ordinary bounded page. `COM_STMT_PREPARE` reports
+    /// zero columns for `EXPLAIN`/`DESCRIBE`, so the prepared executor cannot
+    /// see the plan; the raw stream is the only way to keep it.
+    async fn execute_plan_statement(
+        &self,
+        connection: &mut PoolConnection<MySql>,
+        database: &str,
+        request: &QueryRequest,
+        connection_acquire_ms: u64,
+        metadata_ms: u64,
+    ) -> Result<TablePage, ConnectorError> {
+        let query_started = Instant::now();
+        let mut columns: Vec<ColumnDescription> = Vec::new();
+        let mut kinds: Vec<ColumnKind> = Vec::new();
+        let mut rows: Vec<Vec<TableCellValue>> =
+            Vec::with_capacity(usize::try_from(request.row_limit).unwrap_or(usize::MAX));
+        let mut has_more = false;
+        let fetch_limit = request.row_limit.saturating_add(1);
+        let preview_limit = query_result_preview_limit(&request.sql);
+        let collect = async {
+            let mut stream = sqlx::raw_sql(&request.sql).fetch(&mut **connection);
+            while let Some(row) = stream.next().await {
+                let row = row.map_err(|error| map_sqlx_error(&error, "run query"))?;
+                if columns.is_empty() {
+                    columns = row
+                        .columns()
+                        .iter()
+                        .map(result_column_description)
+                        .collect();
+                    validate_visible_columns(&columns)?;
+                    kinds = column_kinds(&columns);
+                }
+                rows.push(decode_query_row_with_limit(&row, &kinds, preview_limit)?);
+                if rows.len() >= fetch_limit as usize {
+                    has_more = true;
+                    break;
+                }
+            }
+            Ok::<(), ConnectorError>(())
+        };
+        let run_span =
+            self.diagnostics
+                .begin_statement("run query", Some(database), None, &request.sql, 0);
+        let run_result = tokio::time::timeout(self.query_timeout, collect)
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "run query",
+            })
+            .and_then(|result| result);
+        complete_diagnostic(&self.diagnostics, run_span, run_result, |()| {
+            DiagnosticDetails {
+                rows: Some(rows.len() as u64),
+                columns: Some(columns.len() as u64),
+                ..DiagnosticDetails::default()
+            }
+        })?;
+        rows.truncate(request.row_limit as usize);
+        let query_decode_ms = elapsed_ms(query_started);
+        Ok(TablePage {
+            columns,
+            rows,
+            offset: 0,
+            page_size: request.row_limit,
+            has_more,
+            metrics: TableLoadMetrics {
+                connection_acquire_ms,
+                metadata_ms,
+                query_decode_ms,
+                metadata_query_count: 0,
+                data_query_count: 1,
+            },
+            effective_sort: None,
+        })
+    }
 }
 
-impl DatabaseExplorer for MySqlExplorer {
-    async fn test_connection(&self) -> Result<(), ConnectorError> {
-        let sql = "SELECT 1";
-        let span = self
-            .diagnostics
-            .begin_statement("test connection", None, None, sql, 0);
-        let result = tokio::time::timeout(
-            self.query_timeout,
-            sqlx::query_scalar::<_, i32>(sql).fetch_one(&self.pool),
-        )
-        .await
-        .map_err(|_| ConnectorError::OperationTimedOut {
-            operation: "test connection",
-        })
-        .and_then(|value| value.map_err(|error| map_sqlx_error(&error, "test connection")));
-        complete_diagnostic(&self.diagnostics, span, result, |_| DiagnosticDetails {
-            rows: Some(1),
-            columns: Some(1),
-            ..DiagnosticDetails::default()
-        })
-        .map(|_| ())
-    }
-
-    async fn create_table_sql(
-        &self,
-        database: &str,
-        table: &str,
-    ) -> Result<String, ConnectorError> {
-        let query = build_create_table_sql_query(database, table)?;
-        let span = self.diagnostics.begin_statement(
-            "show create table",
-            Some(database),
-            Some(table),
-            &query,
-            0,
-        );
-        let result = tokio::time::timeout(
-            self.query_timeout,
-            sqlx::query_as::<_, (String, String)>(&query).fetch_one(&self.pool),
-        )
-        .await
-        .map_err(|_| ConnectorError::OperationTimedOut {
-            operation: "show create table",
-        })
-        .and_then(|row| row.map_err(|error| map_sqlx_error(&error, "show create table")));
-        let (_, create_sql) =
-            complete_diagnostic(&self.diagnostics, span, result, |_| DiagnosticDetails {
-                rows: Some(1),
-                columns: Some(2),
-                ..DiagnosticDetails::default()
-            })?;
-
-        if create_sql.len() > MAX_CREATE_TABLE_SQL_BYTES as usize {
-            return Err(ConnectorError::BoundExceeded {
-                kind: "CREATE TABLE SQL",
-                maximum: MAX_CREATE_TABLE_SQL_BYTES,
-            });
-        }
-        Ok(create_sql)
-    }
-
-    #[allow(clippy::too_many_lines)]
-    async fn execute_query(
+/// Streaming helpers for `MySQL` query execution. `execute_query_buffered`
+/// shares the exact validation path with the trait's `execute_query`.
+impl MySqlExplorer {
+    /// Decode up to `row_cap` rows in one statement execution. The caller's
+    /// display `row_limit` is still validated through [`validate_query_request`],
+    /// so the access-mode policy and single-statement gate are identical to
+    /// [`Self::execute_query`]; only the number of buffered rows changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable connector error for an invalid database or request, a
+    /// statement rejected by the access-mode policy, a connection or query
+    /// failure, or a timeout.
+    pub async fn execute_query_buffered(
         &self,
         database: &str,
         request: &QueryRequest,
+        row_cap: u32,
+    ) -> Result<TablePage, ConnectorError> {
+        self.execute_query_inner(
+            database,
+            request,
+            row_cap.min(MAX_QUERY_CONTINUATION_ROWS),
+            None,
+        )
+        .await
+    }
+
+    /// Runs one ad-hoc query, writing the captured connection id into `capture_slot`
+    /// at the moment the pooled connection is acquired — before the statement
+    /// executes — so a caller monitoring that slot can target a live query.
+    ///
+    /// The slot is private to this one call: concurrent queries have separate
+    /// slots, so one cannot overwrite another. This is Rust-only; no exported
+    /// type changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable connector error for an invalid database or request, a
+    /// statement rejected by the access-mode policy, a connection or query
+    /// failure, or a timeout.
+    pub async fn execute_query_with_connection_id(
+        &self,
+        database: &str,
+        request: &QueryRequest,
+        row_cap: u32,
+        capture_slot: Option<&std::sync::Arc<std::sync::Mutex<Option<u64>>>>,
+    ) -> Result<TablePage, ConnectorError> {
+        self.execute_query_inner(database, request, row_cap, capture_slot)
+            .await
+    }
+
+    /// Reads the server connection id from the connection this ad-hoc query
+    /// already checked out of the pool. No extra pool checkout or connection is
+    /// created, so this cannot leak or grow the pool. It is best-effort: any
+    /// failure leaves the id unset and never fails the caller's query.
+    async fn capture_query_connection_id(
+        &self,
+        connection: &mut PoolConnection<MySql>,
+    ) -> Option<u64> {
+        let id = tokio::time::timeout(
+            CONNECTION_ID_QUERY_TIMEOUT,
+            sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()").fetch_one(&mut **connection),
+        )
+        .await;
+        match id {
+            Ok(Ok(id)) if crate::query_cancel::valid_connection_id(id) => {
+                // Keep the legacy last-id slot for existing callers.
+                self.remember_query_connection_id(id);
+                Some(id)
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn execute_query_inner(
+        &self,
+        database: &str,
+        request: &QueryRequest,
+        row_cap: u32,
+        capture_slot: Option<&std::sync::Arc<std::sync::Mutex<Option<u64>>>>,
     ) -> Result<TablePage, ConnectorError> {
         validate_identifier(database, "database")?;
         validate_query_request(request, self.access_mode)?;
@@ -973,8 +1372,20 @@ impl DatabaseExplorer for MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
             })?
-            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
+            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
+
+        // Capture the exact connection that will run this statement so the
+        // caller can cancel a long-running query with KILL QUERY. This runs on
+        // the already-acquired connection and is best-effort. The caller's
+        // private slot (when present) receives the id now, before the statement
+        // executes, so a Stop click during the query can resolve it.
+        let captured_id = self.capture_query_connection_id(&mut connection).await;
+        if let (Some(id), Some(slot)) = (captured_id, capture_slot) {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(id);
+            }
+        }
 
         let metadata_started = Instant::now();
         let use_database = format!("USE {}", quote_identifier(database));
@@ -999,6 +1410,20 @@ impl DatabaseExplorer for MySqlExplorer {
         complete_diagnostic(&self.diagnostics, use_span, use_result, |_| {
             DiagnosticDetails::default()
         })?;
+
+        // Plan statements cannot be described through the prepared protocol,
+        // so route them past the prepare/write-status split entirely.
+        if query_is_plan_statement(&request.sql) {
+            return self
+                .execute_plan_statement(
+                    &mut connection,
+                    database,
+                    request,
+                    connection_acquire_ms,
+                    elapsed_ms(metadata_started),
+                )
+                .await;
+        }
 
         // One cached prepare supplies result columns even when the statement
         // matches zero rows. Going through `prepare` (not `describe`) keeps
@@ -1073,16 +1498,17 @@ impl DatabaseExplorer for MySqlExplorer {
         // decoded, and each raw row is converted to bounded cell values before
         // the next one is pulled, so oversized TEXT/BLOB payloads can never
         // accumulate across the page.
-        let fetch_limit = request.row_limit.saturating_add(1);
+        let fetch_limit = row_cap.saturating_add(1);
         let mut rows: Vec<Vec<TableCellValue>> =
-            Vec::with_capacity(usize::try_from(request.row_limit).unwrap_or(usize::MAX));
+            Vec::with_capacity(usize::try_from(row_cap).unwrap_or(usize::MAX));
         let kinds = column_kinds(&columns);
+        let preview_limit = query_result_preview_limit(&request.sql);
         let mut has_more = false;
         let collect = async {
             let mut stream = sqlx_core::query::query_statement(&statement).fetch(&mut *connection);
             while let Some(row) = stream.next().await {
                 let row = row.map_err(|error| map_sqlx_error(&error, "run query"))?;
-                rows.push(decode_query_row_with_kinds(&row, &kinds)?);
+                rows.push(decode_query_row_with_limit(&row, &kinds, preview_limit)?);
                 if rows.len() >= fetch_limit as usize {
                     has_more = true;
                     break;
@@ -1107,13 +1533,13 @@ impl DatabaseExplorer for MySqlExplorer {
             }
         })?;
         drop(connection);
-        rows.truncate(request.row_limit as usize);
+        rows.truncate(row_cap as usize);
         let query_decode_ms = elapsed_ms(query_started);
         Ok(TablePage {
             columns,
             rows,
             offset: 0,
-            page_size: request.row_limit,
+            page_size: row_cap,
             has_more,
             metrics: TableLoadMetrics {
                 connection_acquire_ms,
@@ -1124,6 +1550,132 @@ impl DatabaseExplorer for MySqlExplorer {
             },
             effective_sort: None,
         })
+    }
+
+    /// Fetches one bounded grid page that can continue by primary key instead
+    /// of by row offset. Rust-only: the exported browse surface is unchanged.
+    ///
+    /// Keyset paging is used only for a default key ordering (a sole primary
+    /// key or a non-null unique column) with no explicit custom sort. Every
+    /// other case — custom sorts, key-less tables, non-comparable keys, and
+    /// explicit page jumps — falls back byte-for-byte to the ordinary OFFSET
+    /// path and reports no continuation cursor.
+    ///
+    /// # Errors
+    ///
+    /// Returns the connector error for an invalid identifier or request, a
+    /// malformed cursor, a failed/cancelled query, or a timeout.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_keyset_page_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+        cursor: Option<&[PrimaryKeyValue]>,
+    ) -> Result<KeysetBrowsePage, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+        validate_page_request(request)?;
+        let acquire_started = Instant::now();
+        let mut connection = tokio::time::timeout(
+            effective_query_timeout(&request.filters, self.query_timeout),
+            self.pool.acquire(),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "acquire connection",
+        })?
+        .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
+        let connection_acquire_ms = elapsed_ms(acquire_started);
+
+        fetch_keyset_page_rows(
+            &mut connection,
+            database,
+            table,
+            columns,
+            request,
+            cursor,
+            FetchedMetadataTiming {
+                connection_acquire_ms,
+                metadata_ms: 0,
+                metadata_query_count: 0,
+            },
+            &self.diagnostics,
+            self.query_timeout,
+        )
+        .await
+    }
+}
+
+impl DatabaseExplorer for MySqlExplorer {
+    async fn test_connection(&self) -> Result<(), ConnectorError> {
+        let sql = "SELECT 1";
+        let span = self
+            .diagnostics
+            .begin_statement("test connection", None, None, sql, 0);
+        let result = tokio::time::timeout(
+            self.query_timeout,
+            sqlx::query_scalar::<_, i32>(sql).fetch_one(&self.pool),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "test connection",
+        })
+        .and_then(|value| value.map_err(|error| map_sqlx_error(&error, "test connection")));
+        complete_diagnostic(&self.diagnostics, span, result, |_| DiagnosticDetails {
+            rows: Some(1),
+            columns: Some(1),
+            ..DiagnosticDetails::default()
+        })
+        .map(|_| ())
+    }
+
+    async fn create_table_sql(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<String, ConnectorError> {
+        let query = build_create_table_sql_query(database, table)?;
+        let span = self.diagnostics.begin_statement(
+            "show create table",
+            Some(database),
+            Some(table),
+            &query,
+            0,
+        );
+        let result = tokio::time::timeout(
+            self.query_timeout,
+            sqlx::query_as::<_, (String, String)>(&query).fetch_one(&self.pool),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "show create table",
+        })
+        .and_then(|row| row.map_err(|error| map_sqlx_error(&error, "show create table")));
+        let (_, create_sql) =
+            complete_diagnostic(&self.diagnostics, span, result, |_| DiagnosticDetails {
+                rows: Some(1),
+                columns: Some(2),
+                ..DiagnosticDetails::default()
+            })?;
+
+        if create_sql.len() > MAX_CREATE_TABLE_SQL_BYTES as usize {
+            return Err(ConnectorError::BoundExceeded {
+                kind: "CREATE TABLE SQL",
+                maximum: MAX_CREATE_TABLE_SQL_BYTES,
+            });
+        }
+        Ok(create_sql)
+    }
+
+    async fn execute_query(
+        &self,
+        database: &str,
+        request: &QueryRequest,
+    ) -> Result<TablePage, ConnectorError> {
+        self.execute_query_inner(database, request, request.row_limit, None)
+            .await
     }
 
     async fn list_databases(
@@ -1322,12 +1874,15 @@ impl DatabaseExplorer for MySqlExplorer {
         validate_identifier(table, "table")?;
         validate_page_request(request)?;
         let acquire_started = Instant::now();
-        let mut connection = tokio::time::timeout(self.query_timeout, self.pool.acquire())
-            .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "acquire connection",
-            })?
-            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
+        let mut connection = tokio::time::timeout(
+            effective_query_timeout(&request.filters, self.query_timeout),
+            self.pool.acquire(),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "acquire connection",
+        })?
+        .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         let metadata_started = Instant::now();
@@ -1380,6 +1935,7 @@ impl DatabaseExplorer for MySqlExplorer {
             },
             &self.diagnostics,
             self.query_timeout,
+            &[],
         )
         .await
     }
@@ -1395,12 +1951,15 @@ impl DatabaseExplorer for MySqlExplorer {
         validate_identifier(table, "table")?;
         validate_page_request(request)?;
         let acquire_started = Instant::now();
-        let mut connection = tokio::time::timeout(self.query_timeout, self.pool.acquire())
-            .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "acquire connection",
-            })?
-            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
+        let mut connection = tokio::time::timeout(
+            effective_query_timeout(&request.filters, self.query_timeout),
+            self.pool.acquire(),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "acquire connection",
+        })?
+        .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         fetch_page_rows(
@@ -1416,6 +1975,48 @@ impl DatabaseExplorer for MySqlExplorer {
             },
             &self.diagnostics,
             self.query_timeout,
+            &[],
+        )
+        .await
+    }
+
+    async fn fetch_page_with_columns_and_sorts(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+        extra_sorts: &[TableSort],
+    ) -> Result<TablePage, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+        validate_page_request(request)?;
+        let acquire_started = Instant::now();
+        let mut connection = tokio::time::timeout(
+            effective_query_timeout(&request.filters, self.query_timeout),
+            self.pool.acquire(),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "acquire connection",
+        })?
+        .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
+        let connection_acquire_ms = elapsed_ms(acquire_started);
+
+        fetch_page_rows(
+            &mut connection,
+            database,
+            table,
+            columns.to_vec(),
+            request,
+            FetchedMetadataTiming {
+                connection_acquire_ms,
+                metadata_ms: 0,
+                metadata_query_count: 0,
+            },
+            &self.diagnostics,
+            self.query_timeout,
+            extra_sorts,
         )
         .await
     }
@@ -1437,7 +2038,7 @@ impl DatabaseExplorer for MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
             })?
-            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
+            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         fetch_export_page_rows(
@@ -1469,10 +2070,18 @@ impl DatabaseExplorer for MySqlExplorer {
         validate_identifier(table, "table")?;
         let (count_sql, filter_values) =
             build_count_query(database, table, columns, &request.filters)?;
+        let count_timeout = CountTimeout::for_filters(&request.filters);
 
-        let mut connection = self.acquire_count_connection().await?;
+        let mut connection = self.acquire_count_connection(count_timeout).await?;
         let estimate = self
-            .estimated_row_count(&mut connection, database, table, &count_sql, &filter_values)
+            .estimated_row_count(
+                &mut connection,
+                database,
+                table,
+                &count_sql,
+                &filter_values,
+                count_timeout,
+            )
             .await?;
         Ok(TableRowCount {
             value: estimate,
@@ -1491,10 +2100,18 @@ impl DatabaseExplorer for MySqlExplorer {
         validate_identifier(table, "table")?;
         let (count_sql, filter_values) =
             build_count_query(database, table, columns, &request.filters)?;
+        let count_timeout = CountTimeout::for_filters(&request.filters);
 
-        let mut connection = self.acquire_count_connection().await?;
+        let mut connection = self.acquire_count_connection(count_timeout).await?;
         let estimate = self
-            .estimated_row_count(&mut connection, database, table, &count_sql, &filter_values)
+            .estimated_row_count(
+                &mut connection,
+                database,
+                table,
+                &count_sql,
+                &filter_values,
+                count_timeout,
+            )
             .await?;
         if estimate > EXACT_COUNT_ROW_LIMIT {
             return Ok(TableRowCount {
@@ -1503,8 +2120,15 @@ impl DatabaseExplorer for MySqlExplorer {
             });
         }
 
-        self.run_exact_count(&mut connection, database, table, &count_sql, &filter_values)
-            .await
+        self.run_exact_count(
+            &mut connection,
+            database,
+            table,
+            &count_sql,
+            &filter_values,
+            count_timeout,
+        )
+        .await
     }
 
     async fn update_cell(
@@ -1703,6 +2327,147 @@ impl DatabaseExplorer for MySqlExplorer {
     }
 }
 
+impl MySqlExplorer {
+    /// Rust-only optimistic-concurrency cell update.
+    ///
+    /// One transaction acquires the connection, locks and re-reads the target
+    /// row with `SELECT ... FOR UPDATE`, compares it to the value the page was
+    /// loaded with, and only then runs the `UPDATE` on that same connection.
+    /// A changed value returns a typed conflict and the transaction is dropped
+    /// without any write. `overwrite` is the explicit user choice to write
+    /// anyway. The existing read-only policy is enforced before any database
+    /// work, so this entry point cannot bypass it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable connector error for an invalid request or identifiers,
+    /// a read-only profile, a failed guard read or update, a value conflict
+    /// without explicit overwrite, or a timeout.
+    // The guard read, conflict decision, and conditional write form one
+    // transaction sequence that must stay in this single critical section.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub async fn update_cell_guarded_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        primary_key_columns: &[String],
+        request: &CellUpdateRequest,
+        loaded_value: Option<&str>,
+        overwrite: bool,
+    ) -> Result<GuardedCellUpdateOutcome, ConnectorError> {
+        guard_cell_update(self.access_mode, database, table, request)?;
+        let bytes_target =
+            mysql_column_kind(&validated_column(columns, &request.target_column)?.data_type)
+                == ColumnKind::Bytes;
+
+        let read_plan = build_cell_read_for_update_query(
+            database,
+            table,
+            columns,
+            primary_key_columns,
+            &CellReadRequest {
+                target_column: request.target_column.clone(),
+                primary_key_values: request.primary_key_values.clone(),
+            },
+        )?;
+        let update_plan =
+            build_cell_update_query(database, table, columns, primary_key_columns, request)?;
+
+        let operation = "guarded update table cell";
+        let map_db = |error: sqlx::Error| map_sqlx_error(&error, operation);
+        let read_sql = read_plan.sql;
+        let update_sql = update_plan.sql;
+        let key_values: Vec<String> = request
+            .primary_key_values
+            .iter()
+            .map(|key| key.value.clone())
+            .collect();
+        let loaded = loaded_value.map(str::to_owned);
+        let mine = request.new_value.clone();
+        let primary_key_count = primary_key_columns.len();
+        let diagnostics = &self.diagnostics;
+        let request = request.clone();
+
+        tokio::time::timeout(self.query_timeout, async {
+            let mut transaction = self.pool.begin().await.map_err(map_db)?;
+
+            let mut read_query = sqlx::query_as::<_, (Option<String>, i64)>(&read_sql);
+            for value in &key_values {
+                read_query = read_query.bind(value.as_str());
+            }
+            let read_span = diagnostics.begin_statement(
+                "guard read table cell",
+                Some(database),
+                Some(table),
+                &read_sql,
+                key_values.len(),
+            );
+            let read_result = read_query
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(map_db);
+            let read_result = complete_diagnostic(diagnostics, read_span, read_result, |row| {
+                DiagnosticDetails {
+                    rows: Some(u64::from(row.is_some())),
+                    columns: Some(2),
+                    ..DiagnosticDetails::default()
+                }
+            })?;
+            let Some((server, server_bytes)) = read_result else {
+                return Err(ConnectorError::RowCountMismatch {
+                    expected: 1,
+                    actual: 0,
+                });
+            };
+            if server_bytes > i64::from(MAX_CELL_UPDATE_VALUE_BYTES) {
+                return Err(ConnectorError::BoundExceeded {
+                    kind: "cell value",
+                    maximum: MAX_CELL_UPDATE_VALUE_BYTES,
+                });
+            }
+            if !overwrite && !guarded_value_unchanged(bytes_target, server.as_deref(), loaded_value)
+            {
+                // Dropping the transaction rolls back the row lock. No UPDATE
+                // statement is ever built or executed on this path.
+                return Ok(GuardedCellUpdateOutcome::Conflict {
+                    loaded,
+                    server: guarded_conflict_server(bytes_target, server.as_deref()),
+                    mine,
+                });
+            }
+
+            let mut update_query = sqlx::query(&update_sql).bind(request.new_value.as_deref());
+            for value in &key_values {
+                update_query = update_query.bind(value.as_str());
+            }
+            let update_span = diagnostics.begin_statement(
+                operation,
+                Some(database),
+                Some(table),
+                &update_sql,
+                primary_key_count.saturating_add(1),
+            );
+            let update_result = update_query
+                .execute(&mut *transaction)
+                .await
+                .map_err(map_db);
+            let update_result =
+                complete_diagnostic(diagnostics, update_span, update_result, |done| {
+                    DiagnosticDetails {
+                        rows: Some(done.rows_affected()),
+                        ..DiagnosticDetails::default()
+                    }
+                })?;
+            require_single_row_affected(update_result.rows_affected())?;
+            transaction.commit().await.map_err(map_db)?;
+            Ok(GuardedCellUpdateOutcome::Written)
+        })
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut { operation })?
+    }
+}
+
 async fn fetch_primary_key_columns(
     pool: &MySqlPool,
     database: &str,
@@ -1745,6 +2510,105 @@ async fn fetch_primary_key_columns(
     Ok(columns)
 }
 
+/// Extracts only single-column, unambiguous foreign keys from one table's
+/// `key_column_usage` rows. Each row is `(constraint, column, referenced table,
+/// referenced column)`. Constraints spanning several columns and columns that
+/// participate in more than one single-column constraint are skipped rather
+/// than guessed at.
+fn single_column_foreign_keys(
+    rows: Vec<(String, String, String, String)>,
+) -> Vec<ForeignKeyDescription> {
+    let mut by_constraint: std::collections::HashMap<String, Vec<(String, String, String)>> =
+        std::collections::HashMap::new();
+    for (constraint, column, referenced_table, referenced_column) in rows {
+        by_constraint.entry(constraint).or_default().push((
+            column,
+            referenced_table,
+            referenced_column,
+        ));
+    }
+    let mut by_column: std::collections::HashMap<String, ForeignKeyDescription> =
+        std::collections::HashMap::new();
+    let mut ambiguous = std::collections::HashSet::new();
+    for columns in by_constraint.into_values() {
+        let [(column, referenced_table, referenced_column)] = columns.as_slice() else {
+            continue;
+        };
+        let key = ForeignKeyDescription {
+            column: column.clone(),
+            referenced_table: referenced_table.clone(),
+            referenced_column: referenced_column.clone(),
+        };
+        if by_column.insert(column.clone(), key).is_some() {
+            ambiguous.insert(column.clone());
+        }
+    }
+    let mut keys: Vec<ForeignKeyDescription> = by_column
+        .into_iter()
+        .filter(|(column, _)| !ambiguous.contains(column))
+        .map(|(_, key)| key)
+        .collect();
+    keys.sort_by(|left, right| left.column.cmp(&right.column));
+    keys
+}
+
+/// Returns the jump target for `column` only when the catalog has exactly one
+/// unambiguous foreign key for it.
+#[must_use]
+pub fn foreign_key_target<'a>(
+    keys: &'a [ForeignKeyDescription],
+    column: &str,
+) -> Option<&'a ForeignKeyDescription> {
+    let mut matches = keys.iter().filter(|key| key.column == column);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+/// Foreign keys are only usable for a one-hop jump when the referenced table
+/// lives in the browse database: the caller has no schema context for a
+/// cross-schema target. Filtering here keeps `ForeignKeyDescription` unchanged
+/// and prevents an accidental jump into the wrong tenant schema.
+const FOREIGN_KEY_SQL: &str = "SELECT CAST(constraint_name AS CHAR), CAST(column_name AS CHAR), \
+       CAST(referenced_table_name AS CHAR), CAST(referenced_column_name AS CHAR) \
+       FROM information_schema.key_column_usage \
+       WHERE table_schema = ? AND table_name = ? AND referenced_table_schema = ? \
+       AND referenced_table_name IS NOT NULL AND referenced_column_name IS NOT NULL \
+       ORDER BY constraint_name, ordinal_position";
+
+async fn fetch_foreign_keys(
+    pool: &MySqlPool,
+    database: &str,
+    table: &str,
+    diagnostics: &DiagnosticsRecorder,
+    query_timeout: Duration,
+) -> Result<Vec<ForeignKeyDescription>, ConnectorError> {
+    let sql = FOREIGN_KEY_SQL;
+    let mut span =
+        diagnostics.begin_statement("describe foreign keys", Some(database), Some(table), sql, 2);
+    if let Some(enabled_span) = span.as_mut() {
+        diagnostics.set_parameters(enabled_span, [database, table]);
+    }
+    let rows = tokio::time::timeout(
+        query_timeout,
+        sqlx::query_as::<_, (String, String, String, String)>(sql)
+            .bind(database)
+            .bind(table)
+            .bind(database)
+            .fetch_all(pool),
+    )
+    .await
+    .map_err(|_| ConnectorError::OperationTimedOut {
+        operation: "describe foreign keys",
+    })
+    .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "describe foreign keys")));
+    let rows = complete_diagnostic(diagnostics, span, rows, |rows| DiagnosticDetails {
+        rows: Some(rows.len() as u64),
+        columns: Some(4),
+        ..DiagnosticDetails::default()
+    })?;
+    Ok(single_column_foreign_keys(rows))
+}
+
 /// Timing and contract counters for however `columns` was obtained, shared
 /// between a fresh `information_schema.columns` lookup and a cache hit.
 struct FetchedMetadataTiming {
@@ -1766,10 +2630,18 @@ async fn fetch_page_rows(
     timing: FetchedMetadataTiming,
     diagnostics: &DiagnosticsRecorder,
     query_timeout: Duration,
+    extra_sorts: &[TableSort],
 ) -> Result<TablePage, ConnectorError> {
     validate_visible_columns(&columns)?;
     let projections = preview_projections(&columns);
-    let query_plan = build_page_query(database, table, &columns, request, &projections)?;
+    let query_plan = build_page_query_with_sorts(
+        database,
+        table,
+        &columns,
+        request,
+        &projections,
+        extra_sorts,
+    )?;
     let query_started = Instant::now();
     let mut query = sqlx::query(&query_plan.sql);
     for value in &query_plan.filter_values {
@@ -1847,6 +2719,143 @@ async fn fetch_page_rows(
             data_query_count: 1,
         },
         effective_sort: query_plan.effective_sort,
+    })
+}
+
+/// Runs the keyset browse query and decode step. Ineligible requests delegate
+/// to [`fetch_page_rows`] so OFFSET remains the single source of truth for the
+/// fallback cases (custom sorts, key-less or non-comparable keys, page jumps).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn fetch_keyset_page_rows(
+    connection: &mut PoolConnection<MySql>,
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    request: &TableBrowseRequest,
+    cursor: Option<&[PrimaryKeyValue]>,
+    timing: FetchedMetadataTiming,
+    diagnostics: &DiagnosticsRecorder,
+    query_timeout: Duration,
+) -> Result<KeysetBrowsePage, ConnectorError> {
+    validate_visible_columns(columns)?;
+    let projections = preview_projections(columns);
+    let Some(plan) =
+        build_keyset_page_query(database, table, columns, request, &projections, cursor)?
+    else {
+        return fetch_page_rows(
+            connection,
+            database,
+            table,
+            columns.to_vec(),
+            request,
+            timing,
+            diagnostics,
+            query_timeout,
+            &[],
+        )
+        .await
+        .map(|page| KeysetBrowsePage {
+            page,
+            next_primary_key: None,
+        });
+    };
+
+    let query_started = Instant::now();
+    let mut query = sqlx::query(&plan.sql);
+    for value in &plan.filter_values {
+        query = query.bind(*value);
+    }
+    for value in &plan.cursor_values {
+        query = query.bind(*value);
+    }
+    let fetch_limit = request.page_size.saturating_add(1);
+    let mut statement = diagnostics.begin_statement(
+        "fetch table page (keyset)",
+        Some(database),
+        Some(table),
+        &plan.sql,
+        plan.filter_values
+            .len()
+            .saturating_add(plan.cursor_values.len())
+            .saturating_add(2),
+    );
+    if let Some(enabled_span) = statement.as_mut() {
+        let mut values: Vec<String> = plan
+            .filter_values
+            .iter()
+            .chain(plan.cursor_values.iter())
+            .map(|value| (*value).to_owned())
+            .collect();
+        values.push(fetch_limit.to_string());
+        values.push(request.offset.to_string());
+        diagnostics.set_parameters(enabled_span, values);
+    }
+
+    let kinds = column_kinds(columns);
+    let row_capacity = usize::try_from(request.page_size).unwrap_or(usize::MAX);
+    let collect = async {
+        let mut stream = query
+            .bind(i64::from(fetch_limit))
+            .bind(i64::try_from(request.offset).map_err(|_| ConnectorError::InvalidBrowseRequest)?)
+            .fetch(&mut **connection);
+        let mut rows: Vec<Vec<TableCellValue>> = Vec::with_capacity(row_capacity);
+        let mut has_more = false;
+        while let Some(row) = stream.next().await {
+            let row = row.map_err(|error| map_sqlx_error(&error, "fetch table page"))?;
+            rows.push(decode_row(&row, &kinds)?);
+            if rows.len() >= fetch_limit as usize {
+                has_more = true;
+                break;
+            }
+        }
+        Ok::<(Vec<Vec<TableCellValue>>, bool), ConnectorError>((rows, has_more))
+    };
+    let query_result =
+        tokio::time::timeout(table_page_query_timeout(request, query_timeout), collect)
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "fetch table page",
+            })
+            .and_then(|result| result);
+    let (mut rows, has_more) =
+        complete_diagnostic(diagnostics, statement, query_result, |(rows, _)| {
+            DiagnosticDetails {
+                rows: Some(rows.len() as u64),
+                columns: Some(columns.len() as u64),
+                ..DiagnosticDetails::default()
+            }
+        })?;
+    rows.truncate(request.page_size as usize);
+    let query_decode_ms = elapsed_ms(query_started);
+    let next_primary_key = if has_more {
+        let cell = rows
+            .last()
+            .and_then(|row| row.get(plan.key.projection_index))
+            .ok_or(ConnectorError::InvalidBrowseRequest)?;
+        Some(vec![PrimaryKeyValue {
+            column: plan.key.column_name.clone(),
+            value: cell_cursor_text(cell)?,
+        }])
+    } else {
+        None
+    };
+    Ok(KeysetBrowsePage {
+        page: TablePage {
+            columns: columns.to_vec(),
+            rows,
+            offset: request.offset,
+            page_size: request.page_size,
+            has_more,
+            metrics: TableLoadMetrics {
+                connection_acquire_ms: timing.connection_acquire_ms,
+                metadata_ms: timing.metadata_ms,
+                query_decode_ms,
+                metadata_query_count: timing.metadata_query_count,
+                data_query_count: 1,
+            },
+            effective_sort: plan.effective_sort,
+        },
+        next_primary_key,
     })
 }
 
@@ -1957,6 +2966,161 @@ async fn fetch_export_page_rows(
     })
 }
 
+/// One connection pinned for the duration of a complete-table export.
+///
+/// The connection is acquired once and held across every page, so
+/// `START TRANSACTION WITH CONSISTENT SNAPSHOT` gives all pages one repeatable
+/// read view. Dropping the session always returns the connection to the pool:
+/// the open transaction is rolled back first, synchronously when the drop
+/// happens off a runtime thread and via a spawned cleanup otherwise. That
+/// makes finish, cancel, and error paths release identically without requiring
+/// every caller to remember an explicit close.
+pub struct ExportSnapshotSession {
+    connection: Option<PoolConnection<MySql>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Drop for ExportSnapshotSession {
+    fn drop(&mut self) {
+        let Some(mut connection) = self.connection.take() else {
+            return;
+        };
+        let runtime = self.runtime.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            runtime.spawn(async move {
+                let _ = sqlx::query(EXPORT_SNAPSHOT_ROLLBACK)
+                    .execute(&mut *connection)
+                    .await;
+            });
+        } else {
+            runtime.block_on(async {
+                let _ = sqlx::query(EXPORT_SNAPSHOT_ROLLBACK)
+                    .execute(&mut *connection)
+                    .await;
+            });
+        }
+    }
+}
+
+impl ExportSnapshotSession {
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_page(
+        &mut self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        primary_key_columns: &[String],
+        request: &TableExportRequest,
+        diagnostics: &DiagnosticsRecorder,
+        query_timeout: Duration,
+    ) -> Result<TableExportPage, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+        validate_export_request(request)?;
+        let connection = self
+            .connection
+            .as_mut()
+            .ok_or(ConnectorError::ConnectionFailed {
+                operation: "export snapshot page",
+            })?;
+        fetch_export_page_rows(
+            connection,
+            database,
+            table,
+            columns,
+            primary_key_columns,
+            request,
+            FetchedMetadataTiming {
+                connection_acquire_ms: 0,
+                metadata_ms: 0,
+                metadata_query_count: 0,
+            },
+            diagnostics,
+            query_timeout,
+        )
+        .await
+    }
+}
+
+impl MySqlExplorer {
+    /// Starts one repeatable read view on a pinned connection.
+    ///
+    /// `Ok(None)` means a snapshot is unavailable (for example a non-InnoDB
+    /// table silently ignores `WITH CONSISTENT SNAPSHOT`, reported through
+    /// `@@warning_count`, or the server rejects the statement). The caller then
+    /// continues with the ordinary per-page export. Real connection failures
+    /// stay errors so they are not mistaken for a benign fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a connection or timeout error when the pinned connection cannot
+    /// be acquired. An unsupported or rejected snapshot returns `Ok(None)`.
+    pub async fn begin_export_snapshot(
+        &self,
+    ) -> Result<Option<ExportSnapshotSession>, ConnectorError> {
+        let mut connection = tokio::time::timeout(self.query_timeout, self.pool.acquire())
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "acquire connection",
+            })?
+            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
+        // `START TRANSACTION ... WITH CONSISTENT SNAPSHOT` and `@@warning_count`
+        // are rejected by MySQL's prepared-statement protocol (ER_UNSUPPORTED_PS),
+        // so both must run as raw text-protocol statements.
+        if sqlx::raw_sql(EXPORT_SNAPSHOT_START)
+            .execute(&mut *connection)
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        // `@@warning_count` is BIGINT UNSIGNED in MySQL.
+        let warnings: u64 = sqlx::raw_sql(EXPORT_SNAPSHOT_WARNINGS)
+            .fetch_one(&mut *connection)
+            .await
+            .and_then(|row| row.try_get(0))
+            .unwrap_or(1);
+        if warnings > 0 {
+            let _ = sqlx::query(EXPORT_SNAPSHOT_ROLLBACK)
+                .execute(&mut *connection)
+                .await;
+            return Ok(None);
+        }
+        Ok(Some(ExportSnapshotSession {
+            connection: Some(connection),
+            runtime: tokio::runtime::Handle::current(),
+        }))
+    }
+
+    /// Fetches one export page on the connection pinned by `session`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation, query, decode, and timeout errors as the
+    /// ordinary export page path.
+    pub async fn fetch_export_page_in_snapshot(
+        &self,
+        session: &mut ExportSnapshotSession,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        primary_key_columns: &[String],
+        request: &TableExportRequest,
+    ) -> Result<TableExportPage, ConnectorError> {
+        session
+            .fetch_page(
+                database,
+                table,
+                columns,
+                primary_key_columns,
+                request,
+                &self.diagnostics,
+                self.query_timeout,
+            )
+            .await
+    }
+}
+
 /// Renders the last row's primary-key cells as the next page's cursor.
 ///
 /// The cursor is ordered exactly as the key ordering is, so a composite key
@@ -2001,9 +3165,10 @@ fn cell_cursor_text(cell: &TableCellValue) -> Result<String, ConnectorError> {
     }
 }
 
-/// Hex-encodes binary key values. A primary key is never `NULL`; a byte key is
-/// still addressable because the cursor is compared as a string against the
-/// same column, and hex is the only lossless textual form available here.
+/// Hex-encodes a binary cell for the text-based row identity form. This is not
+/// used for keyset paging: a binary key column makes `export_cursor_columns`
+/// fall back to offset paging, because `MySQL` would compare these hex bytes
+/// against the column's raw bytes and get the wrong lower bound.
 fn bytes_cursor_text(value: &[u8]) -> String {
     let mut encoded = String::with_capacity(value.len() * 2);
     for byte in value {
@@ -2034,6 +3199,62 @@ fn apply_read_only_session<'connection>(
             .execute(connection)
             .await?;
         Ok(())
+    })
+}
+
+/// Whether one pooled connection is old enough at the idle queue to warrant a
+/// liveness ping. Back-to-back acquisitions are always below the threshold.
+#[cfg(test)]
+fn should_liveness_ping(idle_for: Duration) -> bool {
+    idle_for >= LIVENESS_PING_IDLE_THRESHOLD
+}
+
+/// Runs `ping` only for idle-enough connections. Returning `true` keeps the
+/// connection; `false` tells sqlx to replace just that connection. The probe
+/// is injected so the zero-ping hot path is unit-testable without a server.
+async fn liveness_probe<F, Fut>(idle_for: Duration, threshold: Duration, ping: F) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    if idle_for < threshold {
+        return true;
+    }
+    ping().await
+}
+
+/// A ping succeeds only when the query itself succeeded inside the deadline.
+/// A fast SQL error (dead socket) is just as much a failure as a timeout.
+fn ping_succeeded<T>(
+    outcome: &Result<Result<T, sqlx::Error>, tokio::time::error::Elapsed>,
+) -> bool {
+    matches!(outcome, Ok(Ok(_)))
+}
+
+async fn ping_connection(connection: &mut MySqlConnection) -> bool {
+    ping_succeeded(
+        &tokio::time::timeout(
+            LIVENESS_PING_TIMEOUT,
+            sqlx::query("SELECT 1").execute(&mut *connection),
+        )
+        .await,
+    )
+}
+
+/// `before_acquire` hook: ping a stale idle connection under a short timeout.
+/// A failure returns `Ok(false)` so sqlx discards and replaces that one
+/// connection — pool hygiene only, never a profile reconnect.
+fn before_acquire_liveness_with_threshold<'connection>(
+    connection: &'connection mut MySqlConnection,
+    metadata: &PoolConnectionMetadata,
+    threshold: Duration,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<bool, sqlx::Error>> + Send + 'connection>> {
+    let idle_for = metadata.idle_for;
+    Box::pin(async move {
+        Ok(liveness_probe(idle_for, threshold, || async {
+            ping_connection(connection).await
+        })
+        .await)
     })
 }
 
@@ -2077,7 +3298,8 @@ const fn diagnostic_error_kind(error: &ConnectorError) -> &'static str {
         ConnectorError::InvalidBrowseRequest => "invalid_browse_request",
         ConnectorError::DatabaseOperation { operation }
         | ConnectorError::ConnectionFailed { operation }
-        | ConnectorError::OperationTimedOut { operation } => operation,
+        | ConnectorError::OperationTimedOut { operation }
+        | ConnectorError::UnsupportedOperation { operation } => operation,
         ConnectorError::TableHasNoColumns => "table_has_no_columns",
         ConnectorError::ReadOnly => "read_only",
         ConnectorError::InvalidCellUpdate => "invalid_cell_update",
@@ -2130,6 +3352,22 @@ fn to_sqlx_tls_mode(mode: TlsMode) -> MySqlSslMode {
         TlsMode::Preferred => MySqlSslMode::Preferred,
         TlsMode::Required => MySqlSslMode::Required,
     }
+}
+
+/// Builds the exact `MySQL` connection options a profile pool uses. The
+/// one-off cancellation connection must share these options, or a server that
+/// required TLS or timezone pinning for the pool would reject the cancellation.
+pub(crate) fn mysql_connect_options(config: &ConnectionConfig) -> MySqlConnectOptions {
+    MySqlConnectOptions::new()
+        .host(&config.host)
+        .port(config.port)
+        .username(&config.username)
+        .password(&config.password)
+        .ssl_mode(to_sqlx_tls_mode(config.tls_mode))
+        .statement_cache_capacity(STATEMENT_CACHE_CAPACITY)
+        // Pin the session clock so TIMESTAMP values arrive as deterministic
+        // UTC regardless of server defaults.
+        .timezone(Some("+00:00".to_string()))
 }
 
 fn validate_bound(kind: &'static str, value: u32, maximum: u32) -> Result<(), ConnectorError> {
@@ -2215,7 +3453,40 @@ const HEURISTIC_SORT_CANDIDATES: [&str; 6] = [
 /// rejected before any database work happens. Read-write profiles skip this
 /// allowlist entirely (see `validate_query_statement`): any single statement
 /// the server accepts may run, except `USE`.
-const ALLOWED_QUERY_KEYWORDS: [&str; 6] = ["select", "with", "show", "describe", "desc", "explain"];
+const ALLOWED_QUERY_KEYWORDS: [&str; 7] = [
+    "select", "with", "show", "describe", "desc", "explain", "table",
+];
+
+/// Statement types that change schema, data, or server state at parenthesis
+/// depth zero. Shared by the `WITH` handoff check and the `EXPLAIN`/`DESCRIBE`/
+/// `DESC` target check: `ANALYZE` really runs its target, so a write there is a
+/// write and must be judged by the same set.
+const WRITE_KEYWORDS: [&str; 24] = [
+    "insert",
+    "update",
+    "delete",
+    "replace",
+    "truncate",
+    "alter",
+    "drop",
+    "create",
+    "rename",
+    "grant",
+    "revoke",
+    "load",
+    "call",
+    "do",
+    "handler",
+    "prepare",
+    "execute",
+    "deallocate",
+    "import",
+    "lock",
+    "unlock",
+    "optimize",
+    "repair",
+    "set",
+];
 
 fn validate_query_request(
     request: &QueryRequest,
@@ -2245,47 +3516,103 @@ fn validate_query_request(
 /// boundary in both modes.
 fn validate_query_statement(sql: &str, access_mode: AccessMode) -> Result<(), ConnectorError> {
     let scanned = scan_read_statement(sql).ok_or(ConnectorError::InvalidQuery)?;
-    let trimmed = scanned.statement.trim();
-    let first_word = trimmed
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .find(|word| !word.is_empty())
-        .ok_or(ConnectorError::InvalidQuery)?
-        .to_ascii_lowercase();
     if access_mode != AccessMode::ReadOnly {
+        let first_word =
+            first_word_of(scanned.statement.trim()).ok_or(ConnectorError::InvalidQuery)?;
         if first_word == "use" {
             return Err(ConnectorError::InvalidQuery);
         }
         return Ok(());
     }
-    if !ALLOWED_QUERY_KEYWORDS.contains(&first_word.as_str()) {
-        return Err(ConnectorError::InvalidQuery);
-    }
-    // `/*! … */` is a version comment: stripping it would leave the checker
-    // reading text the server never sees, so the statement it approves is not
-    // the statement that runs. Refuse the comment instead of guessing.
-    if scanned.has_executable_comment {
-        return Err(ConnectorError::InvalidQuery);
-    }
-    // `SELECT … INTO OUTFILE` / `INTO DUMPFILE` writes a server-side file. The
-    // statement is otherwise a legitimate read, so only the export tail is
-    // refused.
-    if has_into_outfile(trimmed) {
-        return Err(ConnectorError::InvalidQuery);
-    }
-    // `WITH` may introduce the common table expressions and then hand the
-    // statement off to any statement type, so a leading `WITH` alone proves
-    // nothing about what runs.
-    if first_word == "with" && has_top_level_write_statement(trimmed) {
+    if !read_only_statement_shape_ok(&scanned) {
         return Err(ConnectorError::InvalidQuery);
     }
     Ok(())
 }
 
+/// Extracts the leading ASCII-alphabetic word of an already trimmed statement.
+fn first_word_of(trimmed: &str) -> Option<String> {
+    trimmed
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .find(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+/// The statement-shape half of the read-only policy, shared verbatim by
+/// [`validate_query_statement`] and [`query_is_read_only`] so the two can never
+/// disagree about which statements count as reads.
+fn read_only_statement_shape_ok(scanned: &ScannedStatement) -> bool {
+    let trimmed = scanned.statement.trim();
+    let Some(first_word) = first_word_of(trimmed) else {
+        return false;
+    };
+    if !ALLOWED_QUERY_KEYWORDS.contains(&first_word.as_str()) {
+        return false;
+    }
+    // `/*! … */` is a version comment: stripping it would leave the checker
+    // reading text the server never sees, so the statement it approves is not
+    // the statement that runs. Refuse the comment instead of guessing.
+    if scanned.has_executable_comment {
+        return false;
+    }
+    // `SELECT … INTO OUTFILE` / `INTO DUMPFILE` writes a server-side file. The
+    // statement is otherwise a legitimate read, so only the export tail is
+    // refused.
+    if has_into_outfile(trimmed) {
+        return false;
+    }
+    // `EXPLAIN ANALYZE` executes its target, so an `EXPLAIN [ANALYZE] <write>`
+    // is a write despite beginning with a read keyword.
+    if explain_analysis_writes(trimmed) {
+        return false;
+    }
+    // `WITH` may introduce the common table expressions and then hand the
+    // statement off to any statement type, so a leading `WITH` alone proves
+    // nothing about what runs.
+    if first_word == "with" && has_top_level_write_statement(trimmed) {
+        return false;
+    }
+    true
+}
+
+/// Reports whether one statement is a read by the exact same single-statement
+/// policy used for read-only profiles, independent of the profile's own access
+/// mode. `EXPLAIN ANALYZE` is offered only for these statements: `MySQL` executes
+/// the target of `ANALYZE`, so a read-write profile is not permission to analyze
+/// a `UPDATE`/`DELETE`. Unparseable or multi-statement text reports false.
+#[must_use]
+pub fn query_is_read_only(sql: &str) -> bool {
+    let Some(scanned) = scan_read_statement(sql) else {
+        return false;
+    };
+    read_only_statement_shape_ok(&scanned)
+}
+
+/// Whether a validated statement is a read-only `EXPLAIN`/`DESCRIBE` plan.
+///
+/// `MySQL` reports zero result columns for these at `COM_STMT_PREPARE` time,
+/// so the prepared describe path cannot see the plan. They must be executed
+/// as raw `COM_QUERY` and decoded from the returned rows instead of falling
+/// through to the write-status path. A plan whose target writes (for example
+/// `EXPLAIN ANALYZE UPDATE`) is excluded by the same read-shape policy that
+/// guards read-only profiles.
+#[must_use]
+fn query_is_plan_statement(sql: &str) -> bool {
+    let Some(scanned) = scan_read_statement(sql) else {
+        return false;
+    };
+    let is_plan_keyword = matches!(
+        first_word_of(scanned.statement.trim()).as_deref(),
+        Some("explain" | "describe" | "desc")
+    );
+    is_plan_keyword && read_only_statement_shape_ok(&scanned)
+}
+
 /// Reports whether one validated statement may have changed schema or data,
 /// so callers can drop database-scoped caches after it succeeds. Anything
-/// outside the read shape — including a `WITH` body that hands off to a
-/// write — counts as a possible write. Unparseable text reports false: it
-/// can never have run successfully.
+/// outside the read shape — including a `WITH` body that hands off to a write,
+/// or an `EXPLAIN [ANALYZE]` whose target is a write — counts as a possible
+/// write. Unparseable text reports false: it can never have run successfully.
 #[must_use]
 pub fn query_may_write(sql: &str) -> bool {
     let Some(scanned) = scan_read_statement(sql) else {
@@ -2301,7 +3628,532 @@ pub fn query_may_write(sql: &str) -> bool {
     if !ALLOWED_QUERY_KEYWORDS.contains(&first_word.to_ascii_lowercase().as_str()) {
         return true;
     }
+    if explain_analysis_writes(trimmed) {
+        return true;
+    }
     first_word.eq_ignore_ascii_case("with") && has_top_level_write_statement(trimmed)
+}
+
+/// Preview bound for one ad-hoc statement's result cells.
+///
+/// `EXPLAIN FORMAT=JSON` emits one large JSON document per row; the ordinary
+/// grid cell bound would cut it mid-object and make strict plan parsing fail.
+/// Only statements whose first word is `explain` get the wider bounded preview,
+/// and `truncated` is still reported when the plan exceeds it.
+#[must_use]
+pub fn query_result_preview_limit(sql: &str) -> u32 {
+    let Some(scanned) = scan_read_statement(sql) else {
+        return MAX_PREVIEW_CHARACTERS;
+    };
+    if first_word_of(scanned.statement.trim()).as_deref() == Some("explain") {
+        MAX_EXPLAIN_PREVIEW_CHARACTERS
+    } else {
+        MAX_PREVIEW_CHARACTERS
+    }
+}
+
+/// The single table a statement certainly writes, when that can be proven from
+/// the statement text alone.
+///
+/// Only the plain single-target DML forms are recognized: `INSERT [IGNORE]
+/// INTO t`, `REPLACE [IGNORE] INTO t`, `UPDATE t` and `DELETE FROM t`. A bare
+/// unqualified table name is required. Everything else — DDL, `WITH`,
+/// multi-table `UPDATE`/`DELETE`, qualified names, executable comments,
+/// multi-statement text, or anything unparsed — returns `None` so the caller
+/// falls back to whole-database invalidation. Returning a wrong table would
+/// leave a retained grid stale, which is worse than one extra reload.
+#[must_use]
+pub fn write_touched_tables(sql: &str) -> Option<Vec<String>> {
+    let scanned = scan_read_statement(sql)?;
+    if scanned.has_executable_comment {
+        return None;
+    }
+    let mut tokens = scanned.statement.split_whitespace();
+    let verb = tokens.next()?.to_ascii_lowercase();
+    skip_dml_modifiers(&mut tokens);
+    match verb.as_str() {
+        "insert" | "replace" => {
+            if !tokens
+                .next()
+                .is_some_and(|next| next.eq_ignore_ascii_case("into"))
+            {
+                return None;
+            }
+        }
+        "update" => {}
+        "delete" => {
+            if !tokens
+                .next()
+                .is_some_and(|next| next.eq_ignore_ascii_case("from"))
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let table = plain_table_name(tokens.next()?)?;
+    // `UPDATE t1 JOIN t2 ...` writes more than `t1`; `DELETE FROM t1 USING ...`
+    // still has a single target, so `USING` is not a multi-table write here.
+    if verb == "update"
+        && tokens.next().is_some_and(|next| {
+            let next = next.to_ascii_lowercase();
+            next.starts_with(',')
+                || matches!(
+                    next.as_str(),
+                    "join" | "inner" | "left" | "right" | "cross" | "natural" | "straight_join"
+                )
+        })
+    {
+        return None;
+    }
+    Some(vec![table])
+}
+
+/// Recognized `MySQL` DML modifiers that may appear between the verb and the
+/// structural keyword or table name. Consuming them prevents a modifier such
+/// as `IGNORE` in `UPDATE IGNORE t` from being mistaken for the table name.
+const DML_MODIFIERS: [&str; 5] = [
+    "low_priority",
+    "ignore",
+    "high_priority",
+    "delayed",
+    "quick",
+];
+
+fn skip_dml_modifiers(tokens: &mut std::str::SplitWhitespace<'_>) {
+    while let Some(next) = tokens.clone().next() {
+        if DML_MODIFIERS.contains(&next.to_ascii_lowercase().as_str()) {
+            let _ = tokens.next();
+        } else {
+            break;
+        }
+    }
+}
+
+fn plain_table_name(token: &str) -> Option<String> {
+    if token.starts_with('`') && token.ends_with('`') && token.len() > 2 {
+        let inner = &token[1..token.len() - 1];
+        return (is_plain_identifier(inner)).then(|| inner.to_owned());
+    }
+    is_plain_identifier(token).then(|| token.to_owned())
+}
+
+fn is_plain_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Schema-definition verbs. `COMMIT`/`ROLLBACK` and other transaction-control
+/// statements are deliberately absent: the SQL console pins no session, so
+/// they cannot change any pending transaction and need no invalidation.
+const DDL_VERBS: [&str; 5] = ["create", "alter", "drop", "truncate", "rename"];
+
+/// Reports whether one statement is schema-definition (DDL) text. Reads, DML,
+/// and transaction-control statements report false. Unparseable or
+/// multi-statement text reports false.
+#[must_use]
+pub fn query_is_ddl(sql: &str) -> bool {
+    let Some(scanned) = scan_read_statement(sql) else {
+        return false;
+    };
+    let trimmed = scanned.statement.trim();
+    let Some(first_word) = trimmed
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .find(|word| !word.is_empty())
+    else {
+        return false;
+    };
+    DDL_VERBS.contains(&first_word.to_ascii_lowercase().as_str())
+}
+
+/// The single table a DDL statement certainly names, when that can be proven
+/// from the statement text alone. Only the plain `ALTER/DROP/TRUNCATE/CREATE
+/// TABLE <name>` forms with an unqualified name are recognized. Everything
+/// else — views, indexes, routines, qualified names, multi-table DDL,
+/// executable comments, or unparsed text — returns `None` so the caller falls
+/// back to whole-database invalidation. Returning a wrong table would leave
+/// stale metadata, which is worse than one extra reload.
+#[must_use]
+pub fn ddl_touched_tables(sql: &str) -> Option<Vec<String>> {
+    let scanned = scan_read_statement(sql)?;
+    if scanned.has_executable_comment {
+        return None;
+    }
+    let mut tokens = scanned.statement.split_whitespace();
+    let verb = tokens.next()?.to_ascii_lowercase();
+    if !matches!(verb.as_str(), "create" | "alter" | "drop" | "truncate") {
+        return None;
+    }
+    if !tokens.next()?.eq_ignore_ascii_case("table") {
+        return None;
+    }
+    let mut candidate = tokens.next()?;
+    while matches!(
+        candidate.to_ascii_lowercase().as_str(),
+        "if" | "not" | "exists"
+    ) {
+        candidate = tokens.next()?;
+    }
+    Some(vec![plain_table_name(candidate)?])
+}
+
+// ---------------------------------------------------------------------------
+// EXPLAIN FORMAT=JSON plan model.
+//
+// A bounded, typed projection of MySQL's JSON plan for the collapsible plan
+// view. Parsing lives here (not in the FFI) because serde_json is already a
+// connector dependency. Nothing here is durable; the plan is rebuilt on every
+// explicit Explain action.
+// ---------------------------------------------------------------------------
+
+/// Hard ceiling on projected plan nodes. Deep or pathological plans are
+/// truncated rather than rendering an unbounded tree.
+pub const MAX_EXPLAIN_NODES: usize = 256;
+
+/// Keep optimizer-provided labels and predicates bounded before they reach the
+/// UI. The complete EXPLAIN cell is bounded separately, but one JSON property
+/// can otherwise dominate a node's rendered detail.
+const MAX_EXPLAIN_DETAIL_CHARS: usize = 1_024;
+
+/// One node of an EXPLAIN plan. `estimated_*` come from the optimizer;
+/// `actual_*` are present only for `EXPLAIN ANALYZE`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExplainPlanNode {
+    pub id: u64,
+    pub operation: String,
+    /// Table name, access type, index, and other short qualifiers.
+    pub detail: Option<String>,
+    pub estimated_cost: Option<f64>,
+    pub estimated_rows: Option<f64>,
+    pub actual_rows: Option<u64>,
+    pub actual_time_ms: Option<f64>,
+    pub children: Vec<ExplainPlanNode>,
+}
+
+/// A bounded plan tree. `truncated` reports that [`MAX_EXPLAIN_NODES`] was hit.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExplainPlan {
+    pub root: Option<ExplainPlanNode>,
+    pub node_count: usize,
+    pub truncated: bool,
+    pub analyze: bool,
+}
+
+/// JSON object keys that carry a nested plan step. Other keys are metadata and
+/// are read by [`describe_explain_node`] instead of becoming child nodes.
+const EXPLAIN_CHILD_KEYS: [&str; 18] = [
+    "query_block",
+    "table",
+    "nested_loop",
+    "ordering_operation",
+    "grouping_operation",
+    "duplicates_removal",
+    "union_result",
+    "query_specification",
+    "subqueries",
+    "subquery",
+    "materialized_from_subquery",
+    "derived",
+    "table_function",
+    "window_clause",
+    "insert",
+    "update",
+    "delete",
+    "replace",
+];
+
+struct ExplainCursor {
+    next_id: u64,
+    count: usize,
+    truncated: bool,
+    analyze: bool,
+}
+
+/// Parses one bounded `EXPLAIN FORMAT=JSON` document into a typed tree.
+/// Valid JSON with an unexpected shape yields an empty plan.
+///
+/// # Errors
+///
+/// Returns the `serde_json` error text when `json` is malformed or truncated.
+pub fn parse_explain_plan(json: &str, analyze: bool) -> Result<ExplainPlan, String> {
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|error| error.to_string())?;
+    let mut cursor = ExplainCursor {
+        next_id: 1,
+        count: 0,
+        truncated: false,
+        analyze,
+    };
+    let root = cursor.node_from(None, &value);
+    Ok(ExplainPlan {
+        root,
+        node_count: cursor.count,
+        truncated: cursor.truncated,
+        analyze,
+    })
+}
+
+impl ExplainCursor {
+    fn node_from(
+        &mut self,
+        key_hint: Option<&str>,
+        value: &serde_json::Value,
+    ) -> Option<ExplainPlanNode> {
+        if self.count >= MAX_EXPLAIN_NODES {
+            self.truncated = true;
+            return None;
+        }
+        match value {
+            serde_json::Value::Object(object) => {
+                self.count += 1;
+                let id = self.next_id;
+                self.next_id += 1;
+                let (operation, detail) = describe_explain_node(key_hint, object);
+                let mut node = ExplainPlanNode {
+                    id,
+                    operation,
+                    detail,
+                    estimated_cost: explain_cost(object),
+                    estimated_rows: explain_rows(object),
+                    actual_rows: if self.analyze {
+                        explain_actual_rows(object)
+                    } else {
+                        None
+                    },
+                    actual_time_ms: if self.analyze {
+                        explain_actual_time(object)
+                    } else {
+                        None
+                    },
+                    children: Vec::new(),
+                };
+                for (key, child) in object {
+                    if EXPLAIN_CHILD_KEYS.contains(&key.as_str()) {
+                        if let Some(child) = self.node_from(Some(key), child) {
+                            node.children.push(child);
+                        }
+                    }
+                }
+                Some(node)
+            }
+            serde_json::Value::Array(items) => {
+                self.count += 1;
+                let id = self.next_id;
+                self.next_id += 1;
+                let mut node = ExplainPlanNode {
+                    id,
+                    operation: explain_operation_label(key_hint),
+                    ..ExplainPlanNode::default()
+                };
+                for item in items {
+                    // Array elements such as `nested_loop: [{ table: {...} }]`
+                    // are usually single-key wrappers. Unwrap them so the tree
+                    // shows the TABLE directly under the NESTED LOOP node.
+                    let unwrapped = match item.as_object() {
+                        Some(object) if object.len() == 1 => {
+                            let (key, value) = object.iter().next().expect("single key");
+                            if EXPLAIN_CHILD_KEYS.contains(&key.as_str()) {
+                                self.node_from(Some(key), value)
+                            } else {
+                                self.node_from(key_hint, item)
+                            }
+                        }
+                        _ => self.node_from(key_hint, item),
+                    };
+                    if let Some(child) = unwrapped {
+                        node.children.push(child);
+                    }
+                }
+                Some(node)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn explain_operation_label(key_hint: Option<&str>) -> String {
+    key_hint.map_or_else(
+        || "PLAN".into(),
+        |key| key.replace('_', " ").to_ascii_uppercase(),
+    )
+}
+
+fn describe_explain_node(
+    key_hint: Option<&str>,
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> (String, Option<String>) {
+    let operation = explain_operation_label(key_hint);
+    let mut qualifiers = Vec::new();
+    let mut evidence = Vec::new();
+    for key in ["table_name", "access_type", "key", "id", "select_id"] {
+        if let Some(value) = object.get(key) {
+            if key == "key"
+                && value.is_null()
+                && object
+                    .get("access_type")
+                    .is_some_and(|access| !access.is_null())
+            {
+                qualifiers.push("key: none".to_owned());
+                continue;
+            }
+            let text = match value {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            if !text.is_empty() {
+                qualifiers.push(text);
+            }
+        }
+    }
+    if let Some(key_parts) = explain_string_list(object.get("used_key_parts")) {
+        evidence.push(format!("Key parts: {key_parts}"));
+    }
+    if let Some(possible_keys) = explain_string_list(object.get("possible_keys")) {
+        evidence.push(format!("Possible keys: {possible_keys}"));
+    }
+    if explain_flag(object.get("using_filesort")) {
+        qualifiers.push("Using filesort".to_owned());
+    }
+    if explain_flag(object.get("using_temporary_table")) {
+        qualifiers.push("Using temporary".to_owned());
+    }
+    if let Some(join_buffer) = object.get("using_join_buffer").and_then(explain_text) {
+        let join_buffer = join_buffer.trim();
+        if !join_buffer.is_empty() && !join_buffer.eq_ignore_ascii_case("no") {
+            qualifiers.push(format!("Using join buffer ({join_buffer})"));
+        }
+    }
+    if explain_flag(object.get("using_index")) {
+        evidence.push("Using index (covering access)".to_owned());
+    }
+    if explain_flag(object.get("using_index_condition")) {
+        evidence.push("Using index condition pushdown".to_owned());
+    }
+    if let Some(rows) = object
+        .get("rows_examined_per_scan")
+        .and_then(explain_number)
+    {
+        evidence.push(format!("Estimated rows examined per scan: {rows}"));
+    }
+    if let Some(condition) = object.get("attached_condition").and_then(explain_text) {
+        let condition = condition.trim();
+        if !condition.is_empty() {
+            evidence.push(format!("Attached condition: {condition}"));
+        }
+    }
+    if let Some(condition) = object.get("index_condition").and_then(explain_text) {
+        let condition = condition.trim();
+        if !condition.is_empty() {
+            evidence.push(format!("Index condition: {condition}"));
+        }
+    }
+    if let Some(filtered) = object.get("filtered").and_then(explain_number) {
+        qualifiers.push(format!("filtered: {filtered}%"));
+    }
+    let mut combined = qualifiers.join(" · ");
+    if !evidence.is_empty() {
+        combined.push('\n');
+        combined.push_str(&evidence.join(" · "));
+    }
+    let detail = (!combined.is_empty()).then(|| bounded_explain_detail(&combined));
+    (operation, detail)
+}
+
+fn explain_flag(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(serde_json::Value::String(text)) => {
+            matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes"
+            )
+        }
+        Some(serde_json::Value::Number(number)) => number.as_f64().is_some_and(|n| n > 0.0),
+        _ => false,
+    }
+}
+
+fn explain_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn explain_string_list(value: Option<&serde_json::Value>) -> Option<String> {
+    let values = value?.as_array()?;
+    let items = values
+        .iter()
+        .filter_map(explain_text)
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>();
+    (!items.is_empty()).then(|| items.join(", "))
+}
+
+fn bounded_explain_detail(value: &str) -> String {
+    value.chars().take(MAX_EXPLAIN_DETAIL_CHARS).collect()
+}
+
+fn explain_number(value: &serde_json::Value) -> Option<f64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_f64(),
+        serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn explain_cost(object: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
+    object
+        .get("cost_info")
+        .and_then(|cost| {
+            cost.get("query_cost")
+                .or_else(|| cost.get("prefix_cost"))
+                .or_else(|| cost.get("read_cost"))
+        })
+        .and_then(explain_number)
+}
+
+fn explain_rows(object: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
+    for key in ["rows_produced_per_join", "rows", "estimated_rows"] {
+        if let Some(rows) = object.get(key).and_then(explain_number) {
+            return Some(rows);
+        }
+    }
+    None
+}
+
+fn explain_actual_rows(object: &serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    match object.get("actual_rows")? {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn explain_actual_time(object: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
+    let Some(value) = object.get("actual_time") else {
+        return object.get("actual_time_ms").and_then(explain_number);
+    };
+    let text = match value {
+        serde_json::Value::String(text) => text.trim().to_ascii_lowercase(),
+        other => return explain_number(other),
+    };
+    let split = text
+        .find(|character: char| character.is_alphabetic() || character.is_whitespace())
+        .unwrap_or(text.len());
+    let amount: f64 = text[..split].trim().parse().ok()?;
+    let unit = text[split..].trim();
+    let milliseconds = match unit {
+        "s" | "sec" | "secs" | "second" | "seconds" => amount * 1000.0,
+        "us" | "µs" | "microsecond" | "microseconds" => amount / 1000.0,
+        _ => amount,
+    };
+    Some(milliseconds)
 }
 
 /// Detects `INTO OUTFILE` / `INTO DUMPFILE` outside quotes, which `MySQL`
@@ -2323,35 +4175,44 @@ fn has_into_outfile(sql: &str) -> bool {
 /// hands control back to the statement's own leading keyword, so ordinary
 /// reads inside the CTEs are ignored while `WITH … UPDATE` is not.
 fn has_top_level_write_statement(sql: &str) -> bool {
-    const WRITE_KEYWORDS: [&str; 24] = [
-        "insert",
-        "update",
-        "delete",
-        "replace",
-        "truncate",
-        "alter",
-        "drop",
-        "create",
-        "rename",
-        "grant",
-        "revoke",
-        "load",
-        "call",
-        "do",
-        "handler",
-        "prepare",
-        "execute",
-        "deallocate",
-        "import",
-        "lock",
-        "unlock",
-        "optimize",
-        "repair",
-        "set",
-    ];
     outside_quote_words(sql)
         .into_iter()
         .any(|(word, depth)| depth == 0 && WRITE_KEYWORDS.contains(&word.as_str()))
+}
+
+/// Reports whether an `EXPLAIN`/`DESCRIBE`/`DESC [ANALYZE]` statement targets
+/// a write. `DESCRIBE` and `DESC` are exact `MySQL` synonyms of `EXPLAIN`, and
+/// `ANALYZE` really executes its target, so a write there is a write no matter
+/// which of the three leading keywords introduced it. Write-shaped identifiers
+/// deeper in an otherwise read query must not turn that read into a write.
+fn explain_analysis_writes(sql: &str) -> bool {
+    let mut words = outside_quote_words(sql)
+        .into_iter()
+        .filter_map(|(word, depth)| (depth == 0).then_some(word));
+    if !matches!(
+        words.next().as_deref(),
+        Some("explain" | "describe" | "desc")
+    ) {
+        return false;
+    }
+    let mut target = words.next();
+    if target.as_deref() == Some("analyze") {
+        target = words.next();
+    }
+    // `FORMAT = <format_name>` may sit between `ANALYZE` and the real target;
+    // `=` is not a word token, so skipping the clause means dropping the
+    // `format` and format-name tokens.
+    if target.as_deref() == Some("format") {
+        words.next();
+        target = words.next();
+    }
+    match target.as_deref() {
+        // `ANALYZE WITH … <stmt>` hands control to whatever statement follows
+        // the CTEs, so reuse the depth-zero `WITH` check on the full text.
+        Some("with") => has_top_level_write_statement(sql),
+        Some(word) => WRITE_KEYWORDS.contains(&word),
+        None => false,
+    }
 }
 
 /// Tokenizes `sql` into lowercase alphanumeric words and `(` / `)` markers,
@@ -2696,11 +4557,60 @@ fn resolve_effective_sort(
     heuristic_default_sort(columns)
 }
 
-fn table_page_query_timeout(_request: &TableBrowseRequest, query_timeout: Duration) -> Duration {
-    // Sorted and unsorted page fetches share one configurable budget; the
-    // request is kept as a parameter so callers can add a distinct sorted
-    // budget later without changing this function's shape.
-    query_timeout
+/// A substring/prefix scan has no usable index, so give the browse page three
+/// times the configured query budget. Other filters keep the base budget.
+fn effective_query_timeout(filters: &[TableFilter], query_timeout: Duration) -> Duration {
+    let searching = filters.iter().any(|filter| {
+        matches!(
+            filter.operator,
+            FilterOperator::Contains
+                | FilterOperator::DoesNotContain
+                | FilterOperator::StartsWith
+                | FilterOperator::DoesNotStartWith
+                | FilterOperator::EndsWith
+                | FilterOperator::DoesNotEndWith
+        )
+    });
+    if searching {
+        query_timeout.saturating_mul(CONTAINS_QUERY_TIMEOUT_MULTIPLIER)
+    } else {
+        query_timeout
+    }
+}
+
+/// The one budget shared by every wait on the count path. Derived from the
+/// request filters once so the estimate, connection acquire, and exact count
+/// cannot disagree: substring scans widen all three together, other filters
+/// keep the short count base budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CountTimeout(Duration);
+
+impl CountTimeout {
+    fn for_filters(filters: &[TableFilter]) -> Self {
+        Self(effective_query_timeout(filters, COUNT_QUERY_TIMEOUT))
+    }
+
+    async fn wait<T>(
+        self,
+        operation: &'static str,
+        future: impl std::future::Future<Output = T>,
+    ) -> Result<T, ConnectorError> {
+        tokio::time::timeout(self.0, future)
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut { operation })
+    }
+}
+
+fn table_page_query_timeout(request: &TableBrowseRequest, query_timeout: Duration) -> Duration {
+    let budget = effective_query_timeout(&request.filters, query_timeout);
+    // `sort` is the caller's explicit (or restored, previously explicit)
+    // database sort. Connector-chosen default sorts stay on the ordinary
+    // budget; a configured budget above the floor is preserved for sorts too.
+    if request.sort.is_some() {
+        budget.max(EXPLICIT_SORT_QUERY_TIMEOUT)
+    } else {
+        budget
+    }
 }
 
 /// An export page moves whole rows, so the ordinary grid budget can expire on a
@@ -2921,11 +4831,14 @@ fn needs_bounded_preview(column: &ColumnDescription) -> bool {
     }
 }
 
+/// The rendered bounded browse statement and the values bound to it. Made
+/// public so Rust-only multi-sort callers can share the single source of truth
+/// for SQL rendering without widening the `UniFFI` surface.
 #[derive(Debug)]
-struct PageQueryPlan<'a> {
-    sql: String,
-    filter_values: Vec<&'a str>,
-    effective_sort: Option<TableSort>,
+pub struct PageQueryPlan<'a> {
+    pub sql: String,
+    pub filter_values: Vec<&'a str>,
+    pub effective_sort: Option<TableSort>,
 }
 
 /// Multiplies an `EXPLAIN` row's examined-row count by its `filtered`
@@ -2935,7 +4848,23 @@ struct PageQueryPlan<'a> {
 fn explained_row_estimate(row: &MySqlRow) -> u64 {
     let examined: i64 = row.try_get("rows").ok().flatten().unwrap_or(0);
     let examined = u64::try_from(examined).unwrap_or(0);
-    let retained_percent: f64 = row.try_get("filtered").ok().flatten().unwrap_or(100.0);
+    // MySQL reports `filtered` as DECIMAL, which sqlx 0.8 refuses to decode as
+    // `f64` (and whose `String::compatible` also rejects DECIMAL). Its wire
+    // form is an ASCII length-encoded string, so an unchecked text read plus
+    // parse surfaces the optimizer's filtering instead of silently falling
+    // back to 100%.
+    let filtered = row
+        .try_get_unchecked::<Option<String>, _>("filtered")
+        .ok()
+        .flatten();
+    estimate_from_explained_rows(examined, filtered.as_deref())
+}
+
+fn estimate_from_explained_rows(examined: u64, filtered: Option<&str>) -> u64 {
+    let retained_percent = filtered
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(100.0);
     let retained = (retained_percent / 100.0).clamp(0.0, 1.0);
     #[allow(
         clippy::cast_precision_loss,
@@ -3157,8 +5086,13 @@ fn full_projections(columns: &[ColumnDescription]) -> String {
 /// key column to its position in the projection, so the cursor can be read
 /// straight out of a decoded row without a second query.
 ///
-/// Returns an empty vector when the table has no primary key; that is not an
-/// error, because offset paging is still better than refusing to export.
+/// Returns an empty vector to signal offset paging when keyset paging is not
+/// usable: either the table has no primary key, or at least one key column is
+/// binary. A binary key cannot be compared through the text cursor binding —
+/// `MySQL` compares the hex text's bytes against the column's raw bytes, so the
+/// exclusive lower bound is wrong and a binary-keyed export could skip or
+/// duplicate rows. Offset paging keeps every row; that is not an error, and it
+/// is better than refusing to export.
 fn export_cursor_columns(
     columns: &[ColumnDescription],
     primary_key_columns: &[String],
@@ -3169,21 +5103,27 @@ fn export_cursor_columns(
     if primary_key_columns.len() > MAX_PRIMARY_KEY_COLUMNS {
         return Err(ConnectorError::InvalidBrowseRequest);
     }
-    primary_key_columns
-        .iter()
-        .map(|name| {
-            validate_identifier(name, "primary key column")?;
-            let column = validated_column(columns, name)?;
-            if column.column_key != "PRI" {
-                return Err(ConnectorError::InvalidBrowseRequest);
-            }
-            let index = columns
-                .iter()
-                .position(|candidate| candidate.name == column.name)
-                .ok_or(ConnectorError::InvalidBrowseRequest)?;
-            Ok((index, column.name.clone()))
-        })
-        .collect()
+    let mut cursor_columns = Vec::with_capacity(primary_key_columns.len());
+    let mut has_binary_key = false;
+    for name in primary_key_columns {
+        validate_identifier(name, "primary key column")?;
+        let column = validated_column(columns, name)?;
+        if column.column_key != "PRI" {
+            return Err(ConnectorError::InvalidBrowseRequest);
+        }
+        let index = columns
+            .iter()
+            .position(|candidate| candidate.name == column.name)
+            .ok_or(ConnectorError::InvalidBrowseRequest)?;
+        if mysql_column_kind(&column.data_type) == ColumnKind::Bytes {
+            has_binary_key = true;
+        }
+        cursor_columns.push((index, column.name.clone()));
+    }
+    if has_binary_key {
+        return Ok(Vec::new());
+    }
+    Ok(cursor_columns)
 }
 
 /// Builds the keyset-paged export query.
@@ -3303,6 +5243,263 @@ fn build_page_query<'a>(
     })
 }
 
+/// Builds one qualified, validated `ORDER BY` term for a sort key.
+///
+/// The table qualifier is mandatory: the SELECT list aliases each bounded text
+/// preview back to its source column name, and an unqualified name would let
+/// `MySQL` resolve that alias instead of the native (indexed) column.
+fn qualified_order_term(table: &str, column: &ColumnDescription, sort: &TableSort) -> String {
+    let direction = match sort.direction {
+        SortDirection::Ascending => "ASC",
+        SortDirection::Descending => "DESC",
+    };
+    format!(
+        "{}.{} {}",
+        quote_identifier(table),
+        quote_identifier(&column.name),
+        direction
+    )
+}
+
+/// Validates every sort key against live metadata and renders the ordered
+/// `ORDER BY` term list. Unknown columns are rejected before any SQL is built.
+fn validated_order_by(
+    table: &str,
+    columns: &[ColumnDescription],
+    sorts: &[TableSort],
+) -> Result<String, ConnectorError> {
+    sorts
+        .iter()
+        .map(|sort| {
+            let column = validated_column(columns, &sort.column)?;
+            Ok(qualified_order_term(table, column, sort))
+        })
+        .collect::<Result<Vec<_>, ConnectorError>>()
+        .map(|terms| terms.join(", "))
+}
+
+/// Rust-only multi-sort variant of [`build_page_query`].
+///
+/// When `extra_sorts` is empty this delegates to [`build_page_query`] so the
+/// single-column path stays byte-for-byte identical. Otherwise the request's
+/// resolved primary sort is extended with the validated secondary keys, all
+/// qualified with `table` so an index on any key can be used.
+///
+/// # Errors
+///
+/// Returns a stable connector error for an invalid browse request, an unknown
+/// sort column, or a filter value that fails validation. The empty-`extra_sorts`
+/// path reports the same errors as [`build_page_query`].
+pub fn build_page_query_with_sorts<'a>(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    request: &'a TableBrowseRequest,
+    projections: &str,
+    extra_sorts: &[TableSort],
+) -> Result<PageQueryPlan<'a>, ConnectorError> {
+    if extra_sorts.is_empty() {
+        return build_page_query(database, table, columns, request, projections);
+    }
+    validate_page_request(request)?;
+    let mut sql = format!(
+        "SELECT {projections} FROM {}.{}",
+        quote_identifier(database),
+        quote_identifier(table)
+    );
+    let (where_clause, filter_values) = build_filter_clause(columns, &request.filters)?;
+    sql.push_str(&where_clause);
+
+    let effective_sort = resolve_effective_sort(columns, request);
+    let mut keys: Vec<TableSort> = Vec::with_capacity(extra_sorts.len().saturating_add(1));
+    if let Some(primary) = &effective_sort {
+        keys.push(primary.clone());
+    }
+    keys.extend_from_slice(extra_sorts);
+    let order_by = validated_order_by(table, columns, &keys)?;
+    write!(&mut sql, " ORDER BY {order_by}").expect("writing to a String cannot fail");
+    sql.push_str(" LIMIT ? OFFSET ?");
+    Ok(PageQueryPlan {
+        sql,
+        filter_values,
+        effective_sort,
+    })
+}
+
+/// Renders the same bounded browse query as [`render_page_sql`] but with
+/// secondary sort keys inlined, for user-requested clipboard copy.
+///
+/// # Errors
+///
+/// Returns a stable connector error for an invalid browse request, an unknown
+/// sort column, or a filter value that fails validation.
+pub fn render_page_sql_with_sorts(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    request: &TableBrowseRequest,
+    extra_sorts: &[TableSort],
+) -> Result<String, ConnectorError> {
+    let plan = build_page_query_with_sorts(
+        database,
+        table,
+        columns,
+        request,
+        &preview_projections(columns),
+        extra_sorts,
+    )?;
+    let mut literals: Vec<String> = plan
+        .filter_values
+        .iter()
+        .map(|value| mysql_string_literal(value))
+        .collect();
+    literals.push(request.page_size.to_string());
+    literals.push(request.offset.to_string());
+    Ok(inline_query_parameters(&plan.sql, &literals))
+}
+
+/// The single-column key a keyset browse page can page by.
+#[derive(Clone, Debug)]
+struct KeysetBrowseKey {
+    /// Position of the key column in the browse projection, used to read the
+    /// next cursor straight out of a decoded row without a second query.
+    projection_index: usize,
+    column_name: String,
+    direction: SortDirection,
+}
+
+/// Decides whether a browse request is eligible for keyset paging.
+///
+/// Keyset paging is restricted to the *default* key ordering so it is a pure
+/// latency optimization: the first page is byte-for-byte the OFFSET page and
+/// later pages continue from the same row the OFFSET page would have started
+/// at. An explicit custom sort, a key-less table, a nullable or composite key,
+/// a key whose value the grid would truncate, or a binary key (which cannot be
+/// compared through the text cursor binding) all fall back to OFFSET.
+fn keyset_browse_key(
+    columns: &[ColumnDescription],
+    request: &TableBrowseRequest,
+) -> Option<KeysetBrowseKey> {
+    if request.sort.is_some() {
+        return None;
+    }
+    let effective_sort = resolve_effective_sort(columns, request)?;
+    let column = columns
+        .iter()
+        .find(|candidate| candidate.name == effective_sort.column)?;
+    let is_sole_primary_key = column.column_key == "PRI"
+        && columns
+            .iter()
+            .filter(|candidate| candidate.column_key == "PRI")
+            .count()
+            == 1;
+    if !is_sole_primary_key && column.column_key != "UNI" {
+        return None;
+    }
+    if column.nullable
+        || needs_bounded_preview(column)
+        || mysql_column_kind(&column.data_type) == ColumnKind::Bytes
+    {
+        return None;
+    }
+    let projection_index = columns
+        .iter()
+        .position(|candidate| candidate.name == column.name)?;
+    Some(KeysetBrowseKey {
+        projection_index,
+        column_name: column.name.clone(),
+        direction: effective_sort.direction,
+    })
+}
+
+/// The keyset variant of [`PageQueryPlan`]. `None` from its builder means the
+/// caller must use the ordinary OFFSET plan instead.
+#[derive(Debug)]
+struct KeysetPagePlan<'a> {
+    sql: String,
+    filter_values: Vec<&'a str>,
+    cursor_values: Vec<&'a str>,
+    effective_sort: Option<TableSort>,
+    key: KeysetBrowseKey,
+}
+
+/// Builds a keyset browse query whose first page (no cursor) has exactly the
+/// same rows and order as [`build_page_query`] at offset zero. Later pages add
+/// only an exclusive key predicate and keep the identical ORDER BY and LIMIT.
+fn build_keyset_page_query<'a>(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    request: &'a TableBrowseRequest,
+    projections: &str,
+    cursor: Option<&'a [PrimaryKeyValue]>,
+) -> Result<Option<KeysetPagePlan<'a>>, ConnectorError> {
+    validate_page_request(request)?;
+    // A request with a non-zero offset and no cursor is an explicit page jump,
+    // which a key range cannot express. Keep the existing OFFSET semantics.
+    if cursor.is_none() && request.offset != 0 {
+        return Ok(None);
+    }
+    let Some(key) = keyset_browse_key(columns, request) else {
+        return Ok(None);
+    };
+
+    let mut sql = format!(
+        "SELECT {projections} FROM {}.{}",
+        quote_identifier(database),
+        quote_identifier(table)
+    );
+    let (where_clause, filter_values) = build_filter_clause(columns, &request.filters)?;
+    sql.push_str(&where_clause);
+
+    let qualified_key = format!(
+        "{}.{}",
+        quote_identifier(table),
+        quote_identifier(&key.column_name)
+    );
+    let mut cursor_values: Vec<&'a str> = Vec::new();
+    if let Some(cursor) = cursor {
+        if cursor.len() != 1 || cursor[0].column != key.column_name {
+            return Err(ConnectorError::InvalidBrowseRequest);
+        }
+        if cursor[0].value.len() > MAX_CELL_UPDATE_VALUE_BYTES as usize {
+            return Err(ConnectorError::BoundExceeded {
+                kind: "cell identity value",
+                maximum: MAX_CELL_UPDATE_VALUE_BYTES,
+            });
+        }
+        let comparison = match key.direction {
+            SortDirection::Ascending => ">",
+            SortDirection::Descending => "<",
+        };
+        if where_clause.is_empty() {
+            write!(&mut sql, " WHERE {qualified_key} {comparison} ?")
+                .expect("writing to a String cannot fail");
+        } else {
+            write!(&mut sql, " AND {qualified_key} {comparison} ?")
+                .expect("writing to a String cannot fail");
+        }
+        cursor_values.push(cursor[0].value.as_str());
+    }
+
+    let direction = match key.direction {
+        SortDirection::Ascending => "ASC",
+        SortDirection::Descending => "DESC",
+    };
+    write!(
+        &mut sql,
+        " ORDER BY {qualified_key} {direction} LIMIT ? OFFSET ?"
+    )
+    .expect("writing to a String cannot fail");
+    Ok(Some(KeysetPagePlan {
+        sql,
+        filter_values,
+        cursor_values,
+        effective_sort: resolve_effective_sort(columns, request),
+        key,
+    }))
+}
+
 /// Renders the same bounded browse query used for a page, with its bound
 /// values inlined for a user-requested clipboard copy.
 ///
@@ -3332,21 +5529,15 @@ pub fn render_page_sql(
     Ok(inline_query_parameters(&plan.sql, &literals))
 }
 
+/// Inlines an executed filter value as a `MySQL` string literal. Quote-doubling
+/// is the only escaping that is valid under both the default SQL mode and
+/// `NO_BACKSLASH_ESCAPES`: backslashes stay literal, so a value containing `\`
+/// or a real newline is not silently reinterpreted when server mode changes.
 fn mysql_string_literal(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '\0' => escaped.push_str("\\0"),
-            '\u{0008}' => escaped.push_str("\\b"),
-            '\t' => escaped.push_str("\\t"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\u{001a}' => escaped.push_str("\\Z"),
-            '\\' => escaped.push_str("\\\\"),
-            '\'' => escaped.push_str("''"),
-            _ => escaped.push(character),
-        }
-    }
+    // Escape backslashes as well as quotes: under MySQL's default SQL mode a
+    // trailing backslash would otherwise escape the closing quote and let a
+    // filter value change the predicate that is actually executed.
+    let escaped = value.replace('\\', "\\\\").replace('\'', "''");
     format!("'{escaped}'")
 }
 
@@ -3400,7 +5591,9 @@ fn filter_operator_supports_column(operator: FilterOperator, data_type: &str) ->
         | FilterOperator::MatchesRegex
         | FilterOperator::DoesNotMatchRegex
         | FilterOperator::IsEmpty
-        | FilterOperator::IsNotEmpty => kind == ColumnKind::Text,
+        | FilterOperator::IsNotEmpty => {
+            matches!(kind, ColumnKind::Text | ColumnKind::Json)
+        }
         FilterOperator::IsTrue | FilterOperator::IsFalse => kind == ColumnKind::Boolean,
         FilterOperator::JsonContains
         | FilterOperator::JsonDoesNotContain
@@ -3630,13 +5823,14 @@ fn decode_complete_json(row: &MySqlRow, index: usize) -> Result<TableCellValue, 
 /// Ad-hoc query variant of [`decode_row`] for one streamed row, tolerating
 /// unfaithful prepared-statement metadata through a per-cell fallback chain.
 /// Kinds must be parsed once per page by the caller, not once per cell.
-fn decode_query_row_with_kinds(
+fn decode_query_row_with_limit(
     row: &MySqlRow,
     kinds: &[ColumnKind],
+    limit: u32,
 ) -> Result<Vec<TableCellValue>, ConnectorError> {
     let mut cells = Vec::with_capacity(kinds.len());
     for (index, kind) in kinds.iter().enumerate() {
-        cells.push(decode_query_cell(row, index, *kind)?);
+        cells.push(decode_query_cell(row, index, *kind, limit)?);
     }
     Ok(cells)
 }
@@ -3645,6 +5839,15 @@ fn decode_cell(
     row: &MySqlRow,
     index: usize,
     kind: ColumnKind,
+) -> Result<TableCellValue, ConnectorError> {
+    decode_cell_with_limit(row, index, kind, MAX_PREVIEW_CHARACTERS)
+}
+
+fn decode_cell_with_limit(
+    row: &MySqlRow,
+    index: usize,
+    kind: ColumnKind,
+    limit: u32,
 ) -> Result<TableCellValue, ConnectorError> {
     match kind {
         ColumnKind::Boolean => decode_optional(row.try_get(index), TableCellValue::Boolean),
@@ -3659,11 +5862,11 @@ fn decode_cell(
         }
         ColumnKind::Decimal => decode_optional_unchecked(row, index, TableCellValue::Decimal),
         ColumnKind::Text => decode_optional(row.try_get(index), |value: String| {
-            let (value, truncated) = bounded_text_preview(value);
+            let (value, truncated) = bounded_text_preview_with_limit(value, limit);
             TableCellValue::Text { value, truncated }
         }),
         ColumnKind::Bytes => decode_optional(row.try_get(index), |value: Vec<u8>| {
-            let (value, truncated) = bounded_bytes_preview(value);
+            let (value, truncated) = bounded_bytes_preview_with_limit(value, limit);
             TableCellValue::Bytes { value, truncated }
         }),
         ColumnKind::Date => decode_temporal_bytes(row, index, TemporalKind::Date),
@@ -3677,11 +5880,15 @@ fn decode_cell(
         // MySQL wire payload is still UTF-8 JSON text, so bypass only that
         // compatibility check and decode the bytes without changing the SQL
         // expression or asking the server to cast the preview.
-        ColumnKind::Json => decode_json_preview(row, index),
+        ColumnKind::Json => decode_json_preview_with_limit(row, index, limit),
     }
 }
 
-fn decode_json_preview(row: &MySqlRow, index: usize) -> Result<TableCellValue, ConnectorError> {
+fn decode_json_preview_with_limit(
+    row: &MySqlRow,
+    index: usize,
+    limit: u32,
+) -> Result<TableCellValue, ConnectorError> {
     let value = row
         .try_get_unchecked::<Option<Vec<u8>>, _>(index)
         .map_err(|_| ConnectorError::CellDecode)?;
@@ -3689,7 +5896,7 @@ fn decode_json_preview(row: &MySqlRow, index: usize) -> Result<TableCellValue, C
         return Ok(TableCellValue::Null);
     };
     let value = String::from_utf8(value).map_err(|_| ConnectorError::CellDecode)?;
-    let (value, truncated) = bounded_text_preview(value);
+    let (value, truncated) = bounded_text_preview_with_limit(value, limit);
     Ok(TableCellValue::Json { value, truncated })
 }
 
@@ -3712,8 +5919,20 @@ fn decode_temporal_bytes(
     let value = row
         .try_get_unchecked::<Option<&[u8]>, _>(index)
         .map_err(|_| ConnectorError::CellDecode)?;
-    let Some(value) = value else {
-        return Ok(TableCellValue::Null);
+    let value = if let Some(value) = value {
+        value
+    } else {
+        // sqlx 0.8.6's `is_null` treats a binary temporal value whose first
+        // byte is `\0` (MySQL's zero-date wire form) as SQL NULL, so the
+        // `Option` decoder hides it. The unchecked byte decoder skips
+        // `is_null`; a genuine NULL surfaces as `Err` and stays Null.
+        let Ok(raw) = row.try_get_unchecked::<&[u8], _>(index) else {
+            return Ok(TableCellValue::Null);
+        };
+        if raw.first() != Some(&0) {
+            return Ok(TableCellValue::Null);
+        }
+        raw
     };
     let rendered = match kind {
         TemporalKind::Date => decode_mysql_date(value),
@@ -3726,8 +5945,26 @@ fn decode_temporal_bytes(
     })
 }
 
+fn is_mysql_text_date(value: &[u8]) -> bool {
+    value.len() == 10
+        && (value.iter().all(u8::is_ascii_digit)
+            || (value[4] == b'-'
+                && value[7] == b'-'
+                && value
+                    .iter()
+                    .enumerate()
+                    .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())))
+}
+
 fn decode_mysql_date(value: &[u8]) -> Option<String> {
-    if value.len() == 10 && value.iter().all(u8::is_ascii_digit) {
+    // MySQL wires a zero-date as a single zero length byte; render its
+    // canonical text instead of failing the page (F-031).
+    if value.first() == Some(&0) {
+        return Some("0000-00-00".to_owned());
+    }
+    // The text protocol sends DATE as `YYYY-MM-DD`. Detect that shape before
+    // the binary path so its ASCII bytes are never read as little-endian ints.
+    if is_mysql_text_date(value) {
         return std::str::from_utf8(value).ok().map(str::to_owned);
     }
     let payload = value
@@ -3744,6 +5981,11 @@ fn decode_mysql_date(value: &[u8]) -> Option<String> {
 }
 
 fn decode_mysql_datetime(value: &[u8]) -> Option<String> {
+    // MySQL wires a zero-date as a single zero length byte; render its
+    // canonical text instead of failing the page (F-031).
+    if value.first() == Some(&0) {
+        return Some("0000-00-00 00:00:00".to_owned());
+    }
     if value.len() >= 19 && value[4] == b'-' {
         return std::str::from_utf8(value).ok().map(str::to_owned);
     }
@@ -3769,11 +6011,19 @@ fn decode_mysql_datetime(value: &[u8]) -> Option<String> {
     let minute = payload[5];
     let second = payload[6];
     let mut rendered = format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}");
-    if length >= 11 {
-        if payload.len() < 11 {
-            return None;
-        }
-        let micros = u32::from_le_bytes([payload[7], payload[8], payload[9], payload[10]]);
+    // MySQL's binary DATETIME adds 1 byte of fraction for fsp 1-2 (length 8),
+    // 2 bytes for fsp 3-4 (length 9) and 4 bytes for fsp 5-6 (length 11). sqlx
+    // reads the tail as one little-endian microsecond value, so do the same.
+    let fraction_len = if matches!(length, 8 | 9 | 11) {
+        usize::from(length) - 7
+    } else {
+        0
+    };
+    if fraction_len > 0 {
+        let tail = payload.get(7..7 + fraction_len)?;
+        let micros = tail.iter().enumerate().fold(0u32, |value, (index, byte)| {
+            value | (u32::from(*byte) << (8 * index))
+        });
         if micros > 0 {
             write!(&mut rendered, ".{micros:06}").expect("writing to a String cannot fail");
         }
@@ -3806,17 +6056,22 @@ where
         .map_err(|_| ConnectorError::CellDecode)
 }
 
+#[cfg(test)]
 fn bounded_text_preview(value: String) -> (String, bool) {
+    bounded_text_preview_with_limit(value, MAX_PREVIEW_CHARACTERS)
+}
+
+fn bounded_text_preview_with_limit(value: String, limit: u32) -> (String, bool) {
     // A byte length within the preview bound guarantees the character count
     // is too: every character occupies at least one byte. Only longer byte
     // payloads pay for the character walk. This also covers values already
     // bounded server-side by `LEFT(col, 1025)`: short cells skip re-truncation
     // while the at-most-one-char-overlong remainder still sets the flag.
-    if value.len() <= MAX_PREVIEW_CHARACTERS as usize {
+    if value.len() <= limit as usize {
         return (value, false);
     }
     let mut character_indices = value.char_indices();
-    if let Some((truncate_at, _)) = character_indices.nth(MAX_PREVIEW_CHARACTERS as usize) {
+    if let Some((truncate_at, _)) = character_indices.nth(limit as usize) {
         let mut value = value;
         value.truncate(truncate_at);
         (value, true)
@@ -3825,9 +6080,14 @@ fn bounded_text_preview(value: String) -> (String, bool) {
     }
 }
 
-fn bounded_bytes_preview(mut value: Vec<u8>) -> (Vec<u8>, bool) {
-    if value.len() > MAX_PREVIEW_CHARACTERS as usize {
-        value.truncate(MAX_PREVIEW_CHARACTERS as usize);
+#[cfg(test)]
+fn bounded_bytes_preview(value: Vec<u8>) -> (Vec<u8>, bool) {
+    bounded_bytes_preview_with_limit(value, MAX_PREVIEW_CHARACTERS)
+}
+
+fn bounded_bytes_preview_with_limit(mut value: Vec<u8>, limit: u32) -> (Vec<u8>, bool) {
+    if value.len() > limit as usize {
+        value.truncate(limit as usize);
         (value, true)
     } else {
         (value, false)
@@ -3846,22 +6106,28 @@ fn decode_query_cell(
     row: &MySqlRow,
     index: usize,
     kind: ColumnKind,
+    limit: u32,
 ) -> Result<TableCellValue, ConnectorError> {
-    match decode_cell(row, index, kind) {
+    match decode_cell_with_limit(row, index, kind, limit) {
         Ok(value) => Ok(value),
-        Err(_) => fallback_decode_query_cell(row, index),
+        Err(_) => fallback_decode_query_cell(row, index, limit),
     }
 }
 
 fn fallback_decode_query_cell(
     row: &MySqlRow,
     index: usize,
+    limit: u32,
 ) -> Result<TableCellValue, ConnectorError> {
     if let Ok(value) = row.try_get::<Option<String>, _>(index) {
-        return Ok(value.map_or(TableCellValue::Null, cell_value_from_text));
+        return Ok(value.map_or(TableCellValue::Null, |text| {
+            cell_value_from_text_with_limit(text, limit)
+        }));
     }
     if let Ok(value) = row.try_get::<Option<Vec<u8>>, _>(index) {
-        return Ok(value.map_or(TableCellValue::Null, cell_value_from_bytes));
+        return Ok(value.map_or(TableCellValue::Null, |bytes| {
+            cell_value_from_bytes_with_limit(bytes, limit)
+        }));
     }
     tracing::warn!(
         event = "query_cell_decode_fallback_failed",
@@ -3872,18 +6138,28 @@ fn fallback_decode_query_cell(
 
 /// Prefers human-readable text whenever the bytes are valid UTF-8, falling
 /// back to a bounded byte preview for genuinely binary values.
+#[cfg(test)]
 fn cell_value_from_bytes(bytes: Vec<u8>) -> TableCellValue {
+    cell_value_from_bytes_with_limit(bytes, MAX_PREVIEW_CHARACTERS)
+}
+
+fn cell_value_from_bytes_with_limit(bytes: Vec<u8>, limit: u32) -> TableCellValue {
     match String::from_utf8(bytes) {
-        Ok(text) => cell_value_from_text(text),
+        Ok(text) => cell_value_from_text_with_limit(text, limit),
         Err(error) => {
-            let (value, truncated) = bounded_bytes_preview(error.into_bytes());
+            let (value, truncated) = bounded_bytes_preview_with_limit(error.into_bytes(), limit);
             TableCellValue::Bytes { value, truncated }
         }
     }
 }
 
+#[cfg(test)]
 fn cell_value_from_text(value: String) -> TableCellValue {
-    let (value, truncated) = bounded_text_preview(value);
+    cell_value_from_text_with_limit(value, MAX_PREVIEW_CHARACTERS)
+}
+
+fn cell_value_from_text_with_limit(value: String, limit: u32) -> TableCellValue {
+    let (value, truncated) = bounded_text_preview_with_limit(value, limit);
     TableCellValue::Text { value, truncated }
 }
 
@@ -4055,6 +6331,21 @@ fn build_cell_update_query(
     })
 }
 
+/// Same bounded projection as an ordinary complete-cell read, plus a row lock
+/// held until the guarded write's transaction ends.
+fn build_cell_read_for_update_query(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    primary_key_columns: &[String],
+    request: &CellReadRequest,
+) -> Result<CellUpdateQueryPlan, ConnectorError> {
+    let read = build_cell_read_query(database, table, columns, primary_key_columns, request)?;
+    Ok(CellUpdateQueryPlan {
+        sql: format!("{} FOR UPDATE", read.sql),
+    })
+}
+
 fn build_cell_read_query(
     database: &str,
     table: &str,
@@ -4068,16 +6359,85 @@ fn build_cell_read_query(
     let target = validated_column(columns, &request.target_column)?;
     let predicates =
         cell_primary_key_predicates(columns, primary_key_columns, &request.primary_key_values)?;
-    Ok(CellUpdateQueryPlan {
-        sql: format!(
-            "SELECT IF(COALESCE(OCTET_LENGTH(CAST({0} AS CHAR)), 0) > {max}, NULL, CAST({0} AS CHAR)), COALESCE(OCTET_LENGTH(CAST({0} AS CHAR)), 0) FROM {database}.{table} WHERE {predicates} LIMIT 1",
-            quote_identifier(&target.name),
+    let quoted = quote_identifier(&target.name);
+    // A binary cell rendered through `CAST(... AS CHAR)` loses bytes that are
+    // not valid UTF-8, so it can never match the grid's `0x<hex>` value and its
+    // OCTET_LENGTH measures the cast text. Read raw bytes via HEX instead;
+    // every other column kind keeps the byte-identical original statement.
+    let sql = if mysql_column_kind(&target.data_type) == ColumnKind::Bytes {
+        format!(
+            "SELECT IF(COALESCE(OCTET_LENGTH({0}), 0) > {max}, NULL, HEX({0})), COALESCE(OCTET_LENGTH({0}), 0) FROM {database}.{table} WHERE {predicates} LIMIT 1",
+            quoted,
             max = MAX_CELL_UPDATE_VALUE_BYTES,
             database = quote_identifier(database),
             table = quote_identifier(table),
             predicates = predicates
-        ),
-    })
+        )
+    } else {
+        format!(
+            "SELECT IF(COALESCE(OCTET_LENGTH(CAST({0} AS CHAR)), 0) > {max}, NULL, CAST({0} AS CHAR)), COALESCE(OCTET_LENGTH(CAST({0} AS CHAR)), 0) FROM {database}.{table} WHERE {predicates} LIMIT 1",
+            quoted,
+            max = MAX_CELL_UPDATE_VALUE_BYTES,
+            database = quote_identifier(database),
+            table = quote_identifier(table),
+            predicates = predicates
+        )
+    };
+    Ok(CellUpdateQueryPlan { sql })
+}
+
+/// Decodes the grid's `0x<lowercase hex>` binary cell text (and `MySQL`'s
+/// prefix-less uppercase `HEX()` output) into exact bytes. Invalid text is
+/// rejected rather than treated as a match.
+fn decode_hex_cell(value: Option<&str>) -> Option<Vec<u8>> {
+    let value = value?;
+    let digits = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    if digits.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = digits.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        decoded.push(u8::try_from((high << 4) | low).ok()?);
+    }
+    Some(decoded)
+}
+
+fn hex_cell_literal(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len().saturating_mul(2).saturating_add(2));
+    text.push_str("0x");
+    for byte in bytes {
+        let _ = write!(&mut text, "{byte:02x}");
+    }
+    text
+}
+
+fn guarded_value_unchanged(
+    bytes_target: bool,
+    server: Option<&str>,
+    loaded_value: Option<&str>,
+) -> bool {
+    if bytes_target {
+        match loaded_value {
+            Some(loaded) if decode_hex_cell(Some(loaded)).is_none() => false,
+            _ => decode_hex_cell(server) == decode_hex_cell(loaded_value),
+        }
+    } else {
+        server == loaded_value
+    }
+}
+
+fn guarded_conflict_server(bytes_target: bool, server: Option<&str>) -> Option<String> {
+    if bytes_target {
+        decode_hex_cell(server).map(|bytes| hex_cell_literal(&bytes))
+    } else {
+        server.map(str::to_owned)
+    }
 }
 
 /// One `DELETE` per row so each statement can be held to exactly one
@@ -4253,7 +6613,13 @@ pub const fn domain_component() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
 
     use my_dbms_domain::{
         AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
@@ -4263,18 +6629,23 @@ mod tests {
 
     use super::TableCellValue;
     use super::{
-        bounded_bytes_preview, bounded_text_preview, build_cell_read_query,
-        build_cell_update_query, build_create_table_sql_query, build_export_query,
-        build_page_query, build_row_delete_statements, cell_cursor_text, full_projections,
-        group_index_rows, guard_row_delete, mysql_column_kind, preview_cell_update_sql,
-        preview_projections, preview_row_delete_sql, projection_for_column, quote_identifier,
-        render_page_sql, render_statement_preview, require_single_row_affected, sql_literal,
+        bounded_bytes_preview, bounded_text_preview, build_cell_read_for_update_query,
+        build_cell_read_query, build_cell_update_query, build_create_table_sql_query,
+        build_export_query, build_keyset_page_query, build_page_query, build_row_delete_statements,
+        cell_cursor_text, decode_hex_cell, foreign_key_target, full_projections, group_index_rows,
+        guard_row_delete, guarded_conflict_server, guarded_value_unchanged, hex_cell_literal,
+        keyset_browse_key, liveness_probe, map_sqlx_error_with_pool_state, mysql_column_kind,
+        ping_succeeded, preview_cell_update_sql, preview_projections, preview_row_delete_sql,
+        projection_for_column, quote_identifier, render_page_sql, render_statement_preview,
+        require_single_row_affected, should_liveness_ping, single_column_foreign_keys, sql_literal,
         validate_bound, validate_cell_read_request, validate_cell_update_request,
         validate_export_request, validate_page_request, validate_query_request,
         validate_query_statement, validate_row_delete_request, validate_visible_columns,
-        ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer, ALLOWED_EXPORT_ROWS,
-        ALLOWED_PAGE_ROWS, COUNT_QUERY_TIMEOUT, EXACT_COUNT_ROW_LIMIT, MAX_EXPORT_ROWS,
-        MAX_PAGE_ROWS, MAX_QUERY_ROWS, MAX_ROW_DELETE_COUNT,
+        ColumnDescription, ConnectorError, CountTimeout, DatabaseExplorer, MySqlExplorer,
+        PoolStateAtFailure, ALLOWED_EXPORT_ROWS, ALLOWED_PAGE_ROWS,
+        CONTAINS_QUERY_TIMEOUT_MULTIPLIER, COUNT_QUERY_TIMEOUT, EXACT_COUNT_ROW_LIMIT,
+        LIVENESS_PING_IDLE_THRESHOLD, MAX_EXPORT_ROWS, MAX_PAGE_ROWS, MAX_QUERY_ROWS,
+        MAX_ROW_DELETE_COUNT,
     };
 
     fn query_request(sql: &str) -> my_dbms_domain::QueryRequest {
@@ -4282,6 +6653,125 @@ mod tests {
             sql: sql.to_owned(),
             row_limit: 25,
         }
+    }
+
+    #[test]
+    fn foreign_key_extraction_keeps_only_unambiguous_single_column_keys() {
+        let keys = single_column_foreign_keys(vec![
+            (
+                "fk_customer".into(),
+                "customer_id".into(),
+                "customers".into(),
+                "id".into(),
+            ),
+            (
+                "fk_composite".into(),
+                "tenant_id".into(),
+                "tenants".into(),
+                "id".into(),
+            ),
+            (
+                "fk_composite".into(),
+                "tenant_seq".into(),
+                "tenants".into(),
+                "seq".into(),
+            ),
+            (
+                "fk_status_primary".into(),
+                "status_id".into(),
+                "statuses".into(),
+                "id".into(),
+            ),
+            (
+                "fk_status_archive".into(),
+                "status_id".into(),
+                "archived_statuses".into(),
+                "id".into(),
+            ),
+        ]);
+        assert_eq!(
+            keys.len(),
+            1,
+            "composite and duplicated columns are dropped"
+        );
+        assert_eq!(keys[0].column, "customer_id");
+        assert_eq!(keys[0].referenced_table, "customers");
+        assert_eq!(keys[0].referenced_column, "id");
+        assert!(single_column_foreign_keys(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn foreign_key_extraction_is_ordered_and_self_references_are_allowed() {
+        let keys = single_column_foreign_keys(vec![
+            (
+                "fk_parent".into(),
+                "parent_id".into(),
+                "nodes".into(),
+                "id".into(),
+            ),
+            (
+                "fk_owner".into(),
+                "owner_id".into(),
+                "users".into(),
+                "id".into(),
+            ),
+        ]);
+        assert_eq!(keys[0].column, "owner_id");
+        assert_eq!(keys[1].column, "parent_id");
+        assert_eq!(keys[1].referenced_table, "nodes");
+    }
+
+    #[test]
+    fn foreign_key_query_excludes_cross_schema_targets() {
+        let sql = super::FOREIGN_KEY_SQL;
+        assert!(sql.contains("referenced_table_schema = ?"));
+        assert_eq!(sql.matches('?').count(), 3);
+    }
+
+    #[test]
+    fn foreign_key_target_requires_one_matching_column() {
+        let keys = vec![super::ForeignKeyDescription {
+            column: "customer_id".into(),
+            referenced_table: "customers".into(),
+            referenced_column: "id".into(),
+        }];
+        let target = foreign_key_target(&keys, "customer_id").expect("single FK column");
+        assert_eq!(target.referenced_table, "customers");
+        assert_eq!(target.referenced_column, "id");
+        assert!(foreign_key_target(&keys, "missing").is_none());
+        let ambiguous = vec![
+            keys[0].clone(),
+            super::ForeignKeyDescription {
+                column: "customer_id".into(),
+                referenced_table: "archived_customers".into(),
+                referenced_column: "id".into(),
+            },
+        ];
+        assert!(foreign_key_target(&ambiguous, "customer_id").is_none());
+    }
+
+    #[test]
+    fn continuation_buffer_reuses_the_single_statement_and_access_mode_gate() {
+        use my_dbms_domain::AccessMode;
+
+        let read = query_request("SELECT 1");
+        assert!(validate_query_request(&read, AccessMode::ReadOnly).is_ok());
+        assert!(validate_query_request(&read, AccessMode::ReadWrite).is_ok());
+
+        let with = query_request("WITH x AS (SELECT 1) SELECT * FROM x");
+        assert!(validate_query_request(&with, AccessMode::ReadOnly).is_ok());
+
+        let two = query_request("SELECT 1; SELECT 2");
+        assert_eq!(
+            validate_query_request(&two, AccessMode::ReadWrite),
+            Err(ConnectorError::InvalidQuery)
+        );
+
+        let write = query_request("DELETE FROM t");
+        assert_eq!(
+            validate_query_request(&write, AccessMode::ReadOnly),
+            Err(ConnectorError::InvalidQuery)
+        );
     }
 
     #[test]
@@ -4400,10 +6890,157 @@ mod tests {
             "DROP TABLE t",
             "ANALYZE TABLE t",
             "SET @x = 1",
+            "EXPLAIN UPDATE t SET a = 1",
+            "EXPLAIN ANALYZE UPDATE t SET a = 1",
+            "EXPLAIN ANALYZE DELETE FROM t",
+            "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+            "DESCRIBE ANALYZE UPDATE t SET a = 1",
+            "DESC ANALYZE DELETE FROM t",
+            "EXPLAIN ANALYZE WITH cte AS (SELECT 1) UPDATE t SET a = 1",
         ] {
             assert!(super::query_may_write(sql), "expected write shape: {sql}");
         }
         assert!(!super::query_may_write(";;;"));
+    }
+
+    #[test]
+    fn write_touched_tables_only_names_certain_single_table_dml() {
+        for (sql, table) in [
+            ("UPDATE orders SET note = 'x' WHERE id = 1", "orders"),
+            ("update `orders` set note = 'x'", "orders"),
+            ("INSERT INTO orders (id) VALUES (1)", "orders"),
+            ("INSERT IGNORE INTO orders SET id = 1", "orders"),
+            ("REPLACE INTO orders VALUES (1)", "orders"),
+            ("REPLACE IGNORE INTO orders VALUES (1)", "orders"),
+            ("DELETE FROM orders WHERE id = 1", "orders"),
+            (
+                "DELETE FROM orders USE INDEX (primary) WHERE id = 1",
+                "orders",
+            ),
+            ("/* note */ UPDATE orders SET note = 'x'", "orders"),
+            ("# trailing comment\nUPDATE orders SET note = 'x'", "orders"),
+            ("UPDATE orders SET note = 'x';", "orders"),
+            ("UPDATE IGNORE orders SET note = 'x'", "orders"),
+            ("UPDATE LOW_PRIORITY orders SET note = 'x'", "orders"),
+            ("UPDATE LOW_PRIORITY IGNORE orders SET note = 'x'", "orders"),
+            ("INSERT LOW_PRIORITY INTO orders VALUES (1)", "orders"),
+            ("INSERT HIGH_PRIORITY INTO orders VALUES (1)", "orders"),
+            ("INSERT DELAYED INTO orders VALUES (1)", "orders"),
+            ("REPLACE LOW_PRIORITY INTO orders VALUES (1)", "orders"),
+            ("REPLACE DELAYED INTO orders VALUES (1)", "orders"),
+            ("DELETE LOW_PRIORITY FROM orders", "orders"),
+            ("DELETE QUICK FROM orders", "orders"),
+            ("DELETE IGNORE FROM orders", "orders"),
+            ("DELETE QUICK IGNORE FROM orders", "orders"),
+        ] {
+            assert_eq!(
+                super::write_touched_tables(sql).as_deref(),
+                Some([table.to_owned()].as_slice()),
+                "expected only {table}: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_touched_tables_falls_back_for_uncertain_statements() {
+        // Each of these must leave the whole-database invalidation path in
+        // place: a wrong single-table guess would retain a stale grid.
+        for sql in [
+            "ALTER TABLE orders ADD COLUMN c INT",
+            "CREATE TABLE orders (id INT)",
+            "DROP TABLE orders",
+            "TRUNCATE TABLE orders",
+            "ANALYZE TABLE orders",
+            "WITH c AS (SELECT 1) UPDATE orders SET note = 'x'",
+            "UPDATE orders JOIN customers SET orders.note = 'x'",
+            "UPDATE orders, customers SET orders.note = 'x'",
+            "UPDATE db.orders SET note = 'x'",
+            "UPDATE `db`.`orders` SET note = 'x'",
+            "UPDATE (SELECT 1) AS t SET note = 'x'",
+            "DELETE t1 FROM orders t1 JOIN customers t2",
+            "DELETE FROM orders, customers",
+            "INSERT INTO orders VALUES (1); UPDATE customers SET note = 'x'",
+            "/*!80000 UPDATE orders SET note = 'x' */",
+            ";;;",
+            "garbage",
+        ] {
+            assert_eq!(
+                super::write_touched_tables(sql),
+                None,
+                "expected conservative fallback: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_is_ddl_marks_only_schema_definition_verbs() {
+        for sql in [
+            "CREATE TABLE t (id INT)",
+            "alter table orders add column c int",
+            "DROP TABLE IF EXISTS orders",
+            "TRUNCATE TABLE orders",
+            "RENAME TABLE orders TO orders_v2",
+            "/* note */ ALTER TABLE `orders` ADD COLUMN c INT;",
+        ] {
+            assert!(super::query_is_ddl(sql), "expected DDL: {sql}");
+            assert!(
+                super::query_may_write(sql),
+                "DDL must also be a write: {sql}"
+            );
+        }
+        for sql in [
+            "SELECT * FROM orders",
+            "UPDATE orders SET note = 'x'",
+            "INSERT INTO orders VALUES (1)",
+            "DELETE FROM orders",
+            "COMMIT",
+            "ROLLBACK",
+            "START TRANSACTION",
+            "ANALYZE TABLE orders",
+            "SET @x = 1",
+            ";;;",
+            "ALTER TABLE orders ADD COLUMN c INT; DROP TABLE orders",
+        ] {
+            assert!(!super::query_is_ddl(sql), "expected non-DDL: {sql}");
+        }
+    }
+
+    #[test]
+    fn ddl_touched_tables_names_only_certain_single_table_ddl() {
+        for (sql, table) in [
+            ("CREATE TABLE orders (id INT)", "orders"),
+            ("create table if not exists `orders` (id INT)", "orders"),
+            ("ALTER TABLE orders ADD COLUMN c INT", "orders"),
+            ("alter table `orders` drop column c;", "orders"),
+            ("DROP TABLE orders", "orders"),
+            ("DROP TABLE IF EXISTS orders", "orders"),
+            ("TRUNCATE TABLE orders", "orders"),
+            ("/* note */ ALTER TABLE orders ADD COLUMN c INT", "orders"),
+        ] {
+            assert_eq!(
+                super::ddl_touched_tables(sql).as_deref(),
+                Some([table.to_owned()].as_slice()),
+                "expected only {table}: {sql}"
+            );
+        }
+        for sql in [
+            "CREATE VIEW v AS SELECT 1",
+            "CREATE INDEX idx ON orders (id)",
+            "DROP INDEX idx ON orders",
+            "ALTER TABLE db.orders ADD COLUMN c INT",
+            "DROP TABLE t1, t2",
+            "RENAME TABLE orders TO orders_v2",
+            "/*!80000 ALTER TABLE orders ADD COLUMN c INT */",
+            "ALTER TABLE orders ADD COLUMN c INT; DROP TABLE orders",
+            "COMMIT",
+            ";;;",
+        ] {
+            assert_eq!(
+                super::ddl_touched_tables(sql),
+                None,
+                "expected conservative fallback: {sql}"
+            );
+        }
     }
 
     #[test]
@@ -4565,6 +7202,39 @@ mod tests {
             TableCellValue::Text { truncated, .. } => assert!(truncated),
             other => panic!("expected text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn explain_result_cells_use_the_wider_bounded_preview() {
+        assert_eq!(
+            super::query_result_preview_limit("EXPLAIN FORMAT=JSON SELECT 1"),
+            super::MAX_EXPLAIN_PREVIEW_CHARACTERS
+        );
+        assert_eq!(
+            super::query_result_preview_limit("EXPLAIN ANALYZE FORMAT=JSON SELECT 1"),
+            super::MAX_EXPLAIN_PREVIEW_CHARACTERS
+        );
+        for sql in ["SELECT 1", "UPDATE t SET a = 1", ";;;", "garbage"] {
+            assert_eq!(
+                super::query_result_preview_limit(sql),
+                super::MAX_PREVIEW_CHARACTERS,
+                "{sql}"
+            );
+        }
+
+        let limit = super::MAX_EXPLAIN_PREVIEW_CHARACTERS;
+        let (value, truncated) =
+            super::bounded_text_preview_with_limit("x".repeat(limit as usize), limit);
+        assert!(!truncated);
+        assert_eq!(value.len(), limit as usize);
+        let (_, truncated) =
+            super::bounded_text_preview_with_limit("x".repeat(limit as usize + 1), limit);
+        assert!(truncated);
+        let (_, truncated) = super::bounded_text_preview_with_limit(
+            "x".repeat(limit as usize + 1),
+            super::MAX_PREVIEW_CHARACTERS,
+        );
+        assert!(truncated);
     }
 
     #[test]
@@ -4974,15 +7644,128 @@ mod tests {
         };
 
         assert_eq!(
-            render_page_sql(
-                "tenant`archive",
-                "order`items",
-                &columns,
-                &request
-            )
-            .unwrap(),
-            "SELECT `id`, `display?``name` FROM `tenant``archive`.`order``items` WHERE LOCATE('O''Reilly\\\\path\\n', `display?``name`) > 0 AND `id` > '7' ORDER BY `order``items`.`display?``name` ASC LIMIT 25 OFFSET 50"
+            render_page_sql("tenant`archive", "order`items", &columns, &request).unwrap(),
+            "SELECT `id`, `display?``name` FROM `tenant``archive`.`order``items` WHERE LOCATE('O''Reilly\\\\path\n', `display?``name`) > 0 AND `id` > '7' ORDER BY `order``items`.`display?``name` ASC LIMIT 25 OFFSET 50"
         );
+    }
+
+    fn multi_sort_columns() -> Vec<ColumnDescription> {
+        vec![
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "bigint".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: true,
+            },
+            ColumnDescription {
+                name: "tenant_id".to_owned(),
+                data_type: "bigint".to_owned(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "event`time".to_owned(),
+                data_type: "datetime(6)".to_owned(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn multi_sort_order_by_is_qualified_ordered_and_byte_exact() {
+        let columns = multi_sort_columns();
+        let mut request = request(25);
+        request.sort = Some(TableSort {
+            column: "tenant_id".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        let extras = [
+            TableSort {
+                column: "event`time".to_owned(),
+                direction: SortDirection::Descending,
+            },
+            TableSort {
+                column: "id".to_owned(),
+                direction: SortDirection::Ascending,
+            },
+        ];
+        let plan = super::build_page_query_with_sorts(
+            "tenant",
+            "events",
+            &columns,
+            &request,
+            "`id`, `tenant_id`, `event``time`",
+            &extras,
+        )
+        .expect("multi-sort query should build");
+        assert_eq!(
+            plan.sql,
+            "SELECT `id`, `tenant_id`, `event``time` FROM `tenant`.`events` \
+             ORDER BY `events`.`tenant_id` ASC, `events`.`event``time` DESC, `events`.`id` ASC \
+             LIMIT ? OFFSET ?"
+        );
+        assert_eq!(
+            plan.effective_sort,
+            Some(TableSort {
+                column: "tenant_id".to_owned(),
+                direction: SortDirection::Ascending,
+            }),
+            "applied-sort reporting keeps the primary key"
+        );
+    }
+
+    #[test]
+    fn single_sort_fallback_is_byte_identical() {
+        let columns = multi_sort_columns();
+        let mut request = request(25);
+        request.sort = Some(TableSort {
+            column: "event`time".to_owned(),
+            direction: SortDirection::Descending,
+        });
+        let projections = "`id`, `tenant_id`, `event``time`";
+        let single = super::build_page_query("tenant", "events", &columns, &request, projections)
+            .expect("single sort builds");
+        let via_multi = super::build_page_query_with_sorts(
+            "tenant",
+            "events",
+            &columns,
+            &request,
+            projections,
+            &[],
+        )
+        .expect("empty extras build");
+        assert_eq!(
+            single.sql, via_multi.sql,
+            "empty extras must be byte-identical"
+        );
+        assert_eq!(single.effective_sort, via_multi.effective_sort);
+        assert_eq!(single.filter_values, via_multi.filter_values);
+    }
+
+    #[test]
+    fn multi_sort_rejects_unknown_column_before_sql() {
+        let columns = multi_sort_columns();
+        let mut request = request(25);
+        request.sort = Some(TableSort {
+            column: "tenant_id".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        let extras = [TableSort {
+            column: "does_not_exist".to_owned(),
+            direction: SortDirection::Descending,
+        }];
+        let error = super::build_page_query_with_sorts(
+            "tenant", "events", &columns, &request, "`id`", &extras,
+        )
+        .expect_err("unknown secondary column must be rejected");
+        assert!(matches!(
+            error,
+            ConnectorError::InvalidIdentifier { kind: "column" }
+        ));
     }
 
     #[test]
@@ -5449,6 +8232,214 @@ mod tests {
         assert_eq!(error, ConnectorError::ReadOnly);
     }
 
+    #[tokio::test]
+    async fn read_only_explorer_rejects_guarded_cell_update_before_database_work() {
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .connect_lazy("mysql://invalid:invalid@127.0.0.1:1/unused")
+            .expect("lazy pool should parse without connecting");
+        let explorer = MySqlExplorer::from_pool_with_access_mode(pool, AccessMode::ReadOnly);
+        let error = explorer
+            .update_cell_guarded_with_columns(
+                "tenant",
+                "people",
+                &columns(),
+                &["id".to_owned()],
+                &CellUpdateRequest {
+                    target_column: "display`name".to_owned(),
+                    primary_key_values: vec![primary_key("id", "7")],
+                    new_value: Some("mine".to_owned()),
+                },
+                Some("loaded"),
+                false,
+            )
+            .await
+            .expect_err("read-only policy must reject the guarded write too");
+        assert_eq!(error, ConnectorError::ReadOnly);
+    }
+
+    #[test]
+    fn guarded_binary_read_uses_hex_and_raw_octet_length() {
+        let columns = vec![
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "int".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "blob_data".to_owned(),
+                data_type: "blob".to_owned(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ];
+        let request = CellReadRequest {
+            target_column: "blob_data".to_owned(),
+            primary_key_values: vec![primary_key("id", "7")],
+        };
+        let sql = build_cell_read_for_update_query(
+            "tenant",
+            "kitchen",
+            &columns,
+            &["id".to_owned()],
+            &request,
+        )
+        .expect("binary guard read query")
+        .sql;
+        assert_eq!(
+            sql,
+            "SELECT IF(COALESCE(OCTET_LENGTH(`blob_data`), 0) > 16777216, NULL, HEX(`blob_data`)), COALESCE(OCTET_LENGTH(`blob_data`), 0) FROM `tenant`.`kitchen` WHERE `id` = ? LIMIT 1 FOR UPDATE"
+        );
+        assert!(!sql.contains("CAST("));
+    }
+
+    #[test]
+    fn binary_guard_compares_decoded_hex_bytes_exactly() {
+        let bytes = vec![0xde, 0xad, 0xbe, 0xef];
+        assert_eq!(decode_hex_cell(Some("0xdeadbeef")), Some(bytes.clone()));
+        assert_eq!(decode_hex_cell(Some("DEADBEEF")), Some(bytes.clone()));
+        assert_eq!(hex_cell_literal(&bytes), "0xdeadbeef");
+        assert_eq!(decode_hex_cell(None), None);
+        assert_eq!(decode_hex_cell(Some("0xabc")), None);
+        assert_eq!(decode_hex_cell(Some("0xzz")), None);
+        assert_eq!(
+            decode_hex_cell(Some("0xdeadbeef")),
+            decode_hex_cell(Some("DEADBEEF"))
+        );
+        assert_ne!(
+            decode_hex_cell(Some("0xdeadbeef")),
+            decode_hex_cell(Some("0xdeadbe00"))
+        );
+        assert!(guarded_value_unchanged(
+            true,
+            Some("DEADBEEF"),
+            Some("0xdeadbeef")
+        ));
+        assert!(!guarded_value_unchanged(
+            true,
+            Some("CAFEBABE"),
+            Some("0xdeadbeef")
+        ));
+        assert!(!guarded_value_unchanged(
+            true,
+            Some("CAFEBABE"),
+            Some("not-hex")
+        ));
+        assert!(guarded_value_unchanged(true, None, None));
+        assert_eq!(
+            guarded_conflict_server(true, Some("CAFEBABE")),
+            Some("0xcafebabe".to_owned())
+        );
+        assert_eq!(
+            guarded_conflict_server(false, Some("plain")),
+            Some("plain".to_owned())
+        );
+    }
+
+    #[test]
+    fn guarded_read_locks_the_reread_row_in_one_statement() {
+        let request = CellReadRequest {
+            target_column: "display`name".to_owned(),
+            primary_key_values: vec![primary_key("id", "7")],
+        };
+        let locked = build_cell_read_for_update_query(
+            "tenant",
+            "people",
+            &columns(),
+            &["id".to_owned()],
+            &request,
+        )
+        .expect("guarded read query");
+        let plain =
+            build_cell_read_query("tenant", "people", &columns(), &["id".to_owned()], &request)
+                .expect("plain read query");
+        assert_eq!(locked.sql, format!("{} FOR UPDATE", plain.sql));
+        assert!(locked.sql.ends_with("WHERE `id` = ? LIMIT 1 FOR UPDATE"));
+    }
+
+    fn lazy_explorer() -> MySqlExplorer {
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .connect_lazy("mysql://invalid:invalid@127.0.0.1:1/unused")
+            .expect("lazy pool should parse without connecting");
+        MySqlExplorer::from_pool(pool)
+    }
+
+    #[tokio::test]
+    async fn mysql_query_connection_id_stores_only_kill_query_range_ids() {
+        let explorer = lazy_explorer();
+        assert_eq!(explorer.last_query_connection_id(), None);
+
+        explorer.remember_query_connection_id(1);
+        assert_eq!(explorer.last_query_connection_id(), Some(1));
+        explorer.remember_query_connection_id(u64::from(u32::MAX));
+        assert_eq!(
+            explorer.last_query_connection_id(),
+            Some(u64::from(u32::MAX))
+        );
+
+        // Zero and values above the unsigned 32-bit range are never stored;
+        // the previous good id is left intact.
+        for invalid in [0_u64, u64::from(u32::MAX) + 1, u64::MAX] {
+            explorer.remember_query_connection_id(invalid);
+            assert_eq!(
+                explorer.last_query_connection_id(),
+                Some(u64::from(u32::MAX)),
+                "id {invalid} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mysql_query_connection_id_is_shared_across_explorer_clones() {
+        let explorer = lazy_explorer();
+        let clone = explorer.clone();
+        explorer.remember_query_connection_id(4242);
+        assert_eq!(clone.last_query_connection_id(), Some(4242));
+        clone.remember_query_connection_id(4343);
+        assert_eq!(explorer.last_query_connection_id(), Some(4343));
+    }
+
+    #[tokio::test]
+    async fn remembering_connection_id_does_not_check_out_a_pool_connection() {
+        let explorer = lazy_explorer();
+        assert_eq!(explorer.open_connection_count(), 0);
+        explorer.remember_query_connection_id(7);
+        // The capture stores a scalar only; it never acquires or holds a pool
+        // connection. The live capture path reuses the connection already
+        // acquired by `execute_query_inner`, so neither path leaks the pool.
+        assert_eq!(explorer.open_connection_count(), 0);
+        assert_eq!(explorer.last_query_connection_id(), Some(7));
+    }
+
+    /// Documents the guarantee and limitation of the capture approach.
+    ///
+    /// Guarantee: after an ad-hoc query runs, the stored id is the server
+    /// connection id of the exact pooled connection that executed it, so a
+    /// single in-flight query can be cancelled with KILL QUERY.
+    /// Limitation: the id is a last-writer-wins snapshot per profile. It is
+    /// only populated once a query has run, concurrent queries can overwrite
+    /// it, and after completion the pool may reuse the id for other work. It
+    /// is deliberately not returned in any exported query record (Swift ABI).
+    #[tokio::test]
+    async fn mysql_query_connection_id_capture_guarantee_and_limitation() {
+        let explorer = lazy_explorer();
+        assert_eq!(
+            explorer.last_query_connection_id(),
+            None,
+            "no id exists before the first ad-hoc query"
+        );
+        explorer.remember_query_connection_id(101);
+        assert_eq!(explorer.last_query_connection_id(), Some(101));
+        explorer.remember_query_connection_id(202);
+        assert_eq!(
+            explorer.last_query_connection_id(),
+            Some(202),
+            "the most recent query's connection wins"
+        );
+    }
+
     #[test]
     fn preview_alias_cannot_change_numeric_sort_semantics() {
         let mut request = request(25);
@@ -5657,6 +8648,88 @@ mod tests {
         assert!(!plan.sql.contains("ORDER BY"));
         assert!(!plan.sql.contains("WHERE"));
         assert!(plan.cursor_column_indexes.is_empty());
+    }
+
+    #[test]
+    fn export_query_falls_back_to_offset_paging_for_a_binary_primary_key() {
+        // A hex-encoded byte cursor cannot be bound back against a binary key:
+        // MySQL compares the text's bytes ("00abff") against the column's raw
+        // bytes and picks the wrong lower bound, so a binary-keyed export would
+        // skip or duplicate rows. Offset paging keeps every row instead.
+        let binary_key = ColumnDescription {
+            name: "token".to_owned(),
+            data_type: "varbinary(16)".to_owned(),
+            nullable: false,
+            column_key: "PRI".to_owned(),
+            is_auto_increment: false,
+        };
+        let request = export_request(Some(vec![PrimaryKeyValue {
+            column: "token".to_owned(),
+            value: "00abff".to_owned(),
+        }]));
+        let plan = build_export_query(
+            "shop",
+            "sessions",
+            std::slice::from_ref(&binary_key),
+            &["token".to_owned()],
+            &request,
+        )
+        .expect("binary-key export builds");
+
+        assert!(!plan.uses_keyset_paging);
+        assert!(plan.cursor_values.is_empty());
+        assert!(plan.cursor_column_indexes.is_empty());
+        assert_eq!(
+            plan.sql,
+            "SELECT `token` FROM `shop`.`sessions` LIMIT ? OFFSET ?"
+        );
+
+        // A composite key falls back too if any one of its columns is binary.
+        let composite = vec![
+            ColumnDescription {
+                name: "tenant".to_owned(),
+                data_type: "varchar(64)".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "token".to_owned(),
+                data_type: "blob".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: false,
+            },
+        ];
+        let composite_request = export_request(None);
+        let plan = build_export_query(
+            "shop",
+            "sessions",
+            &composite,
+            &["tenant".to_owned(), "token".to_owned()],
+            &composite_request,
+        )
+        .expect("composite binary-key export builds");
+        assert!(!plan.uses_keyset_paging);
+        assert!(plan.cursor_column_indexes.is_empty());
+        assert_eq!(
+            plan.sql,
+            "SELECT `tenant`, `token` FROM `shop`.`sessions` LIMIT ? OFFSET ?"
+        );
+
+        // Text and integer keys still take the keyset path unchanged.
+        let columns = export_columns();
+        let integer_request = export_request(None);
+        let plan = build_export_query(
+            "shop",
+            "orders",
+            &columns,
+            &["id".to_owned()],
+            &integer_request,
+        )
+        .expect("integer-key export builds");
+        assert!(plan.uses_keyset_paging);
+        assert_eq!(plan.cursor_column_indexes, vec![(0, "id".to_owned())]);
     }
 
     #[test]
@@ -6634,11 +9707,11 @@ mod tests {
     }
 
     #[test]
-    fn table_page_query_timeout_is_sixty_seconds_for_sorted_and_unsorted_queries() {
-        let configured = Duration::from_secs(60);
+    fn table_page_query_timeout_extends_only_for_explicit_sort() {
+        let configured = Duration::from_secs(15);
         assert_eq!(
             super::table_page_query_timeout(&request(25), configured),
-            Duration::from_secs(60)
+            Duration::from_secs(15)
         );
 
         let mut explicit = request(25);
@@ -6655,20 +9728,21 @@ mod tests {
         defaulted.default_sort = explicit.sort;
         assert_eq!(
             super::table_page_query_timeout(&defaulted, configured),
-            Duration::from_secs(60)
+            Duration::from_secs(15)
         );
 
         assert_eq!(COUNT_QUERY_TIMEOUT, Duration::from_secs(5));
     }
 
     #[test]
-    fn default_connect_and_query_timeout_constants_preserve_previous_hardcoded_values() {
+    fn default_timeout_constants_match_the_documented_budgets() {
         assert_eq!(super::DEFAULT_CONNECT_TIMEOUT_SECS, 10);
-        assert_eq!(super::DEFAULT_QUERY_TIMEOUT_SECS, 60);
+        assert_eq!(super::DEFAULT_QUERY_TIMEOUT_SECS, 15);
+        assert_eq!(super::EXPLICIT_SORT_QUERY_TIMEOUT, Duration::from_secs(60));
     }
 
     #[test]
-    fn table_page_query_timeout_uses_the_configured_duration_for_sorted_and_unsorted() {
+    fn table_page_query_timeout_preserves_configured_budgets_and_floors_explicit_sorts() {
         let custom = Duration::from_secs(17);
         assert_eq!(
             super::table_page_query_timeout(&request(25), custom),
@@ -6680,7 +9754,186 @@ mod tests {
             column: "id".to_owned(),
             direction: SortDirection::Ascending,
         });
-        assert_eq!(super::table_page_query_timeout(&sorted, custom), custom);
+        assert_eq!(
+            super::table_page_query_timeout(&sorted, custom),
+            Duration::from_secs(60)
+        );
+
+        let raised = Duration::from_secs(90);
+        assert_eq!(super::table_page_query_timeout(&sorted, raised), raised);
+    }
+
+    #[test]
+    fn effective_query_timeout_widens_only_substring_search_filters() {
+        assert_eq!(super::CONTAINS_QUERY_TIMEOUT_MULTIPLIER, 3);
+        let base = Duration::from_secs(7);
+        let widened = Duration::from_secs(21);
+
+        assert_eq!(super::effective_query_timeout(&[], base), base);
+        assert_eq!(
+            super::effective_query_timeout(
+                &[TableFilter {
+                    column: "payload".into(),
+                    operator: FilterOperator::Equal,
+                    value: Some("x".into()),
+                    second_value: None,
+                }],
+                base
+            ),
+            base,
+            "an ordinary filter keeps the configured budget"
+        );
+        for operator in [
+            FilterOperator::Contains,
+            FilterOperator::DoesNotContain,
+            FilterOperator::StartsWith,
+            FilterOperator::DoesNotStartWith,
+            FilterOperator::EndsWith,
+            FilterOperator::DoesNotEndWith,
+        ] {
+            let filters = [TableFilter {
+                column: "payload".into(),
+                operator,
+                value: Some("x".into()),
+                second_value: None,
+            }];
+            assert_eq!(
+                super::effective_query_timeout(&filters, base),
+                widened,
+                "{operator:?} gets three times the budget"
+            );
+
+            let mut request = request(25);
+            request.filters = filters.to_vec();
+            assert_eq!(super::table_page_query_timeout(&request, base), widened);
+        }
+    }
+
+    #[test]
+    fn count_timeout_keeps_the_five_second_base_for_ordinary_filters() {
+        assert_eq!(COUNT_QUERY_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(
+            CountTimeout::for_filters(&[]),
+            CountTimeout(COUNT_QUERY_TIMEOUT)
+        );
+        for operator in [
+            FilterOperator::Equal,
+            FilterOperator::NotEqual,
+            FilterOperator::In,
+            FilterOperator::NotIn,
+            FilterOperator::GreaterThan,
+            FilterOperator::GreaterOrEqual,
+            FilterOperator::LessThan,
+            FilterOperator::LessOrEqual,
+            FilterOperator::Between,
+            FilterOperator::NotBetween,
+            FilterOperator::IsEmpty,
+            FilterOperator::IsNotEmpty,
+            FilterOperator::IsTrue,
+            FilterOperator::IsFalse,
+            FilterOperator::MatchesRegex,
+            FilterOperator::DoesNotMatchRegex,
+            FilterOperator::JsonContains,
+            FilterOperator::JsonDoesNotContain,
+            FilterOperator::HasJsonPath,
+            FilterOperator::DoesNotHaveJsonPath,
+            FilterOperator::IsNull,
+            FilterOperator::IsNotNull,
+        ] {
+            let filters = [TableFilter {
+                column: "payload".into(),
+                operator,
+                value: Some("x".into()),
+                second_value: None,
+            }];
+            assert_eq!(
+                CountTimeout::for_filters(&filters),
+                CountTimeout(Duration::from_secs(5)),
+                "{operator:?} must keep the base count budget"
+            );
+        }
+    }
+
+    #[test]
+    fn count_timeout_triples_for_every_substring_filter_operator() {
+        let widened = CountTimeout(Duration::from_secs(15));
+        assert_eq!(
+            widened,
+            CountTimeout(COUNT_QUERY_TIMEOUT * CONTAINS_QUERY_TIMEOUT_MULTIPLIER)
+        );
+        for operator in [
+            FilterOperator::Contains,
+            FilterOperator::DoesNotContain,
+            FilterOperator::StartsWith,
+            FilterOperator::DoesNotStartWith,
+            FilterOperator::EndsWith,
+            FilterOperator::DoesNotEndWith,
+        ] {
+            let filters = [TableFilter {
+                column: "payload".into(),
+                operator,
+                value: Some("x".into()),
+                second_value: None,
+            }];
+            assert_eq!(
+                CountTimeout::for_filters(&filters),
+                widened,
+                "{operator:?} must widen the count budget to 15s"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn all_three_count_waits_enforce_the_derived_budget() {
+        // Every wait on the count path goes through `CountTimeout::wait`, so
+        // the same filter-derived budget bounds the estimate EXPLAIN, the
+        // connection acquire, and the exact COUNT fetch.
+        let short = CountTimeout(Duration::from_millis(1));
+        for operation in ["estimate rows", "acquire connection", "count rows"] {
+            assert_eq!(
+                short.wait(operation, std::future::pending::<()>()).await,
+                Err(ConnectorError::OperationTimedOut { operation }),
+                "the {operation} wait must enforce its count budget"
+            );
+        }
+        assert_eq!(
+            short.wait("count rows", std::future::ready(7)).await,
+            Ok(7),
+            "a completed wait must pass its value through"
+        );
+    }
+
+    #[test]
+    fn json_column_substring_predicates_bind_the_typed_value_exactly() {
+        let columns = vec![typed_column("payload", "json")];
+        let typed = "  key: \"value\"  ";
+        for (operator, expected_clause, expected_values) in [
+            (
+                FilterOperator::Contains,
+                " WHERE LOCATE(?, `payload`) > 0",
+                vec![typed],
+            ),
+            (
+                FilterOperator::StartsWith,
+                " WHERE LEFT(`payload`, CHAR_LENGTH(?)) = ?",
+                vec![typed, typed],
+            ),
+            (
+                FilterOperator::EndsWith,
+                " WHERE RIGHT(`payload`, CHAR_LENGTH(?)) = ?",
+                vec![typed, typed],
+            ),
+        ] {
+            let filters = [TableFilter {
+                column: "payload".into(),
+                operator,
+                value: Some(typed.into()),
+                second_value: None,
+            }];
+            let (clause, values) = super::build_filter_clause(&columns, &filters).unwrap();
+            assert_eq!(clause, expected_clause);
+            assert_eq!(values, expected_values, "{operator:?} binds typed bytes");
+        }
     }
 
     #[test]
@@ -6768,6 +10021,106 @@ mod tests {
             ConnectorError::DatabaseOperation {
                 operation: "fetch table page"
             }
+        );
+    }
+
+    #[test]
+    fn pool_timed_out_saturation_is_a_timeout_not_a_dead_connection() {
+        let saturated = PoolStateAtFailure { size: 4, idle: 0 };
+        assert_eq!(
+            map_sqlx_error_with_pool_state(
+                &sqlx::Error::PoolTimedOut,
+                "acquire connection",
+                Some(saturated)
+            ),
+            ConnectorError::OperationTimedOut {
+                operation: "acquire connection"
+            }
+        );
+        // Below the cap, or with an idle connection available, the connect is
+        // hanging on a dead network path: keep today's connection failure.
+        for state in [
+            PoolStateAtFailure { size: 3, idle: 0 },
+            PoolStateAtFailure { size: 4, idle: 1 },
+        ] {
+            assert_eq!(
+                map_sqlx_error_with_pool_state(
+                    &sqlx::Error::PoolTimedOut,
+                    "acquire connection",
+                    Some(state)
+                ),
+                ConnectorError::ConnectionFailed {
+                    operation: "acquire connection"
+                },
+                "state {state:?}"
+            );
+        }
+        assert_eq!(
+            map_sqlx_error_with_pool_state(&sqlx::Error::PoolTimedOut, "acquire connection", None),
+            ConnectorError::ConnectionFailed {
+                operation: "acquire connection"
+            }
+        );
+        for error in [
+            sqlx::Error::PoolClosed,
+            sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connection reset",
+            )),
+        ] {
+            assert_eq!(
+                map_sqlx_error_with_pool_state(&error, "acquire connection", Some(saturated)),
+                ConnectorError::ConnectionFailed {
+                    operation: "acquire connection"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn liveness_ping_is_skipped_for_back_to_back_connections() {
+        assert!(!should_liveness_ping(Duration::from_secs(29)));
+        assert!(should_liveness_ping(LIVENESS_PING_IDLE_THRESHOLD));
+        assert!(should_liveness_ping(Duration::from_secs(31)));
+        assert!(ping_succeeded(&Ok(Ok(()))));
+        assert!(!ping_succeeded::<()>(&Ok(Err(sqlx::Error::PoolClosed))));
+    }
+
+    #[tokio::test]
+    async fn liveness_probe_only_pings_stale_idle_connections() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ping = || {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        };
+        assert!(
+            liveness_probe(
+                Duration::from_millis(1),
+                LIVENESS_PING_IDLE_THRESHOLD,
+                &ping
+            )
+            .await
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "hot path must not ping");
+        assert!(
+            liveness_probe(
+                LIVENESS_PING_IDLE_THRESHOLD,
+                LIVENESS_PING_IDLE_THRESHOLD,
+                &ping
+            )
+            .await
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !liveness_probe(
+                LIVENESS_PING_IDLE_THRESHOLD,
+                LIVENESS_PING_IDLE_THRESHOLD,
+                || async { false }
+            )
+            .await
         );
     }
 
@@ -7172,6 +10525,80 @@ mod tests {
     }
 
     #[test]
+    fn read_only_profiles_reject_writes_under_explain() {
+        for sql in [
+            "EXPLAIN UPDATE t SET a = 1",
+            "EXPLAIN ANALYZE UPDATE t SET a = 1",
+            "EXPLAIN ANALYZE DELETE FROM t",
+            "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+            "explain analyze replace into t values (1)",
+            "EXPLAIN DROP TABLE t",
+        ] {
+            assert_eq!(
+                validate_query_statement(sql, AccessMode::ReadOnly),
+                Err(ConnectorError::InvalidQuery),
+                "expected read-only reject: {sql}"
+            );
+            assert!(
+                validate_query_statement(sql, AccessMode::ReadWrite).is_ok(),
+                "a read-write profile may run: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_profiles_reject_describe_and_desc_analyze_writes() {
+        // DESCRIBE/DESC are exact EXPLAIN synonyms and ANALYZE executes its
+        // target, so these bypass shapes are writes despite a read first word.
+        for sql in [
+            "DESCRIBE ANALYZE UPDATE t SET a = 1",
+            "DESC ANALYZE DELETE FROM t",
+            "describe analyze update t set a = 1",
+            "desc analyze delete from t",
+            "EXPLAIN ANALYZE WITH cte AS (SELECT 1) UPDATE t SET a = 1",
+            "DESCRIBE ANALYZE WITH cte AS (SELECT 1) DELETE FROM t",
+            "EXPLAIN ANALYZE FORMAT=JSON UPDATE t SET a = 1",
+        ] {
+            assert_eq!(
+                validate_query_statement(sql, AccessMode::ReadOnly),
+                Err(ConnectorError::InvalidQuery),
+                "expected read-only reject: {sql}"
+            );
+            assert!(
+                super::query_may_write(sql),
+                "expected possible write: {sql}"
+            );
+            assert!(
+                validate_query_statement(sql, AccessMode::ReadWrite).is_ok(),
+                "a read-write profile may run: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_profiles_keep_explain_reads_legal() {
+        for sql in [
+            "EXPLAIN SELECT * FROM t",
+            "EXPLAIN ANALYZE SELECT * FROM t",
+            "EXPLAIN FORMAT=JSON SELECT * FROM t",
+            "EXPLAIN ANALYZE SELECT * FROM t WHERE note = 'update'",
+            "EXPLAIN SELECT `update`, `set` FROM t",
+            "DESCRIBE ANALYZE SELECT * FROM t",
+            "DESC ANALYZE SELECT * FROM t",
+            "DESCRIBE SELECT * FROM t",
+            "DESC SELECT * FROM t",
+            "EXPLAIN ANALYZE WITH cte AS (SELECT 1) SELECT * FROM cte",
+            "DESCRIBE ANALYZE FORMAT=JSON SELECT * FROM t",
+        ] {
+            assert!(
+                validate_query_statement(sql, AccessMode::ReadOnly).is_ok(),
+                "expected read-only accept: {sql}"
+            );
+            assert!(!super::query_may_write(sql), "expected read shape: {sql}");
+        }
+    }
+
+    #[test]
     fn read_only_profiles_keep_ordinary_with_reads_legal() {
         for sql in [
             "WITH c AS (SELECT 1) SELECT * FROM c",
@@ -7185,6 +10612,330 @@ mod tests {
                 "expected read-only accept: {sql}"
             );
         }
+    }
+
+    #[test]
+    fn query_is_read_only_matches_the_read_only_policy_regardless_of_access_mode() {
+        for sql in [
+            "SELECT 1",
+            "SELECT * FROM customers WHERE id = 42",
+            "TABLE customers",
+            "WITH c AS (SELECT 1) SELECT * FROM c",
+            "WITH RECURSIVE c AS (SELECT 1 UNION ALL SELECT 1 FROM c) SELECT * FROM c",
+            "SHOW TABLES",
+            "DESCRIBE customers",
+            "EXPLAIN SELECT * FROM customers",
+            "EXPLAIN ANALYZE SELECT * FROM customers",
+            "EXPLAIN FORMAT=JSON SELECT * FROM customers",
+            "EXPLAIN ANALYZE WITH c AS (SELECT 1) SELECT * FROM c",
+        ] {
+            let expected = validate_query_statement(sql, AccessMode::ReadOnly).is_ok();
+            assert_eq!(
+                super::query_is_read_only(sql),
+                expected,
+                "classification must match the read-only policy: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn table_statement_is_a_read_for_the_explain_analyze_gate() {
+        assert!(super::query_is_read_only("TABLE customers"));
+        assert!(super::query_is_read_only("table customers"));
+        assert!(!super::query_may_write("TABLE customers"));
+        assert!(validate_query_statement("TABLE customers", AccessMode::ReadOnly).is_ok());
+    }
+
+    #[test]
+    fn query_is_read_only_rejects_writes_and_unparseable_statements() {
+        for sql in [
+            "UPDATE customers SET name = 'x'",
+            "DELETE FROM customers WHERE id = 1",
+            "INSERT INTO t VALUES (1)",
+            "WITH c AS (SELECT 1) UPDATE t SET x = 1",
+            "EXPLAIN ANALYZE UPDATE t SET x = 1",
+            "EXPLAIN ANALYZE DELETE FROM t",
+            "SELECT 1; SELECT 2",
+            "",
+            "   ",
+        ] {
+            assert!(
+                !super::query_is_read_only(sql),
+                "DML/multi-statement/empty text is not a read-only statement: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_explain_plan_builds_a_bounded_typed_tree() {
+        let json = r#"{
+            "query_block": {
+                "select_id": 1,
+                "cost_info": { "query_cost": "2.40" },
+                "table": {
+                    "table_name": "customers",
+                    "access_type": "ALL",
+                    "key": null,
+                    "rows_produced_per_join": 137,
+                    "cost_info": { "read_cost": "1.10", "prefix_cost": "2.40" },
+                    "nested_loop": [
+                        { "table": { "table_name": "orders", "access_type": "ref",
+                                     "rows_produced_per_join": 3,
+                                     "cost_info": { "query_cost": "0.50" } } }
+                    ]
+                }
+            }
+        }"#;
+        let plan = super::parse_explain_plan(json, false).expect("valid JSON plan");
+        assert!(!plan.truncated);
+        assert!(plan.node_count >= 3);
+        let root = plan.root.expect("plan has a root");
+        assert_eq!(root.operation, "PLAN");
+        let block = &root.children[0];
+        assert_eq!(block.operation, "QUERY BLOCK");
+        assert_eq!(block.estimated_cost, Some(2.4));
+        let table = &block.children[0];
+        assert_eq!(table.operation, "TABLE");
+        assert!(table.detail.as_deref().unwrap_or("").contains("customers"));
+        assert_eq!(table.estimated_rows, Some(137.0));
+        assert_eq!(table.children.len(), 1);
+        assert!(table.children[0].children[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("orders"));
+    }
+
+    #[test]
+    fn parse_explain_plan_surfaces_filesort_temporary_hash_join_and_filtered() {
+        // Realistic MySQL 8 `EXPLAIN FORMAT=JSON` shape: boolean
+        // `using_filesort` / `using_temporary_table`, string
+        // `using_join_buffer`, and string `filtered` percentages.
+        fn collect(node: &super::ExplainPlanNode, out: &mut String) {
+            if let Some(detail) = &node.detail {
+                out.push_str(detail);
+                out.push('\n');
+            }
+            for child in &node.children {
+                collect(child, out);
+            }
+        }
+        let json = r#"{
+            "query_block": {
+                "select_id": 1,
+                "cost_info": { "query_cost": "1042.10" },
+                "ordering_operation": {
+                    "using_filesort": true,
+                    "using_temporary_table": true,
+                    "nested_loop": [
+                        {
+                            "table": {
+                                "table_name": "orders",
+                                "access_type": "ALL",
+                                "rows": 5000,
+                                "filtered": "12.00",
+                                "cost_info": { "query_cost": "940.00" }
+                            }
+                        },
+                        {
+                            "using_join_buffer": "hash join",
+                            "table": {
+                                "table_name": "line_items",
+                                "access_type": "ALL",
+                                "key": null,
+                                "rows": 8000,
+                                "filtered": "9.50",
+                                "cost_info": { "query_cost": "100.00" }
+                            }
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let plan = super::parse_explain_plan(json, false).expect("valid JSON plan");
+        let mut details = String::new();
+        if let Some(root) = &plan.root {
+            collect(root, &mut details);
+        }
+        for qualifier in [
+            "Using filesort",
+            "Using temporary",
+            "Using join buffer (hash join)",
+            "filtered: 12%",
+        ] {
+            assert!(
+                details.contains(qualifier),
+                "expected {qualifier:?} in parsed details:\n{details}"
+            );
+        }
+        assert!(details.contains("filtered: 9.5%"));
+    }
+
+    #[test]
+    fn parse_explain_plan_surfaces_conditions_and_key_parts() {
+        let json = r#"{
+            "query_block": {
+                "table": {
+                    "table_name": "orders",
+                    "access_type": "range",
+                    "possible_keys": ["idx_customer", "idx_created"],
+                    "key": "idx_customer",
+                    "used_key_parts": ["customer_id", "created_at"],
+                    "using_index": true,
+                    "using_index_condition": true,
+                    "attached_condition": "(`orders`.`customer_id` = 7)",
+                    "index_condition": "(`orders`.`created_at` >= '2026-01-01')"
+                }
+            }
+        }"#;
+        let plan = super::parse_explain_plan(json, false).expect("valid JSON plan");
+        let table = &plan.root.expect("root").children[0].children[0];
+        let detail = table.detail.as_deref().expect("table has detail");
+        let (classification, evidence) = detail.split_once('\n').expect("detail separator");
+        assert!(classification.contains("orders · range · idx_customer"));
+        assert!(!classification.contains("Attached condition"));
+        assert!(evidence.contains("Attached condition"));
+        for qualifier in [
+            "Possible keys: idx_customer, idx_created",
+            "Key parts: customer_id, created_at",
+            "Using index",
+            "Using index condition",
+            "Attached condition: (`orders`.`customer_id` = 7)",
+            "Index condition: (`orders`.`created_at` >= '2026-01-01')",
+        ] {
+            assert!(
+                detail.contains(qualifier),
+                "missing {qualifier:?}: {detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_explain_plan_keeps_examined_and_output_estimates_distinct() {
+        let fallback = r#"{
+            "query_block": {
+                "table": {
+                    "table_name": "orders",
+                    "rows_examined_per_scan": 42
+                }
+            }
+        }"#;
+        let plan = super::parse_explain_plan(fallback, false).expect("valid JSON plan");
+        let table = &plan.root.expect("root").children[0].children[0];
+        assert_eq!(table.estimated_rows, None);
+        assert!(table
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Estimated rows examined per scan: 42"));
+
+        // Preserve the existing meaning and precedence when both estimates
+        // are present: rows produced by the join remains the displayed value.
+        let preferred = r#"{
+            "query_block": {
+                "table": {
+                    "table_name": "orders",
+                    "rows_produced_per_join": 7,
+                    "rows_examined_per_scan": 42
+                }
+            }
+        }"#;
+        let plan = super::parse_explain_plan(preferred, false).expect("valid JSON plan");
+        let table = &plan.root.expect("root").children[0].children[0];
+        assert_eq!(table.estimated_rows, Some(7.0));
+        assert!(table
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Estimated rows examined per scan: 42"));
+    }
+
+    #[test]
+    fn parse_explain_plan_bounds_optimizer_detail() {
+        let condition = "x = 1 AND ".repeat(super::MAX_EXPLAIN_DETAIL_CHARS);
+        let json = serde_json::json!({
+            "query_block": {
+                "table": {
+                    "table_name": "orders",
+                    "attached_condition": condition
+                }
+            }
+        })
+        .to_string();
+        let plan = super::parse_explain_plan(&json, false).expect("valid JSON plan");
+        let table = &plan.root.expect("root").children[0].children[0];
+        assert!(table
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.chars().count() <= super::MAX_EXPLAIN_DETAIL_CHARS));
+    }
+
+    #[test]
+    fn parse_explain_plan_marks_null_key_as_none_when_access_type_is_present() {
+        let json = r#"{
+            "query_block": {
+                "table": {
+                    "table_name": "orders",
+                    "access_type": "ref",
+                    "key": null,
+                    "filtered": "8.50"
+                }
+            }
+        }"#;
+        let plan = super::parse_explain_plan(json, false).expect("valid JSON plan");
+        let table = &plan.root.expect("root has a node").children[0].children[0];
+        let detail = table.detail.as_deref().expect("table has a detail");
+        assert!(detail.contains("key: none"), "detail: {detail}");
+        assert!(detail.contains("orders"), "detail: {detail}");
+
+        // Without an access type there is no access path to describe, so a
+        // null key stays out of the detail.
+        let no_access = r#"{"query_block":{"table":{"table_name":"orders","key":null}}}"#;
+        let plan = super::parse_explain_plan(no_access, false).expect("valid JSON plan");
+        let table = &plan.root.expect("root has a node").children[0].children[0];
+        let detail = table.detail.as_deref().unwrap_or("");
+        assert!(!detail.contains("key: none"), "detail: {detail}");
+    }
+
+    #[test]
+    fn parse_explain_plan_reads_analyze_actuals_only_when_requested() {
+        let json = r#"{"query_block":{"table":{"table_name":"t","actual_rows":12,"actual_time":"1.5 ms"}}}"#;
+        let planned = super::parse_explain_plan(json, false).unwrap();
+        let analyzed = super::parse_explain_plan(json, true).unwrap();
+        let planned_table = &planned.root.unwrap().children[0].children[0];
+        let analyzed_table = &analyzed.root.unwrap().children[0].children[0];
+        assert_eq!(planned_table.actual_rows, None);
+        assert_eq!(planned_table.actual_time_ms, None);
+        assert_eq!(analyzed_table.actual_rows, Some(12));
+        assert_eq!(analyzed_table.actual_time_ms, Some(1.5));
+    }
+
+    #[test]
+    fn parse_explain_plan_rejects_malformed_and_truncated_json() {
+        for json in ["", "{", "{\"query_block\":", "not json", "[1, 2,]"] {
+            assert!(
+                super::parse_explain_plan(json, false).is_err(),
+                "malformed JSON must fail: {json}"
+            );
+        }
+        // Valid JSON with no recognizable plan shape yields an empty plan.
+        let empty = super::parse_explain_plan("{\"unexpected\":1}", false).unwrap();
+        assert!(empty.root.is_some());
+        assert_eq!(empty.node_count, 1);
+    }
+
+    #[test]
+    fn parse_explain_plan_caps_pathological_node_counts() {
+        // A wide plan keeps JSON nesting shallow (serde's own recursion limit
+        // stays out of the way) while far exceeding our node cap.
+        let tables = (0..(super::MAX_EXPLAIN_NODES + 50))
+            .map(|n| format!("{{\"table\":{{\"table_name\":\"t{n}\"}}}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!("{{\"query_block\":{{\"nested_loop\":[{tables}]}}}}");
+        let plan = super::parse_explain_plan(&json, false).unwrap();
+        assert!(plan.truncated);
+        assert!(plan.node_count <= super::MAX_EXPLAIN_NODES);
     }
 
     #[test]
@@ -7262,17 +11013,16 @@ mod tests {
     }
 
     #[test]
-    fn mysql_date_does_not_reject_invalid_utf8() {
-        // Only the all-ASCII-digit 10-byte input takes the UTF-8 passthrough,
-        // so a 10-byte payload with an invalid trailing byte falls through to
-        // the binary rendering instead of returning None. This pins the
-        // pre-existing semantic both `String::from_utf8(..).ok()` and
-        // `std::str::from_utf8(..).ok()` share: date text is never
-        // UTF-8-validated, unlike datetime text.
+    fn mysql_date_text_protocol_dashed_date_is_returned_verbatim() {
+        // The text protocol's `YYYY-MM-DD` shape must not be reinterpreted as
+        // a binary payload (which used to render the garbage "12338-50-52").
         assert_eq!(
-            super::decode_mysql_date(&[b'2', b'0', b'2', b'4', b'-', b'0', b'1', b'-', b'1', 0xFF])
-                .as_deref(),
-            Some("12338-50-52")
+            super::decode_mysql_date(b"2024-01-15").as_deref(),
+            Some("2024-01-15")
+        );
+        assert_eq!(
+            super::decode_mysql_date(b"0000-00-00").as_deref(),
+            Some("0000-00-00")
         );
     }
 
@@ -7304,6 +11054,18 @@ mod tests {
         assert_eq!(
             super::decode_mysql_datetime(&[7, 0xE8, 0x07, 1, 15, 10, 20, 30]).as_deref(),
             Some("2024-01-15 10:20:30")
+        );
+        // fsp 1-2: a one-byte fractional tail (length 8).
+        assert_eq!(
+            super::decode_mysql_datetime(&[8, 0xE8, 0x07, 1, 15, 10, 20, 30, 45]).as_deref(),
+            Some("2024-01-15 10:20:30.000045")
+        );
+        // fsp 3-4: a two-byte fractional tail (length 9). The fraction is
+        // carried in the same string used by browse and export rendering.
+        assert_eq!(
+            super::decode_mysql_datetime(&[9, 0xE8, 0x07, 1, 15, 10, 20, 30, 0x39, 0x30])
+                .as_deref(),
+            Some("2024-01-15 10:20:30.012345")
         );
         assert_eq!(
             super::decode_mysql_datetime(&[
@@ -7358,6 +11120,22 @@ mod tests {
     }
 
     #[test]
+    fn mysql_zero_date_renders_raw_and_genuine_null_stays_none() {
+        // MySQL's zero-date wire form is a single zero length byte (F-031).
+        assert_eq!(
+            super::decode_mysql_date(&[0x00]).as_deref(),
+            Some("0000-00-00")
+        );
+        assert_eq!(
+            super::decode_mysql_datetime(&[0x00]).as_deref(),
+            Some("0000-00-00 00:00:00")
+        );
+        // A genuine NULL carries no bytes; neither decoder invents a value.
+        assert_eq!(super::decode_mysql_date(&[]), None);
+        assert_eq!(super::decode_mysql_datetime(&[]), None);
+    }
+
+    #[test]
     fn temporal_date_and_datetime_diverge_on_shared_bytes() {
         // The borrowed-bytes change must not alias these two decoders: the
         // same payload renders differently per kind.
@@ -7381,6 +11159,124 @@ mod tests {
         );
         assert_eq!(super::decode_mysql_date(&[]), None);
         assert_eq!(super::decode_mysql_datetime(&[]), None);
+    }
+
+    #[test]
+    fn mysql_datetime_fraction_survives_in_browse_and_export_text() {
+        // Browse and export both render the `DateTime(String)` produced by the
+        // decoder, so a dropped fraction would be visible in either surface.
+        for (payload, expected) in [
+            (
+                &[9u8, 0xE8, 0x07, 1, 15, 10, 20, 30, 0x39, 0x30][..],
+                "2024-01-15 10:20:30.012345",
+            ),
+            (
+                &[8u8, 0xE8, 0x07, 1, 15, 10, 20, 30, 45][..],
+                "2024-01-15 10:20:30.000045",
+            ),
+        ] {
+            let rendered = super::decode_mysql_datetime(payload).expect("datetime must decode");
+            assert_eq!(rendered, expected);
+            assert!(rendered.contains('.'));
+        }
+    }
+
+    #[test]
+    fn explained_row_estimate_uses_decimal_filtered_text() {
+        // A realistic EXPLAIN `filtered` DECIMAL string must scale the estimate.
+        assert_eq!(
+            super::estimate_from_explained_rows(10_000, Some("12.00")),
+            1_200
+        );
+        assert_eq!(
+            super::estimate_from_explained_rows(10_000, Some("9.50")),
+            950
+        );
+        // Missing, malformed and non-finite values keep the old 100% fallback.
+        assert_eq!(super::estimate_from_explained_rows(10_000, None), 10_000);
+        assert_eq!(
+            super::estimate_from_explained_rows(10_000, Some("n/a")),
+            10_000
+        );
+        assert_eq!(
+            super::estimate_from_explained_rows(10_000, Some("NaN")),
+            10_000
+        );
+        // Percentages are clamped to the retained fraction's valid range.
+        assert_eq!(
+            super::estimate_from_explained_rows(10_000, Some("150.00")),
+            10_000
+        );
+        assert_eq!(
+            super::estimate_from_explained_rows(10_000, Some("-5.00")),
+            0
+        );
+    }
+
+    #[test]
+    fn mysql_string_literal_escapes_only_quotes() {
+        // Quote doubling is valid in every SQL mode; backslashes and real
+        // newlines stay literal so `NO_BACKSLASH_ESCAPES` cannot change meaning.
+        assert_eq!(super::mysql_string_literal("O'Reilly"), "'O''Reilly'");
+        assert_eq!(super::mysql_string_literal("a\\b\nc"), "'a\\\\b\nc'");
+        assert_eq!(super::mysql_string_literal("x\\"), "'x\\\\'");
+        assert_eq!(super::mysql_string_literal("plain"), "'plain'");
+    }
+
+    #[test]
+    fn parse_mysql_version_reads_numeric_prefix() {
+        let parse = super::parse_mysql_version;
+        assert_eq!(
+            parse("8.0.36"),
+            Some(super::ServerVersion {
+                major: 8,
+                minor: 0,
+                patch: 36,
+            })
+        );
+        assert_eq!(
+            parse("8.0.18-commercial"),
+            Some(super::ServerVersion {
+                major: 8,
+                minor: 0,
+                patch: 18,
+            })
+        );
+        assert_eq!(
+            parse("5.7.44-log"),
+            Some(super::ServerVersion {
+                major: 5,
+                minor: 7,
+                patch: 44,
+            })
+        );
+        assert_eq!(
+            parse("8.0"),
+            Some(super::ServerVersion {
+                major: 8,
+                minor: 0,
+                patch: 0,
+            })
+        );
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("garbage"), None);
+        assert_eq!(parse("8.x.1"), None);
+    }
+
+    #[test]
+    fn server_version_capabilities_match_explain_minimums() {
+        let v = |major, minor, patch| super::ServerVersion {
+            major,
+            minor,
+            patch,
+        };
+        assert!(v(8, 0, 16).supports_explain_tree());
+        assert!(!v(8, 0, 15).supports_explain_tree());
+        assert!(v(8, 0, 18).supports_explain_analyze());
+        assert!(v(9, 1, 0).supports_explain_analyze());
+        assert!(!v(8, 0, 17).supports_explain_analyze());
+        assert!(!v(5, 7, 44).supports_explain_analyze());
+        assert!(!v(5, 7, 44).supports_explain_tree());
     }
 
     #[test]
@@ -8004,5 +11900,873 @@ mod tests {
             super::to_sqlx_tls_mode(TlsMode::Required),
             sqlx::mysql::MySqlSslMode::Required
         ));
+    }
+
+    fn auto_pk_columns() -> Vec<ColumnDescription> {
+        vec![
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "bigint unsigned".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: true,
+            },
+            ColumnDescription {
+                name: "label".to_owned(),
+                data_type: "varchar(64)".to_owned(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ]
+    }
+
+    fn plain_browse(page_size: u32) -> TableBrowseRequest {
+        TableBrowseRequest {
+            offset: 0,
+            page_size,
+            sort: None,
+            filters: Vec::new(),
+            default_sort: None,
+        }
+    }
+
+    #[test]
+    fn keyset_first_page_sql_is_identical_to_offset_first_page_sql() {
+        let columns = auto_pk_columns();
+        let request = plain_browse(25);
+        let projection = preview_projections(&columns);
+        let offset = build_page_query("tenant", "people", &columns, &request, &projection)
+            .expect("offset plan builds");
+        let keyset =
+            build_keyset_page_query("tenant", "people", &columns, &request, &projection, None)
+                .expect("keyset plan builds")
+                .expect("auto-increment PK default is keyset eligible");
+        assert_eq!(keyset.sql, offset.sql);
+        assert_eq!(keyset.effective_sort, offset.effective_sort);
+        assert!(keyset.cursor_values.is_empty());
+        assert!(keyset
+            .sql
+            .contains("ORDER BY `people`.`id` DESC LIMIT ? OFFSET ?"));
+    }
+
+    #[test]
+    fn keyset_later_pages_add_only_an_exclusive_key_predicate() {
+        let columns = auto_pk_columns();
+        let request = plain_browse(25);
+        let projection = preview_projections(&columns);
+        let cursor = [PrimaryKeyValue {
+            column: "id".to_owned(),
+            value: "42".to_owned(),
+        }];
+        let plan = build_keyset_page_query(
+            "tenant",
+            "people",
+            &columns,
+            &request,
+            &projection,
+            Some(&cursor),
+        )
+        .expect("keyset plan builds")
+        .expect("keyset eligible");
+        assert!(plan
+            .sql
+            .contains("WHERE `people`.`id` < ? ORDER BY `people`.`id` DESC"));
+        assert!(plan
+            .sql
+            .contains("ORDER BY `people`.`id` DESC LIMIT ? OFFSET ?"));
+        assert_eq!(plan.cursor_values, ["42"]);
+    }
+
+    #[test]
+    fn keyset_ascending_unique_default_sort_uses_greater_than() {
+        let columns = vec![
+            ColumnDescription {
+                name: "email".to_owned(),
+                data_type: "varchar(128)".to_owned(),
+                nullable: false,
+                column_key: "UNI".to_owned(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "int".to_owned(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ];
+        let mut request = plain_browse(25);
+        request.default_sort = Some(TableSort {
+            column: "email".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        let projection = preview_projections(&columns);
+        let cursor = [PrimaryKeyValue {
+            column: "email".to_owned(),
+            value: "beta@example.test".to_owned(),
+        }];
+        let plan = build_keyset_page_query(
+            "tenant",
+            "people",
+            &columns,
+            &request,
+            &projection,
+            Some(&cursor),
+        )
+        .expect("keyset plan builds")
+        .expect("non-null unique default sort is eligible");
+        assert!(plan
+            .sql
+            .contains("WHERE `people`.`email` > ? ORDER BY `people`.`email` ASC"));
+        assert_eq!(plan.cursor_values, ["beta@example.test"]);
+    }
+
+    #[test]
+    fn keyset_falls_back_to_offset_for_custom_sort_keyless_and_uncomparable_keys() {
+        let columns = auto_pk_columns();
+        let mut custom = plain_browse(25);
+        custom.sort = Some(TableSort {
+            column: "label".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        assert!(keyset_browse_key(&columns, &custom).is_none());
+
+        let keyless = vec![ColumnDescription {
+            name: "label".to_owned(),
+            data_type: "varchar(64)".to_owned(),
+            nullable: false,
+            column_key: String::new(),
+            is_auto_increment: false,
+        }];
+        assert!(keyset_browse_key(&keyless, &plain_browse(25)).is_none());
+
+        let composite = vec![
+            ColumnDescription {
+                name: "tenant".to_owned(),
+                data_type: "int".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "int".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: false,
+            },
+        ];
+        assert!(keyset_browse_key(&composite, &plain_browse(25)).is_none());
+
+        let nullable_unique = vec![ColumnDescription {
+            name: "code".to_owned(),
+            data_type: "varchar(32)".to_owned(),
+            nullable: true,
+            column_key: "UNI".to_owned(),
+            is_auto_increment: false,
+        }];
+        let mut request = plain_browse(25);
+        request.default_sort = Some(TableSort {
+            column: "code".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        assert!(keyset_browse_key(&nullable_unique, &request).is_none());
+
+        let binary_key = vec![ColumnDescription {
+            name: "token".to_owned(),
+            data_type: "varbinary(64)".to_owned(),
+            nullable: false,
+            column_key: "PRI".to_owned(),
+            is_auto_increment: false,
+        }];
+        let mut binary_request = plain_browse(25);
+        binary_request.default_sort = Some(TableSort {
+            column: "token".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        assert!(keyset_browse_key(&binary_key, &binary_request).is_none());
+
+        let long_key = vec![ColumnDescription {
+            name: "body".to_owned(),
+            data_type: "text".to_owned(),
+            nullable: false,
+            column_key: "UNI".to_owned(),
+            is_auto_increment: false,
+        }];
+        let mut long_request = plain_browse(25);
+        long_request.default_sort = Some(TableSort {
+            column: "body".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        assert!(keyset_browse_key(&long_key, &long_request).is_none());
+    }
+
+    #[test]
+    fn keyset_explicit_page_jump_falls_back_to_offset() {
+        let columns = auto_pk_columns();
+        let mut request = plain_browse(25);
+        request.offset = 75;
+        let projection = preview_projections(&columns);
+        let plan =
+            build_keyset_page_query("tenant", "people", &columns, &request, &projection, None)
+                .expect("no cursor for a page jump is valid");
+        assert!(plan.is_none());
+    }
+
+    #[test]
+    fn keyset_rejects_a_cursor_for_the_wrong_key_column() {
+        let columns = auto_pk_columns();
+        let request = plain_browse(25);
+        let cursor = [PrimaryKeyValue {
+            column: "label".to_owned(),
+            value: "x".to_owned(),
+        }];
+        assert_eq!(
+            build_keyset_page_query(
+                "tenant",
+                "people",
+                &columns,
+                &request,
+                &preview_projections(&columns),
+                Some(&cursor),
+            )
+            .err(),
+            Some(ConnectorError::InvalidBrowseRequest)
+        );
+        let eligible = keyset_browse_key(&columns, &request).expect("eligible");
+        assert_eq!(eligible.projection_index, 0);
+        assert_eq!(eligible.column_name, "id");
+        assert_eq!(eligible.direction, SortDirection::Descending);
+    }
+
+    fn live_config() -> ConnectionConfig {
+        let env_or = |name: &str, fallback: &str| {
+            std::env::var(name).unwrap_or_else(|_| fallback.to_owned())
+        };
+        let port = std::env::var("MYSQL_TEST_PORT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(13_306);
+        ConnectionConfig {
+            host: env_or("MYSQL_TEST_HOST", "127.0.0.1"),
+            port,
+            username: env_or("MYSQL_TEST_USERNAME", "root"),
+            password: env_or("MYSQL_TEST_PASSWORD", "mydbms-test"),
+            access_mode: AccessMode::ReadWrite,
+            tls_mode: TlsMode::Disabled,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL pool saturation; run via make test-integration"]
+    async fn saturated_pool_keeps_its_connections_and_reports_only_a_timeout() {
+        use super::MAX_POOL_CONNECTIONS;
+
+        let explorer = MySqlExplorer::connect(&live_config())
+            .await
+            .expect("integration database should connect");
+        let mut held = Vec::new();
+        for _ in 0..MAX_POOL_CONNECTIONS {
+            held.push(
+                explorer
+                    .pool_for_test()
+                    .acquire()
+                    .await
+                    .expect("hold every pooled connection"),
+            );
+        }
+        assert_eq!(explorer.open_connection_count(), MAX_POOL_CONNECTIONS);
+        let request = TableBrowseRequest {
+            offset: 0,
+            page_size: super::ALLOWED_PAGE_ROWS[0],
+            sort: None,
+            filters: Vec::new(),
+            default_sort: None,
+        };
+        let error = explorer
+            .fetch_page("mydbms_it", "types_kitchen", &request)
+            .await
+            .expect_err("a fully checked-out pool times out on acquire");
+        assert_eq!(
+            error,
+            ConnectorError::OperationTimedOut {
+                operation: "acquire connection"
+            }
+        );
+        assert_eq!(
+            explorer.open_connection_count(),
+            MAX_POOL_CONNECTIONS,
+            "a saturated but healthy pool must not be rebuilt"
+        );
+        drop(held);
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL idle liveness; run via make test-integration"]
+    async fn killed_idle_connection_is_replaced_without_a_query_error() {
+        use sqlx::Connection as _;
+
+        let config = live_config();
+        // Threshold zero forces the real before_acquire ping on every acquire;
+        // production always uses the 30s threshold.
+        let explorer = MySqlExplorer::connect_with_liveness_threshold(
+            &config,
+            Arc::new(super::DiagnosticsRecorder::new()),
+            Duration::ZERO,
+        )
+        .await
+        .expect("integration database should connect");
+        explorer
+            .execute_query(
+                "mydbms_it",
+                &super::QueryRequest {
+                    sql: "SELECT 1".to_owned(),
+                    row_limit: 1,
+                },
+            )
+            .await
+            .expect("warm the pooled connection");
+        let id = explorer
+            .last_query_connection_id()
+            .expect("the warm query captured its server connection id");
+        let options = super::mysql_connect_options(&config);
+        let mut killer = sqlx::mysql::MySqlConnection::connect_with(&options)
+            .await
+            .expect("separate killer connection opens");
+        sqlx::raw_sql(&format!("KILL {id}"))
+            .execute(&mut killer)
+            .await
+            .expect("server kills the idle pooled connection");
+        let page = explorer
+            .execute_query(
+                "mydbms_it",
+                &super::QueryRequest {
+                    sql: "SELECT 1".to_owned(),
+                    row_limit: 1,
+                },
+            )
+            .await
+            .expect("the dead connection is replaced silently by before_acquire");
+        assert_eq!(page.rows.len(), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL fixture parity; run via make test-integration"]
+    async fn keyset_browse_matches_offset_over_seeded_fixtures() {
+        let explorer = MySqlExplorer::connect(&live_config())
+            .await
+            .expect("integration database should connect");
+        let columns = explorer
+            .describe_table("mydbms_it", "wide_rows")
+            .await
+            .expect("describe wide_rows");
+
+        let mut cursor: Option<Vec<PrimaryKeyValue>> = None;
+        let mut offset = 0u64;
+        loop {
+            let mut offset_request = plain_browse(25);
+            offset_request.offset = offset;
+            let offset_page = explorer
+                .fetch_page_with_columns("mydbms_it", "wide_rows", &columns, &offset_request)
+                .await
+                .expect("offset page");
+
+            let keyset_request = plain_browse(25);
+            let keyset_page = explorer
+                .fetch_keyset_page_with_columns(
+                    "mydbms_it",
+                    "wide_rows",
+                    &columns,
+                    &keyset_request,
+                    cursor.as_deref(),
+                )
+                .await
+                .expect("keyset page");
+            assert_eq!(keyset_page.page.rows, offset_page.rows);
+            assert_eq!(keyset_page.page.has_more, offset_page.has_more);
+            assert_eq!(keyset_page.page.effective_sort, offset_page.effective_sort);
+            assert_eq!(keyset_page.next_primary_key.is_some(), offset_page.has_more);
+
+            if !offset_page.has_more {
+                break;
+            }
+            offset += 25;
+            cursor = keyset_page.next_primary_key;
+        }
+        assert_eq!(
+            offset, 50,
+            "60 seeded rows -> 25 + 25 + 10, last page partial"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL fixture parity; run via make test-integration"]
+    async fn keyset_fallbacks_match_offset_over_seeded_fixtures() {
+        let explorer = MySqlExplorer::connect(&live_config())
+            .await
+            .expect("integration database should connect");
+
+        let mut custom_sort = plain_browse(25);
+        custom_sort.sort = Some(TableSort {
+            column: "name".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        let mut page_jump = plain_browse(25);
+        page_jump.offset = 30;
+        let cases = [
+            ("wide_rows", custom_sort),
+            ("no_pk", plain_browse(25)),
+            ("wide_rows", page_jump),
+        ];
+        for (table, request) in cases {
+            let columns = explorer
+                .describe_table("mydbms_it", table)
+                .await
+                .expect("describe table");
+            let offset_page = explorer
+                .fetch_page_with_columns("mydbms_it", table, &columns, &request)
+                .await
+                .expect("offset page");
+            let keyset_page = explorer
+                .fetch_keyset_page_with_columns("mydbms_it", table, &columns, &request, None)
+                .await
+                .expect("keyset page");
+            assert_eq!(keyset_page.page.rows, offset_page.rows, "table {table}");
+            assert_eq!(
+                keyset_page.page.has_more, offset_page.has_more,
+                "table {table}"
+            );
+            assert!(keyset_page.next_primary_key.is_none(), "table {table}");
+        }
+    }
+
+    struct GuardedFixture {
+        explorer: MySqlExplorer,
+        columns: Vec<ColumnDescription>,
+        primary_keys: Vec<String>,
+        read_request: CellReadRequest,
+        request: CellUpdateRequest,
+        restore: CellUpdateRequest,
+    }
+
+    async fn guarded_fixture() -> GuardedFixture {
+        let explorer = MySqlExplorer::connect(&live_config())
+            .await
+            .expect("integration database should connect");
+        let columns = explorer
+            .describe_table("mydbms_it", "composite_pk")
+            .await
+            .expect("describe fixture table");
+        let primary_keys = explorer
+            .describe_primary_key("mydbms_it", "composite_pk")
+            .await
+            .expect("describe fixture primary key");
+        // The one fixture row no other live write test mutates; its note is
+        // NULL, so restore keeps the row exactly as seeded.
+        let keys = vec![
+            primary_key("tenant_id", "1"),
+            primary_key("external_id", "beta"),
+        ];
+        let read_request = CellReadRequest {
+            target_column: "note".to_owned(),
+            primary_key_values: keys.clone(),
+        };
+        let before = read_guarded_value(&explorer, &columns, &primary_keys, &read_request)
+            .await
+            .expect("read fixture row");
+        let request = CellUpdateRequest {
+            target_column: "note".to_owned(),
+            primary_key_values: keys,
+            new_value: Some("guarded-write".to_owned()),
+        };
+        let restore = CellUpdateRequest {
+            new_value: before,
+            ..request.clone()
+        };
+        GuardedFixture {
+            explorer,
+            columns,
+            primary_keys,
+            read_request,
+            request,
+            restore,
+        }
+    }
+
+    async fn read_guarded_value(
+        explorer: &MySqlExplorer,
+        columns: &[ColumnDescription],
+        primary_keys: &[String],
+        request: &CellReadRequest,
+    ) -> Result<Option<String>, ConnectorError> {
+        explorer
+            .read_cell_with_columns("mydbms_it", "composite_pk", columns, primary_keys, request)
+            .await
+    }
+
+    async fn read_guarded_note(fixture: &GuardedFixture) -> Result<Option<String>, ConnectorError> {
+        read_guarded_value(
+            &fixture.explorer,
+            &fixture.columns,
+            &fixture.primary_keys,
+            &fixture.read_request,
+        )
+        .await
+    }
+
+    async fn assert_matching_guard_writes(fixture: &GuardedFixture, before: Option<&str>) {
+        assert_eq!(
+            fixture
+                .explorer
+                .update_cell_guarded_with_columns(
+                    "mydbms_it",
+                    "composite_pk",
+                    &fixture.columns,
+                    &fixture.primary_keys,
+                    &fixture.request,
+                    before,
+                    false,
+                )
+                .await
+                .expect("matching guard"),
+            super::GuardedCellUpdateOutcome::Written
+        );
+        assert_eq!(
+            read_guarded_note(fixture).await.expect("reread"),
+            Some("guarded-write".to_owned())
+        );
+        fixture
+            .explorer
+            .update_cell_with_columns(
+                "mydbms_it",
+                "composite_pk",
+                &fixture.columns,
+                &fixture.primary_keys,
+                &fixture.restore,
+            )
+            .await
+            .expect("restore fixture");
+    }
+
+    async fn assert_stale_guard_conflicts(fixture: &GuardedFixture, before: Option<&str>) {
+        let stale = fixture
+            .explorer
+            .update_cell_guarded_with_columns(
+                "mydbms_it",
+                "composite_pk",
+                &fixture.columns,
+                &fixture.primary_keys,
+                &fixture.request,
+                Some("definitely stale"),
+                false,
+            )
+            .await
+            .expect("conflicting guard");
+        assert_eq!(
+            stale,
+            super::GuardedCellUpdateOutcome::Conflict {
+                loaded: Some("definitely stale".to_owned()),
+                server: before.map(str::to_owned),
+                mine: Some("guarded-write".to_owned()),
+            }
+        );
+        assert_eq!(
+            read_guarded_note(fixture)
+                .await
+                .expect("no write on conflict"),
+            before.map(str::to_owned)
+        );
+    }
+
+    async fn assert_explicit_overwrite_writes(fixture: &GuardedFixture) {
+        assert_eq!(
+            fixture
+                .explorer
+                .update_cell_guarded_with_columns(
+                    "mydbms_it",
+                    "composite_pk",
+                    &fixture.columns,
+                    &fixture.primary_keys,
+                    &fixture.request,
+                    Some("definitely stale"),
+                    true,
+                )
+                .await
+                .expect("explicit overwrite"),
+            super::GuardedCellUpdateOutcome::Written
+        );
+        assert_eq!(
+            read_guarded_note(fixture).await.expect("overwrote"),
+            Some("guarded-write".to_owned())
+        );
+        fixture
+            .explorer
+            .update_cell_with_columns(
+                "mydbms_it",
+                "composite_pk",
+                &fixture.columns,
+                &fixture.primary_keys,
+                &fixture.restore,
+            )
+            .await
+            .expect("restore fixture after overwrite");
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL BLOB guard; run via make test-integration"]
+    async fn guarded_cell_update_conflicts_when_a_blob_changes_after_load() {
+        let explorer = MySqlExplorer::connect(&live_config())
+            .await
+            .expect("integration database should connect");
+        let columns = explorer
+            .describe_table("mydbms_it", "types_kitchen")
+            .await
+            .expect("describe fixture table");
+        let primary_keys = explorer
+            .describe_primary_key("mydbms_it", "types_kitchen")
+            .await
+            .expect("describe fixture primary key");
+        let key = primary_key("id", "1");
+        let read_request = CellReadRequest {
+            target_column: "blob_data".to_owned(),
+            primary_key_values: vec![key.clone()],
+        };
+        let loaded = explorer
+            .read_cell_with_columns(
+                "mydbms_it",
+                "types_kitchen",
+                &columns,
+                &primary_keys,
+                &read_request,
+            )
+            .await
+            .expect("read fixture blob");
+        assert!(
+            decode_hex_cell(loaded.as_deref()).is_some(),
+            "binary cells must be readable as hex"
+        );
+        explorer
+            .execute_query(
+                "mydbms_it",
+                &super::QueryRequest {
+                    sql: "UPDATE mydbms_it.types_kitchen SET blob_data = X'CAFEBABE' WHERE id = 1"
+                        .to_owned(),
+                    row_limit: 1,
+                },
+            )
+            .await
+            .expect("mutate blob behind the loaded snapshot");
+
+        let outcome = explorer
+            .update_cell_guarded_with_columns(
+                "mydbms_it",
+                "types_kitchen",
+                &columns,
+                &primary_keys,
+                &super::CellUpdateRequest {
+                    target_column: "blob_data".to_owned(),
+                    primary_key_values: vec![key],
+                    new_value: Some("0xFEED".to_owned()),
+                },
+                loaded.as_deref(),
+                false,
+            )
+            .await
+            .expect("guard reports the binary conflict");
+        assert_eq!(
+            outcome,
+            super::GuardedCellUpdateOutcome::Conflict {
+                loaded,
+                server: Some("0xcafebabe".to_owned()),
+                mine: Some("0xFEED".to_owned()),
+            }
+        );
+        explorer
+            .execute_query(
+                "mydbms_it",
+                &super::QueryRequest {
+                    sql: "UPDATE mydbms_it.types_kitchen SET blob_data = X'DEADBEEF' WHERE id = 1"
+                        .to_owned(),
+                    row_limit: 1,
+                },
+            )
+            .await
+            .expect("restore blob fixture");
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL write-conflict guard; run via make test-integration"]
+    async fn guarded_cell_update_writes_only_for_the_loaded_value() {
+        let fixture = guarded_fixture().await;
+        let before = read_guarded_note(&fixture).await.expect("read fixture row");
+        assert_matching_guard_writes(&fixture, before.as_deref()).await;
+        assert_stale_guard_conflicts(&fixture, before.as_deref()).await;
+        assert_explicit_overwrite_writes(&fixture).await;
+    }
+
+    async fn snapshot_fixture_table(explorer: &MySqlExplorer, table: &str) -> &'static str {
+        let database = "mydbms_export_fixture";
+        let mut connection = explorer
+            .pool_for_test()
+            .acquire()
+            .await
+            .expect("acquire fixture connection");
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{database}`.`{table}`"))
+            .execute(&mut *connection)
+            .await;
+        sqlx::query(&format!(
+            "CREATE TABLE `{database}`.`{table}` (id INT NOT NULL) ENGINE=InnoDB"
+        ))
+        .execute(&mut *connection)
+        .await
+        .expect("create snapshot fixture");
+        database
+    }
+
+    fn snapshot_id_column() -> Vec<ColumnDescription> {
+        vec![ColumnDescription {
+            name: "id".to_owned(),
+            data_type: "int".to_owned(),
+            nullable: false,
+            column_key: String::new(),
+            is_auto_increment: false,
+        }]
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL export snapshot; run via make test-integration"]
+    async fn export_snapshot_offset_pages_skip_no_rows_when_inserts_race() {
+        let explorer = MySqlExplorer::connect(&live_config())
+            .await
+            .expect("integration database should connect");
+        let table = format!("mydbms_snapshot_export_{}", std::process::id());
+        let database = snapshot_fixture_table(&explorer, &table).await;
+        let mut connection = explorer
+            .pool_for_test()
+            .acquire()
+            .await
+            .expect("acquire seed connection");
+        for id in 0..50 {
+            sqlx::query(&format!("INSERT INTO `{database}`.`{table}` VALUES ({id})"))
+                .execute(&mut *connection)
+                .await
+                .expect("seed snapshot fixture");
+        }
+        drop(connection);
+
+        let columns = snapshot_id_column();
+        let mut session = explorer
+            .begin_export_snapshot()
+            .await
+            .expect("snapshot should start")
+            .expect("InnoDB fixture should provide a snapshot");
+        {
+            let mut writer = explorer
+                .pool_for_test()
+                .acquire()
+                .await
+                .expect("acquire concurrent writer");
+            for id in 50..70 {
+                sqlx::query(&format!("INSERT INTO `{database}`.`{table}` VALUES ({id})"))
+                    .execute(&mut *writer)
+                    .await
+                    .expect("insert during export");
+            }
+        }
+
+        let mut seen = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let request = TableExportRequest {
+                after_primary_key: None,
+                offset,
+                page_size: ALLOWED_EXPORT_ROWS[0],
+            };
+            let page = explorer
+                .fetch_export_page_in_snapshot(
+                    &mut session,
+                    database,
+                    &table,
+                    &columns,
+                    &[],
+                    &request,
+                )
+                .await
+                .expect("read pinned export page");
+            for row in &page.rows {
+                let TableCellValue::SignedInteger(id) = row[0] else {
+                    panic!("snapshot fixture id should decode as a signed integer");
+                };
+                seen.push(id);
+            }
+            if !page.has_more {
+                break;
+            }
+            offset += page.rows.len() as u64;
+        }
+        drop(session);
+        seen.sort_unstable();
+        assert_eq!(seen, (0..50).collect::<Vec<i64>>());
+
+        let mut connection = explorer
+            .pool_for_test()
+            .acquire()
+            .await
+            .expect("acquire cleanup connection");
+        let _ = sqlx::query(&format!("DROP TABLE `{database}`.`{table}`"))
+            .execute(&mut *connection)
+            .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL export snapshot; run via make test-integration"]
+    async fn dropping_export_snapshot_releases_its_connection_to_the_pool() {
+        use super::MAX_POOL_CONNECTIONS;
+
+        let explorer = MySqlExplorer::connect(&live_config())
+            .await
+            .expect("integration database should connect");
+        let mut held = Vec::new();
+        for _ in 0..MAX_POOL_CONNECTIONS - 1 {
+            held.push(
+                explorer
+                    .pool_for_test()
+                    .acquire()
+                    .await
+                    .expect("hold all but one pooled connection"),
+            );
+        }
+        let session = explorer
+            .begin_export_snapshot()
+            .await
+            .expect("snapshot should start")
+            .expect("snapshot should use the last pooled connection");
+        drop(session);
+
+        let mut released = tokio::time::timeout(Duration::from_secs(3), async {
+            explorer
+                .pool_for_test()
+                .acquire()
+                .await
+                .expect("dropped session must return its connection")
+        })
+        .await
+        .expect("snapshot cleanup must not block pool reuse");
+        // MySQL has no `@@in_transaction`; ask the performance schema whether
+        // that exact physical connection still has an open transaction.
+        let active_transactions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM performance_schema.events_transactions_current \
+             WHERE THREAD_ID = PS_CURRENT_THREAD_ID() AND STATE = 'ACTIVE'",
+        )
+        .fetch_one(&mut *released)
+        .await
+        .expect("read transaction state");
+        assert_eq!(
+            active_transactions, 0,
+            "snapshot transaction must be rolled back"
+        );
     }
 }
