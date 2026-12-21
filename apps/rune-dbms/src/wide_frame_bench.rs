@@ -100,6 +100,58 @@ fn measure(columns: usize) -> (f64, f64, usize) {
     (p50, p95, samples.len())
 }
 
+fn sidebar_state(tables: usize) -> State {
+    let mut state = State::default();
+    fixture_grid_scene(&mut state);
+    state.tables = (0..tables)
+        .map(|index| format!("table_{index:05}"))
+        .collect();
+    state.tables_revision = state.tables_revision.wrapping_add(1);
+    state
+}
+
+fn measure_sidebar(tables: usize) -> (f64, f64, usize) {
+    let mut runtime = rune::Runtime::new(
+        sidebar_state(tables),
+        crate::view,
+        WINDOW,
+        rune::Env::new(true, 1.0),
+    );
+    for _ in 0..5 {
+        runtime.invalidate();
+        runtime.frame(1.0 / 120.0);
+    }
+    let mut samples = Vec::with_capacity(30);
+    for _ in 0..30 {
+        runtime.invalidate();
+        let started = Instant::now();
+        runtime.frame(1.0 / 120.0);
+        samples.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples.sort_by(f64::total_cmp);
+    (
+        samples[samples.len() / 2],
+        samples[(samples.len() * 95) / 100],
+        30,
+    )
+}
+
+#[test]
+#[ignore = "reports frame timings; run explicitly with --ignored --nocapture"]
+fn table_sidebar_catalog_frame_benchmark() {
+    println!(
+        "table-sidebar frame benchmark: {:?} window, forced view rebuild each frame",
+        WINDOW
+    );
+    println!("tables | samples |   p50 ms |   p95 ms | 120Hz budget 8.33ms");
+    let (p50, p95, samples) = measure_sidebar(5_000);
+    println!(
+        "{:>6} | {samples:>7} | {p50:>8.3} | {p95:>8.3} | {}",
+        5_000,
+        if p95 <= 8.33 { "within" } else { "MISSED" }
+    );
+}
+
 #[test]
 #[ignore = "reports frame timings; run explicitly with --ignored --nocapture"]
 fn wide_table_build_layout_frame_benchmark() {

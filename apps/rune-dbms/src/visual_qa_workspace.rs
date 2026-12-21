@@ -418,10 +418,12 @@ pub(crate) fn state_query_large_find_for_test() -> State {
     state_query_large_find()
 }
 
+#[cfg(debug_assertions)]
 pub(crate) fn state_query_running_for_test() -> State {
     state_query_running()
 }
 
+#[cfg(debug_assertions)]
 pub(crate) fn state_query_error_for_test() -> State {
     state_query_error()
 }

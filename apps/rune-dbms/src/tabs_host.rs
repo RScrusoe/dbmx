@@ -366,14 +366,14 @@ pub(super) fn restore_active(state: &mut State, request_page: bool) {
         .and_then(|profile| state.palette_database_catalogs.get(profile))
         .cloned()
         .unwrap_or_default();
-    state.tables = match (&state.profile, &state.database) {
+    state.install_tables(match (&state.profile, &state.database) {
         (Some(profile), Some(database)) => state
             .palette_table_catalogs
             .get(&(profile.clone(), database.clone()))
             .cloned()
             .unwrap_or_default(),
         _ => Vec::new(),
-    };
+    });
     state.recent_databases.clear();
     state.database_search.replace_text("");
     state.table_search.replace_text("");

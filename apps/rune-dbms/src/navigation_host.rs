@@ -896,7 +896,7 @@ fn load_table_catalog(state: &mut State, database: Database, refresh: bool) {
                             .palette_table_catalogs
                             .insert((profile.clone(), name.clone()), tables.clone());
                         if state.profile.as_deref() == Some(profile.as_str()) && state.database.as_deref() == Some(name.as_str()) {
-                            state.tables = tables;
+                            state.install_tables(tables);
                         }
                         state.palette_error = None;
                     }

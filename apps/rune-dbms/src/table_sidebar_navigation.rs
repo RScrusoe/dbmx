@@ -166,12 +166,14 @@ fn group_prefix(name: &str) -> Option<&str> {
 /// plain children of the outer group.
 pub fn group_table_names(tables: &[String], min_members: usize) -> Vec<TableEntry> {
     let mut counts = std::collections::HashMap::new();
+    let mut members: std::collections::HashMap<&str, Vec<String>> =
+        std::collections::HashMap::new();
     for name in tables {
         if let Some(prefix) = group_prefix(name) {
             *counts.entry(prefix).or_insert(0usize) += 1;
+            members.entry(prefix).or_default().push(name.clone());
         }
     }
-    let mut emitted = HashSet::new();
     let mut entries = Vec::new();
     for name in tables {
         let Some(prefix) = group_prefix(name) else {
@@ -182,18 +184,12 @@ pub fn group_table_names(tables: &[String], min_members: usize) -> Vec<TableEntr
             entries.push(TableEntry::Flat(name.clone()));
             continue;
         }
-        if !emitted.insert(prefix.to_owned()) {
-            continue;
+        if let Some(group_members) = members.remove(prefix) {
+            entries.push(TableEntry::Group(TableGroup {
+                prefix: prefix.to_owned(),
+                members: group_members,
+            }));
         }
-        let members = tables
-            .iter()
-            .filter(|candidate| group_prefix(candidate.as_str()) == Some(prefix))
-            .cloned()
-            .collect();
-        entries.push(TableEntry::Group(TableGroup {
-            prefix: prefix.to_owned(),
-            members,
-        }));
     }
     entries
 }
@@ -221,11 +217,19 @@ pub fn order_and_group_tables(
 
 /// Catalog rows for the sidebar, recents removed. Returns all-flat entries in
 /// the default mode, so the existing list and its geometry are untouched.
+#[cfg(test)]
 pub fn grouped_catalog_entries(state: &State) -> Vec<TableEntry> {
-    let recent = recent_names(state);
+    catalog_entries_for(state, &recent_names(state))
+}
+
+/// [`grouped_catalog_entries`] with the recents already resolved, so a
+/// caller that also needs them (the table sidebar flattens the list) scans the
+/// catalog once instead of once per recent entry.
+pub fn catalog_entries_for(state: &State, recent: &[String]) -> Vec<TableEntry> {
+    let recent: HashSet<&str> = recent.iter().map(String::as_str).collect();
     let other: Vec<String> = crate::browse::filter_catalog(&state.tables, &state.table_search.text)
         .into_iter()
-        .filter(|name| !recent.iter().any(|recent_name| recent_name == name))
+        .filter(|name| !recent.contains(name))
         .map(str::to_owned)
         .collect();
     if crate::table_sidebar_host::grouping_enabled(state) {
@@ -457,12 +461,14 @@ pub(super) fn recent_names(state: &State) -> Vec<String> {
     let (Some(profile), Some(database)) = (&state.profile, &state.database) else {
         return Vec::new();
     };
+    // One catalog pass for every recent entry, not one per entry.
+    let catalog: HashSet<&str> = state.tables.iter().map(String::as_str).collect();
     let mut seen = HashSet::new();
     state
         .recent_table_history
         .names(profile, database)
         .iter()
-        .filter(|table| state.tables.iter().any(|candidate| candidate == *table))
+        .filter(|table| catalog.contains(table.as_str()))
         .filter(|table| seen.insert(table.as_str()))
         .cloned()
         .take(crate::theme::sidebar::RECENT_LIMIT)
@@ -475,8 +481,9 @@ pub(super) fn recent_names(state: &State) -> Vec<String> {
 pub(super) fn visible_names(state: &State) -> Vec<String> {
     let mut names = recent_names(state);
     let mut seen: HashSet<String> = names.iter().cloned().collect();
+    let catalog = catalog_entries_for(state, &names);
     names.extend(
-        grouped_catalog_entries(state)
+        catalog
             .into_iter()
             .flat_map(|entry| match entry {
                 TableEntry::Flat(name) => vec![name],

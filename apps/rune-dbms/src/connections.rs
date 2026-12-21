@@ -80,7 +80,7 @@ pub(crate) fn connection_status_help(state: &State) -> String {
 
 /// Debug-only data for desktop render checks. These records are invented and
 /// never reach persistent storage or a live connection.
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn fixture_state() -> State {
     use my_dbms_ffi::{ProfileEngine, ProfileTlsMode};
 

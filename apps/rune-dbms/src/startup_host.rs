@@ -118,7 +118,7 @@ fn complete_selected_saved_catalogs(
     match result {
         Ok((databases, tables)) => {
             state.databases = databases.clone();
-            state.tables = tables.clone();
+            state.install_tables(tables.clone());
             state
                 .palette_database_catalogs
                 .insert(origin.profile.clone(), databases);
@@ -233,7 +233,7 @@ fn complete_saved_destination(
             state.database = origin.database.clone();
             state.table = origin.table.clone();
             state.databases = databases.clone();
-            state.tables = tables.clone();
+            state.install_tables(tables.clone());
             state
                 .palette_database_catalogs
                 .insert(origin.profile.clone(), databases);
@@ -373,7 +373,7 @@ fn complete_destination(
             state.database = Some(target.database_name);
             state.table = Some(target.table_name);
             state.databases = databases;
-            state.tables = tables;
+            state.install_tables(tables);
             state.browse = browse::BrowseState::default();
             state.filter_value = TextEdit::default();
             state.filter_column = None;

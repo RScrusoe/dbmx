@@ -331,10 +331,11 @@ pub(super) fn apply_pin_result<E>(
     if let Ok(pins) = pins {
         let pinned_names: std::collections::HashSet<String> =
             pins.iter().map(|pin| pin.table_name.clone()).collect();
-        state.tables = table_sidebar_navigation::order_tables_with_pins(
-            std::mem::take(&mut state.tables),
+        let tables = std::mem::take(&mut state.tables);
+        state.install_tables(table_sidebar_navigation::order_tables_with_pins(
+            tables,
             &pinned_names,
-        );
+        ));
         state.pinned_tables = pins;
     }
     true

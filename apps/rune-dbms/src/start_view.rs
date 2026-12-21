@@ -1,6 +1,7 @@
 //! Faithful port of Swift's Connections / Quick Connect startup composition.
 use crate::popup_guard::GuardedModal;
 use crate::*;
+use std::hash::Hash;
 
 pub(super) fn open_database_chooser(s: &mut State, tx: &mut rune::Tx) {
     crate::popup_guard::opened(tx);
@@ -738,10 +739,6 @@ fn table_sidebar_section(key: &str, label: &str, count: usize, k: &rune_kit::Kit
         )
 }
 
-fn table_sidebar_row(s: &State, name: &str, k: &rune_kit::Kit) -> El {
-    table_sidebar_row_with_label(s, name, name, k)
-}
-
 /// `name` is the canonical table identity; `display` is only the visible label.
 /// Flat rows pass the same string for both, so their element tree is unchanged.
 fn table_sidebar_row_with_label(s: &State, name: &str, display: &str, k: &rune_kit::Kit) -> El {
@@ -812,15 +809,57 @@ fn table_sidebar_empty_label(s: &State) -> String {
     format!("No tables match \"{}\"", s.table_search.text.trim())
 }
 
-fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
-    let refresh = IconButton::new(&rune_theme_opencode::icons::REFRESH)
-        .label("Refresh tables")
-        .help("Reload the table list for this database")
-        .variant(IconButtonVariant::Ghost)
-        .disabled(s.loading)
-        .on_press(refresh_table_catalog)
-        .build(k);
-    let mut list = Sidebar::new().label("Tables");
+/// One row of the flattened table-sidebar list. The list is virtualised, so
+/// entries own their labels instead of borrowing `State`.
+#[derive(Clone, Debug)]
+enum TableSidebarEntry {
+    Section {
+        key: String,
+        label: &'static str,
+        count: usize,
+    },
+    Separator {
+        key: String,
+    },
+    Group {
+        key: String,
+        prefix: String,
+        count: usize,
+    },
+    Row {
+        name: String,
+        display: String,
+    },
+    Empty {
+        label: String,
+    },
+}
+
+impl TableSidebarEntry {
+    fn key(&self) -> &str {
+        match self {
+            Self::Section { key, .. } | Self::Separator { key } | Self::Group { key, .. } => key,
+            Self::Row { name, .. } => name,
+            Self::Empty { .. } => "table-empty-state",
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-test-thread count of memo builds, so parallel tests don't mix.
+    static TABLE_SIDEBAR_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn table_sidebar_build_count() -> usize {
+    TABLE_SIDEBAR_BUILDS.with(std::cell::Cell::get)
+}
+
+/// The sidebar's sections, headers and rows flattened in one pass: the
+/// catalog is filtered once, recents are resolved once, and groups reuse
+/// those results instead of rescanning the catalog per emitted entry.
+fn table_sidebar_entries(s: &State) -> Vec<TableSidebarEntry> {
     let pinned: Vec<String> = s
         .pinned_tables
         .iter()
@@ -831,12 +870,15 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
         })
         .map(|pin| pin.table_name.clone())
         .collect();
-    let recent: Vec<String> = table_sidebar_navigation::recent_names(s)
-        .into_iter()
-        .filter(|name| !pinned.contains(name))
+    let pinned_set: HashSet<&str> = pinned.iter().map(String::as_str).collect();
+    let recent_all = table_sidebar_navigation::recent_names(s);
+    let recent: Vec<String> = recent_all
+        .iter()
+        .filter(|name| !pinned_set.contains(name.as_str()))
+        .cloned()
         .collect();
-    let other_entries = table_sidebar_navigation::grouped_catalog_entries(s);
-    let mut sections: Vec<(&str, &str, usize, Vec<El>)> = Vec::new();
+    let other_entries = table_sidebar_navigation::catalog_entries_for(s, &recent_all);
+    let mut sections: Vec<(&str, &'static str, usize, Vec<TableSidebarEntry>)> = Vec::new();
     if !pinned.is_empty() {
         sections.push((
             "table-section-pinned",
@@ -844,7 +886,10 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
             pinned.len(),
             pinned
                 .iter()
-                .map(|name| table_sidebar_row(s, name, k))
+                .map(|name| TableSidebarEntry::Row {
+                    name: name.clone(),
+                    display: name.clone(),
+                })
                 .collect(),
         ));
     }
@@ -855,7 +900,10 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
             recent.len(),
             recent
                 .iter()
-                .map(|name| table_sidebar_row(s, name, k))
+                .map(|name| TableSidebarEntry::Row {
+                    name: name.clone(),
+                    display: name.clone(),
+                })
                 .collect(),
         ));
     }
@@ -864,27 +912,37 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
     for entry in &other_entries {
         match entry {
             table_sidebar_navigation::TableEntry::Flat(name) => {
-                if pinned.contains(name) {
+                if pinned_set.contains(name.as_str()) {
                     continue;
                 }
                 other_count += 1;
-                other_rows.push(table_sidebar_row(s, name, k));
+                other_rows.push(TableSidebarEntry::Row {
+                    name: name.clone(),
+                    display: name.clone(),
+                });
             }
             table_sidebar_navigation::TableEntry::Group(group) => {
                 let members: Vec<&String> = group
                     .members
                     .iter()
-                    .filter(|member| !pinned.contains(*member))
+                    .filter(|member| !pinned_set.contains(member.as_str()))
                     .collect();
                 if members.is_empty() {
                     continue;
                 }
                 other_count += members.len();
-                other_rows.push(table_group_header(&group.prefix, members.len(), k));
+                other_rows.push(TableSidebarEntry::Group {
+                    key: format!("table-group-{}", group.prefix),
+                    prefix: group.prefix.clone(),
+                    count: members.len(),
+                });
                 for member in members {
                     let display =
                         table_sidebar_navigation::group_child_label(&group.prefix, member);
-                    other_rows.push(table_sidebar_row_with_label(s, member, display, k));
+                    other_rows.push(TableSidebarEntry::Row {
+                        name: member.clone(),
+                        display: display.to_owned(),
+                    });
                 }
             }
         }
@@ -897,39 +955,144 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
         };
         sections.push(("table-section-all", label, other_count, other_rows));
     }
-    let no_sections = sections.is_empty();
+    let mut entries = Vec::new();
     for (index, (key, label, count, rows)) in sections.into_iter().enumerate() {
         if index > 0 {
-            list = list.child(
-                col()
-                    .key(format!("table-section-separator-{index}"))
-                    .w_full()
-                    .h(13.0)
-                    .py(6.0)
-                    .child(col().w_full().h(1.0).fill(k.c.border_muted)),
-            );
+            entries.push(TableSidebarEntry::Separator {
+                key: format!("table-section-separator-{index}"),
+            });
         }
-        list = list.child(table_sidebar_section(key, label, count, k));
-        for row in rows {
-            list = list.child(row);
+        entries.push(TableSidebarEntry::Section {
+            key: key.to_owned(),
+            label,
+            count,
+        });
+        entries.extend(rows);
+    }
+    if entries.is_empty() {
+        entries.push(TableSidebarEntry::Empty {
+            label: table_sidebar_empty_label(s),
+        });
+    }
+    entries
+}
+
+fn table_sidebar_entry(entry: &TableSidebarEntry, s: &State, k: &rune_kit::Kit) -> El {
+    match entry {
+        TableSidebarEntry::Row { name, display } => {
+            table_sidebar_row_with_label(s, name, display, k)
+        }
+        TableSidebarEntry::Group { prefix, count, .. } => table_group_header(prefix, *count, k),
+        TableSidebarEntry::Section { key, label, count } => {
+            table_sidebar_section(key, label, *count, k)
+        }
+        TableSidebarEntry::Separator { key } => col()
+            .key(key.clone())
+            .w_full()
+            .h(13.0)
+            .py(6.0)
+            .child(col().w_full().h(1.0).fill(k.c.border_muted)),
+        TableSidebarEntry::Empty { label } => row()
+            .key("table-empty-state")
+            .w_full()
+            .h(crate::theme::size::row)
+            .px(8.0)
+            .center_y()
+            .child(
+                text(label.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .truncate(),
+            ),
+    }
+}
+
+fn table_sidebar_pin_key(s: &State) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for pin in &s.pinned_tables {
+        if Some(pin.profile_id.as_str()) == s.profile.as_deref()
+            && Some(pin.database_name.as_str()) == s.database.as_deref()
+            && s.tables.iter().any(|table| table == &pin.table_name)
+        {
+            pin.table_name.hash(&mut hasher);
         }
     }
-    if no_sections {
-        list = list.child(
-            row()
-                .key("table-empty-state")
-                .w_full()
-                .h(crate::theme::size::row)
-                .px(8.0)
-                .center_y()
-                .child(
-                    text(table_sidebar_empty_label(s))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate(),
-                ),
-        );
-    }
+    hasher.finish()
+}
+
+/// Everything the flattened list and its rows read from state or theme. The
+/// memo reuses the virtual list's element until one of these changes.
+#[derive(Hash)]
+struct TableSidebarVersion<'a> {
+    tables_revision: u64,
+    tables_len: usize,
+    profile: Option<&'a str>,
+    database: Option<&'a str>,
+    search: &'a str,
+    pins: u64,
+    grouping: bool,
+    active: Option<&'a str>,
+    highlight: Option<&'a str>,
+    recent_revision: u64,
+    loading: bool,
+    dark: bool,
+    accent: Option<&'a str>,
+}
+
+fn table_sidebar_list(s: &State, k: &rune_kit::Kit) -> El {
+    let version = TableSidebarVersion {
+        tables_revision: s.tables_revision,
+        tables_len: s.tables.len(),
+        profile: s.profile.as_deref(),
+        database: s.database.as_deref(),
+        search: &s.table_search.text,
+        pins: table_sidebar_pin_key(s),
+        grouping: table_sidebar_host::grouping_enabled(s),
+        active: s.table.as_deref(),
+        highlight: s.table_sidebar_highlight.as_deref(),
+        recent_revision: s.recent_table_history_revision,
+        loading: s.loading,
+        dark: k.dark,
+        accent: s.settings.accent_applied.as_deref(),
+    };
+    rune::memo("table-sidebar-list", version, || {
+        #[cfg(test)]
+        TABLE_SIDEBAR_BUILDS.with(|builds| builds.set(builds.get() + 1));
+        let entries = std::rc::Rc::new(table_sidebar_entries(s));
+        let keys = std::rc::Rc::clone(&entries);
+        let rows = std::rc::Rc::clone(&entries);
+        let kit = k.clone();
+        Sidebar::new()
+            .label("Tables")
+            .row_height(crate::theme::size::row)
+            .virtual_rows(
+                entries.len(),
+                // The entries are owned by the memoised element, not by `State`,
+                // so the key can't borrow from the `&State` argument.
+                move |_state: &State, index: usize| {
+                    std::borrow::Cow::Owned(keys[index].key().to_owned())
+                },
+                move |state: &State, index: usize| table_sidebar_entry(&rows[index], state, &kit),
+            )
+            .build(k)
+    })
+    .grow(1.0)
+    .min_h(0.0)
+    .scroll(rune::ScrollSpec {
+        stick_bottom: false,
+    })
+    .scroll_fade(rune::ScrollFade::strength(16.0))
+}
+
+fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
+    let refresh = IconButton::new(&rune_theme_opencode::icons::REFRESH)
+        .label("Refresh tables")
+        .help("Reload the table list for this database")
+        .variant(IconButtonVariant::Ghost)
+        .disabled(s.loading)
+        .on_press(refresh_table_catalog)
+        .build(k);
     let mut sidebar = col()
         .h_full()
         .gap(crate::theme::size::gap_sm)
@@ -1046,25 +1209,14 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
             k,
         ));
     }
-    sidebar
-        .child(
-            list.build(k)
-                .key("table-sidebar-list")
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(rune::ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_fade(rune::ScrollFade::strength(16.0)),
-        )
-        .child(
-            SidebarRow::new("Settings")
-                .icon(&rune_theme_opencode::icons::SETTINGS_GEAR)
-                .select_only()
-                .on_select(|s: &mut State, _tx| show_settings(s))
-                .build(k)
-                .key("route-settings"),
-        )
+    sidebar.child(table_sidebar_list(s, k)).child(
+        SidebarRow::new("Settings")
+            .icon(&rune_theme_opencode::icons::SETTINGS_GEAR)
+            .select_only()
+            .on_select(|s: &mut State, _tx| show_settings(s))
+            .build(k)
+            .key("route-settings"),
+    )
 }
 
 #[cfg(test)]
@@ -1771,6 +1923,28 @@ mod table_sidebar_tests {
         runtime.on_key = Some(crate::copy_shortcut);
         runtime.frame(0.0);
         runtime
+    }
+
+    #[test]
+    fn sidebar_list_memo_survives_unrelated_state_changes() {
+        let mut runtime = mounted(sidebar_state());
+        let builds = table_sidebar_build_count();
+        assert!(builds > 0, "the first frame builds the list");
+        runtime.state.status = "unrelated status".into();
+        runtime.invalidate();
+        runtime.frame(1.0);
+        assert_eq!(
+            table_sidebar_build_count(),
+            builds,
+            "an unrelated state change must reuse the memoised list"
+        );
+        runtime.state.table_search.replace_text("or".to_owned());
+        runtime.invalidate();
+        runtime.frame(1.0);
+        assert!(
+            table_sidebar_build_count() > builds,
+            "a search change invalidates the memo"
+        );
     }
 
     fn texts(runtime: &Runtime<State>) -> Vec<String> {

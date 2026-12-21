@@ -38,6 +38,9 @@ fn advance_auto_refresh(h: &mut Harness, now: Duration) -> bool {
 
 /// Secondary-press a mounted sidebar row, exactly as a right click arrives.
 fn right_click_table(h: &mut Harness, table: &str) {
+    // Virtual rows settle reorder and scroll offsets over frames; press only
+    // once the row's rect is final.
+    h.settle(10);
     let point = Harness::center(&h.find(table));
     h.rt.pointer_move(point.0, point.1);
     h.frame(1.0 / 60.0);

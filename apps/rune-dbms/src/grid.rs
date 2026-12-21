@@ -105,6 +105,13 @@ struct GridColumn {
     data_type: String,
     kind: ColumnKind,
     primary_key: bool,
+    /// Whether the type is numeric, resolved when the page is decoded so a
+    /// frame never lowercases the type string per cell or per column.
+    numeric: bool,
+    /// Whether the type renders as a date/time, for the default width.
+    timestamp_like: bool,
+    /// The column half of a cell's element key (`grid-cell-{row}{suffix}`).
+    cell_key_suffix: String,
     metadata: TableColumnRecord,
 }
 
@@ -171,6 +178,7 @@ struct CellView<'a> {
     is_null: bool,
     changed: bool,
     hit: bool,
+    truncated: bool,
 }
 
 #[cfg(test)]
@@ -888,12 +896,14 @@ impl GridState {
                 })
         });
         let hit = self.find_hit(source_row, column);
+        let truncated = row.truncated.get(column).copied().unwrap_or(false);
         Some(CellView {
             source_row,
             value,
             is_null,
             changed,
             hit,
+            truncated,
         })
     }
 
@@ -1317,6 +1327,9 @@ pub fn prepare_page_with_timestamps(
                 .get(index)
                 .map_or(ColumnKind::Text, |chunk| chunk.kind),
             primary_key: column.column_key == "PRI",
+            numeric: is_numeric_type(&column.data_type),
+            timestamp_like: is_timestamp_type(&column.data_type),
+            cell_key_suffix: format!("-{index}"),
             metadata: column,
         })
         .collect();
@@ -1673,7 +1686,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
         .iter()
         .filter(|column| !state.grid_state().hidden_columns.contains(&column.name))
         .map(|column| {
-            let numeric = is_numeric_type(&column.data_type);
+            let numeric = column.numeric;
             let label = if sort_keys.len() > 1 {
                 sort_keys
                     .iter()
@@ -1713,6 +1726,9 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
             else {
                 return Cell::text("").muted();
             };
+            let Some(column) = state.grid_state().columns.get(column_index) else {
+                return Cell::text("").muted();
+            };
             let Some(view) = state.grid_state().cell_view(row, column_index) else {
                 return Cell::text("").muted();
             };
@@ -1722,18 +1738,15 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                 is_null,
                 changed,
                 hit,
+                truncated,
             } = view;
-            let numeric = state
-                .grid_state()
-                .columns
-                .get(column_index)
-                .is_some_and(|column| is_numeric_type(&column.data_type));
+            let numeric = column.numeric;
             let selected = column_index == 0
                 && state
                     .grid_state()
                     .table_state()
                     .is_selected(row_id(state, row).as_ref());
-            let cell_key = format!("grid-cell-{row}-{column_index}");
+            let cell_key = format!("grid-cell-{row}{}", column.cell_key_suffix);
             // Header and cells share one alignment: numeric columns sit at the
             // end, everything else at the start. A selected row also carries a
             // leading accent bar, pinned so it never shifts the text.
@@ -1792,16 +1805,19 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                 Vec::new()
             };
             if on_cell_open.is_some() || on_cell_intent.is_some() {
-                let raw_value = value.to_owned();
-                let content = text(display_value.to_owned())
+                let mut content = text(display_value)
                     .key(cell_key)
                     .font(value_font)
                     .color(value_color)
                     .truncate()
                     .shrink()
-                    .min_w(0.0)
-                    .help_when_truncated(raw_value)
-                    .text_highlights(highlights.clone());
+                    .min_w(0.0);
+                // The tooltip owns a full copy of the value; only a truncated
+                // preview needs it.
+                if truncated {
+                    content = content.help_when_truncated(value);
+                }
+                let content = content.text_highlights(highlights);
                 let row_index = source_row;
                 let column = column_index;
                 let content = decorate(
@@ -1809,13 +1825,16 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                         .h_full()
                         .center_y()
                         .child(content)
-                        .on_hover_change(move |state: &mut S, inside, _| {
+                        .on_hover_change(move |state: &mut S, inside, tx: &mut Tx| {
                             let grid = state.grid_state_mut();
                             if inside {
                                 grid.hovered_cell = Some((row_index, column));
                             } else if grid.hovered_cell == Some((row_index, column)) {
                                 grid.hovered_cell = None;
                             }
+                            // Hover is read only by event handlers, never by the
+                            // view, so it must not force a rebuild per cell.
+                            tx.live_only();
                         }),
                 );
                 Cell::el(with_wash(content, changed))
@@ -2412,16 +2431,12 @@ fn is_numeric_type(data_type: &str) -> bool {
 }
 
 fn default_column_width(column: &GridColumn) -> f32 {
-    let numeric = is_numeric_type(&column.data_type);
     let id_like = column.name.eq_ignore_ascii_case("id") || column.name.ends_with("_id");
-    let timestamp_like = ["timestamp", "datetime", "date", "time"]
-        .iter()
-        .any(|needle| column.data_type.to_ascii_lowercase().contains(needle));
-    if id_like && numeric {
+    if id_like && column.numeric {
         92.0
-    } else if timestamp_like {
+    } else if column.timestamp_like {
         190.0
-    } else if numeric {
+    } else if column.numeric {
         120.0
     } else {
         220.0
@@ -2623,6 +2638,57 @@ fn hash_chunk_value(
 mod tests {
     use super::*;
     use my_dbms_ffi::{ColumnChunk, ColumnKind, TableSortInput};
+
+    thread_local! {
+        static GRID_VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Counts heap allocations on the current thread while a closure runs, so
+    /// a frame's per-cell cost can be asserted without timing noise.
+    mod counting_allocator {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        pub struct Counting;
+
+        thread_local! {
+            static ENABLED: Cell<bool> = const { Cell::new(false) };
+            static ALLOCS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        fn note() {
+            ENABLED.with(|enabled| {
+                if enabled.get() {
+                    ALLOCS.with(|allocs| allocs.set(allocs.get() + 1));
+                }
+            });
+        }
+
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                note();
+                unsafe { System.alloc(layout) }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                note();
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+        }
+
+        #[global_allocator]
+        static GLOBAL: Counting = Counting;
+
+        pub fn count<T>(f: impl FnOnce() -> T) -> (T, usize) {
+            ALLOCS.with(|allocs| allocs.set(0));
+            ENABLED.with(|enabled| enabled.set(true));
+            let result = f();
+            ENABLED.with(|enabled| enabled.set(false));
+            (result, ALLOCS.with(Cell::get))
+        }
+    }
 
     #[test]
     fn table_style_selected_fill_uses_the_alpha_token() {
@@ -3060,6 +3126,161 @@ mod tests {
                 .iter()
                 .any(|element| element.text.as_deref() == Some("NULL")),
             "an empty page must not render placeholder cells"
+        );
+    }
+
+    #[test]
+    fn hovering_between_cells_keeps_the_view_build() {
+        fn ignore_sort(_: &mut CellActivationState, _: &str, _: SortDir, _: &mut Tx) {}
+        fn activation_view(
+            state: &CellActivationState,
+            cx: &mut rune::Cx<CellActivationState>,
+        ) -> El {
+            GRID_VIEW_BUILDS.with(|builds| builds.set(builds.get() + 1));
+            let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+            build_with_cell_menu_actions(
+                state,
+                &kit,
+                ignore_sort,
+                None,
+                None,
+                Some(record_open),
+                None,
+            )
+        }
+        let mut page = text_page(&[Some("alpha"), Some("beta")], &[0, 0], 0);
+        page.columns.as_mut().unwrap().push(TableColumnRecord {
+            name: "second".into(),
+            data_type: "text".into(),
+            nullable: true,
+            column_key: String::new(),
+            is_auto_increment: false,
+        });
+        page.column_chunks.push(ColumnChunk {
+            kind: ColumnKind::Text,
+            null_bitmap: vec![],
+            int64_values: vec![],
+            float64_values: vec![],
+            string_values: vec!["one".into(), "two".into()],
+            binary_values: vec![],
+            truncated_bitmap: vec![],
+        });
+        page.column_count = 2;
+        let mut grid = GridState::default();
+        grid.install_page(prepare_page("profile/db/table", &page, None).unwrap());
+        let state = CellActivationState {
+            grid,
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        let center = |runtime: &rune::Runtime<CellActivationState>, row: usize, column: usize| {
+            let key = format!("grid-cell-{row}-{column}");
+            let rect = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key.as_str()))
+                .expect("cell element")
+                .rect;
+            (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0)
+        };
+        // The first hover mounts the hover state once; crossing cells afterwards
+        // is hover-only state and must not rebuild the view.
+        let (x, y) = center(&runtime, 0, 0);
+        runtime.pointer_move(x, y);
+        runtime.frame(1.0 / 60.0);
+        let builds = GRID_VIEW_BUILDS.with(std::cell::Cell::get);
+        for (row, column) in [(0usize, 1usize), (1, 1), (0, 0)] {
+            let (x, y) = center(&runtime, row, column);
+            runtime.pointer_move(x, y);
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(runtime.state.grid.hovered_cell, Some((row, column)));
+        }
+        assert_eq!(
+            GRID_VIEW_BUILDS.with(std::cell::Cell::get),
+            builds,
+            "hover tracking must not rebuild the view"
+        );
+    }
+
+    fn wide_text_page(columns: usize, rows: usize) -> TablePageRecord {
+        let values: Vec<Option<&str>> = (0..rows).map(|_| Some("value")).collect();
+        let mut page = text_page(&values, &vec![0; rows], 0);
+        let column = page.columns.as_ref().unwrap()[0].clone();
+        let chunk = page.column_chunks[0].clone();
+        page.columns = Some(
+            (0..columns)
+                .map(|index| TableColumnRecord {
+                    name: format!("column_{index}"),
+                    ..column.clone()
+                })
+                .collect(),
+        );
+        page.column_chunks = (0..columns).map(|_| chunk.clone()).collect();
+        page.column_count = columns as u32;
+        page.page_size = rows as u32;
+        page
+    }
+
+    #[test]
+    fn one_settled_grid_frame_stays_within_its_allocation_budget() {
+        fn ignore_sort(_: &mut CellActivationState, _: &str, _: SortDir, _: &mut Tx) {}
+        fn alloc_view(state: &CellActivationState, cx: &mut rune::Cx<CellActivationState>) -> El {
+            let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+            build_with_cell_menu_actions(
+                state,
+                &kit,
+                ignore_sort,
+                None,
+                None,
+                Some(record_open),
+                None,
+            )
+        }
+        const ROWS: usize = 25;
+        const COLUMNS: usize = 8;
+        let mut grid = GridState::default();
+        grid.install_page(
+            prepare_page("profile/db/table", &wide_text_page(COLUMNS, ROWS), None).unwrap(),
+        );
+        let state = CellActivationState {
+            grid,
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        let mut runtime = rune::Runtime::new(
+            state,
+            alloc_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        runtime.frame(1.0 / 60.0);
+        let mounted_cells = runtime
+            .elements()
+            .iter()
+            .filter(|element| {
+                element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("grid-cell-"))
+            })
+            .count();
+        assert!(mounted_cells > 0, "the frame mounts cells");
+        runtime.invalidate();
+        let (_, allocations) = counting_allocator::count(|| runtime.frame(1.0 / 60.0));
+        // A cell still owns its key string and display text (plus the kit's own
+        // per-cell elements); the budget leaves room for those but not for a
+        // lowercased type or a tooltip copy per cell.
+        assert!(
+            allocations < mounted_cells * 13 + 100,
+            "{allocations} allocations for {mounted_cells} mounted cells"
         );
     }
 

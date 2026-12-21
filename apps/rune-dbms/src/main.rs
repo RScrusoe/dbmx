@@ -108,7 +108,7 @@ use my_dbms_ffi::{
     ProfileAccessMode, RecentQuickConnectRecord, TableBrowseInput, TableBrowsePreferenceRecord,
     TableFilterInput, TableFilterOperator, TablePageRecord, TableSortDirection, TableSortInput,
 };
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 use my_dbms_ffi::{ColumnChunk, ColumnKind, ProfileEngine, ProfileTlsMode, TableColumnRecord};
 use popup_guard::GuardedModal;
 use rune::{
@@ -367,6 +367,9 @@ struct State {
     databases: Vec<String>,
     recent_databases: Vec<String>,
     tables: Vec<String>,
+    /// Advances whenever `tables` is replaced, so memoised presentations (the
+    /// table sidebar) rebuild exactly when the catalog changes.
+    tables_revision: u64,
     database_search: TextEdit,
     database_chooser_highlight: Option<String>,
     table_search: TextEdit,
@@ -1205,6 +1208,13 @@ impl State {
     fn set_connection_status(&mut self, status: ConnectionStatus) {
         self.connection_status = status;
         self.connection_status_changed_at = Some(browse_refresh_host::monotonic_now());
+    }
+
+    /// Replaces the table catalog and advances its revision, so memoised
+    /// presentations rebuild exactly when the catalog changes.
+    pub(crate) fn install_tables(&mut self, tables: Vec<String>) {
+        self.tables = tables;
+        self.tables_revision = self.tables_revision.wrapping_add(1);
     }
 }
 
@@ -2472,7 +2482,7 @@ fn choose_profile(s: &mut State, id: String) {
     s.database_chooser_highlight = None;
     s.table = None;
     s.browse = browse::BrowseState::default();
-    s.tables.clear();
+    s.install_tables(Vec::new());
     s.has_page = false;
     tabs_host::navigation_changed(s);
     s.status = "Loading databases".into();
@@ -2639,7 +2649,7 @@ fn choose_database(s: &mut State, name: String) {
     s.table = None;
     tabs_host::navigation_changed(s);
     s.browse = browse::BrowseState::default();
-    s.tables.clear();
+    s.install_tables(Vec::new());
     s.has_page = false;
     s.retained_data_error = None;
     s.retained_page_status = None;
@@ -2676,10 +2686,10 @@ fn choose_database(s: &mut State, name: String) {
                         Ok(tables) => {
                             s.palette_table_catalogs
                                 .insert((profile.clone(), name.clone()), tables.clone());
-                            s.tables = table_sidebar_navigation::order_tables_with_pins(
+                            s.install_tables(table_sidebar_navigation::order_tables_with_pins(
                                 tables,
                                 &pinned_names,
-                            );
+                            ));
                             s.status = "Choose a table".into();
                             s.loading = false;
                             s.error = None;
@@ -2734,10 +2744,10 @@ fn refresh_table_catalog(s: &mut State) {
                         Ok(tables) => {
                             s.palette_table_catalogs
                                 .insert((profile.clone(), database.clone()), tables.clone());
-                            s.tables = table_sidebar_navigation::order_tables_with_pins(
+                            s.install_tables(table_sidebar_navigation::order_tables_with_pins(
                                 tables,
                                 &pinned_names,
-                            );
+                            ));
                             s.status = "Table catalog refreshed".into();
                             s.error = None;
                             s.set_connection_status(ConnectionStatus::Connected);
@@ -4719,7 +4729,7 @@ impl browse::BrowseState {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn fixture_grid_scene(s: &mut State) {
     let events = [
         "invoice.created",
@@ -4890,20 +4900,20 @@ fn fixture_grid_scene(s: &mut State) {
     tabs_host::navigation_changed(s);
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn fixture_inspector_scene(s: &mut State) {
     fixture_grid_scene(s);
     s.inspector = grid::inspector::inspect_row(&s.grid, 2);
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn fixture_scratchpad_scene(s: &mut State) {
     fixture_null_scratchpad_scene(s);
     navigation_host::capture_cell(s, 2, 2);
     s.scratchpad_open = true;
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn fixture_null_scratchpad_scene(s: &mut State) {
     let columns = vec![
         TableColumnRecord {
@@ -5006,7 +5016,7 @@ fn fixture_null_scratchpad_scene(s: &mut State) {
     s.inspector = grid::inspector::inspect_row(&s.grid, 2);
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn fixture_sql_scene(s: &mut State) {
     fixture_grid_scene(s);
     s.route = Route::Sql;
@@ -5046,7 +5056,7 @@ fn fixture_sql_scene(s: &mut State) {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn fixture_export_scene(s: &mut State) {
     fixture_grid_scene(s);
     if let Some(row) = s.grid.row_identity_at(1).map(str::to_owned) {
@@ -5055,7 +5065,7 @@ fn fixture_export_scene(s: &mut State) {
     s.export_open = true;
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn fixture_query_export_scene(s: &mut State) {
     fixture_sql_scene(s);
     if let Some(row) = s.query_grid.row_identity_at(0).map(str::to_owned) {
@@ -5064,12 +5074,12 @@ fn fixture_query_export_scene(s: &mut State) {
     s.export_open = true;
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn fixture_settings_scene(s: &mut State) {
     s.route = Route::Settings;
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn fixture_diagnostics_scene(s: &mut State) {
     *s = State::default();
     s.route = Route::Diagnostics;
@@ -5108,7 +5118,7 @@ fn fixture_diagnostics_scene(s: &mut State) {
     s.diagnostics.model.select(Some(1));
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn fixture_profile_editor_scene(s: &mut State) {
     fixture_grid_scene(s);
     s.profile_editor_session_id = 1;
@@ -5131,7 +5141,7 @@ fn fixture_profile_editor_scene(s: &mut State) {
     ));
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 const APP_SCENES: &[(&str, fn(&mut State))] = &[
     ("fixture-connections", |s| *s = connections::fixture_state()),
     ("fixture-connections-selected", |s| {
@@ -5196,7 +5206,7 @@ const APP_SCENES: &[(&str, fn(&mut State))] = &[
     ("fixture-diagnostics", fixture_diagnostics_scene),
 ];
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(any(debug_assertions, test)))]
 const APP_SCENES: &[(&str, fn(&mut State))] = &[];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
