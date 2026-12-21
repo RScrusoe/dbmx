@@ -84,10 +84,11 @@ impl CellMenuIntent {
         }
     }
 
-    /// The chord the menu shows beside this item, if it has one.
+    /// The chord the menu shows beside this item, if it has one. Copy value
+    /// deliberately has none: Cmd-C belongs to the grid's row copy, and a
+    /// menu hint must not promise a different payload.
     pub fn shortcut(self) -> Option<&'static str> {
         match self {
-            Self::CopyValue => Some("⌘C"),
             Self::InspectRow => Some("Space"),
             _ => None,
         }
@@ -398,6 +399,23 @@ mod tests {
                 assert!(browse.contains(&CellMenuIntent::OpenRelatedRow));
             }
         }
+    }
+
+    #[test]
+    fn copy_value_does_not_advertise_cmd_c_which_copies_rows() {
+        assert_eq!(CellMenuIntent::CopyValue.shortcut(), None);
+        assert_eq!(CellMenuIntent::InspectRow.shortcut(), Some("Space"));
+        let target = CellTarget {
+            table_key: "table".into(),
+            schema_generation: 1,
+            source_row: 0,
+            schema_column: 0,
+            column_identity: "column".into(),
+            column_name: "value".into(),
+            data_type: "TEXT".into(),
+            value: CellValue::Complete("cell".into()),
+        };
+        assert!(layout(&actions_for_target(&target)).copy_value);
     }
 
     #[test]

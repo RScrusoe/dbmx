@@ -34,6 +34,46 @@ fn visual_qa_snapshot_connections_landing() {
 }
 
 #[test]
+fn connections_landing_cards_stay_clear_of_the_footer_at_900() {
+    let mut runtime = rune::Runtime::new(
+        state_connections_long_names(),
+        crate::view,
+        (900.0, 620.0),
+        rune::Env::new(true, 1.0),
+    );
+    runtime.frame(0.0);
+    let elements = runtime.elements();
+    let footer = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("quick-connect-footer"))
+        .expect("quick-connect footer")
+        .rect;
+    let cards = elements
+        .iter()
+        .filter(|element| {
+            element.key.as_deref().is_some_and(|key| {
+                key.strip_prefix("quick-connect-card-").is_some_and(|rest| {
+                    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    assert!(!cards.is_empty(), "the fixture mounts recent cards");
+    for card in cards {
+        let rect = card.rect;
+        let intersects = rect[0] < footer[0] + footer[2]
+            && footer[0] < rect[0] + rect[2]
+            && rect[1] < footer[1] + footer[3]
+            && footer[1] < rect[1] + rect[3];
+        assert!(
+            !intersects,
+            "{} at {rect:?} runs under the footer {footer:?}",
+            card.key.as_deref().unwrap_or("card")
+        );
+    }
+}
+
+#[test]
 fn environment_badge_is_scoped_to_its_workspace_and_profile() {
     let mut labeled = state_connections_landing();
     let profile_id = "fixture-profile-02";

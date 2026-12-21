@@ -1030,6 +1030,39 @@ pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
         );
     }
 
+    // The primary actions sit with the hero instead of under the recent list:
+    // at 900x620 a pinned footer cut the last card row in half.
+    let first_profile = state.profiles.first().map(|profile| profile.id.clone());
+    let choose_database = Button::new("Browse databases")
+        .variant(ButtonVariant::Submit)
+        .disabled(state.profiles.is_empty() || state.loading)
+        .on_press(move |state: &mut State| {
+            if let Some(profile) = state.profile.clone().or_else(|| first_profile.clone()) {
+                if state.profile.as_deref() == Some(profile.as_str()) && !state.databases.is_empty()
+                {
+                    state.database_select_open = true;
+                } else {
+                    crate::choose_profile(state, profile);
+                }
+            }
+        })
+        .build(kit);
+    let add_connection = Button::new("Add connection")
+        .variant(ButtonVariant::Neutral)
+        .disabled(state.profile_editor.is_some())
+        .on_press(crate::open_new_profile)
+        .build(kit);
+    body = body.child(
+        row()
+            .key("quick-connect-footer")
+            .w_full()
+            .gap(10.0)
+            .flex_wrap()
+            .center_y()
+            .child(choose_database)
+            .child(add_connection),
+    );
+
     let recent_heading = row()
         .w_full()
         .center_y()
@@ -1124,39 +1157,12 @@ pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
+                    .scroll_edge_fade(18.0)
+                    .scroll_margin(18.0)
                     .child(recent_content),
             ),
     );
 
-    let first_profile = state.profiles.first().map(|profile| profile.id.clone());
-    let choose_database = Button::new("Browse databases")
-        .variant(ButtonVariant::Submit)
-        .disabled(state.profiles.is_empty() || state.loading)
-        .on_press(move |state: &mut State| {
-            if let Some(profile) = state.profile.clone().or_else(|| first_profile.clone()) {
-                if state.profile.as_deref() == Some(profile.as_str()) && !state.databases.is_empty()
-                {
-                    state.database_select_open = true;
-                } else {
-                    crate::choose_profile(state, profile);
-                }
-            }
-        })
-        .build(kit);
-    let add_connection = Button::new("Add connection")
-        .variant(ButtonVariant::Neutral)
-        .disabled(state.profile_editor.is_some())
-        .on_press(crate::open_new_profile)
-        .build(kit);
-    let footer = row()
-        .key("quick-connect-footer")
-        .w_full()
-        .gap(10.0)
-        .flex_wrap()
-        .center_y()
-        .child(choose_database)
-        .child(add_connection);
-    body = body.child(footer);
     body.w_full()
         .h_full()
         .grow(1.0)

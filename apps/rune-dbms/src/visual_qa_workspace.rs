@@ -977,6 +977,51 @@ fn visual_qa_tree_query_results_get_half_height_at_900() {
 }
 
 #[test]
+fn query_toolbar_menus_open_above_the_results_splitter() {
+    for size in [(900.0, 620.0), (1280.0, 800.0)] {
+        for (slug, open) in [
+            (
+                "query-run-menu",
+                (|state: &mut State| state.query_model.run_menu_open = true) as fn(&mut State),
+            ),
+            (
+                "query-explain-menu",
+                (|state: &mut State| state.query_model.explain_menu_open = true) as fn(&mut State),
+            ),
+            (
+                "query-export-menu",
+                (|state: &mut State| state.query_model.export_menu_open = true) as fn(&mut State),
+            ),
+        ] {
+            let mut state = state_query_results();
+            open(&mut state);
+            let mut runtime =
+                rune::Runtime::new(state, crate::view, size, rune::Env::new(true, 1.0));
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            let find = |key: &str| {
+                elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} for {slug} at {size:?}"))
+                    .rect
+            };
+            let splitter = find("sql-results-splitter");
+            let menu = find(&format!("{slug}-menu"));
+            assert!(
+                menu[1] + menu[3] <= splitter[1] + 1.0,
+                "{slug} crosses the results splitter at {size:?}: menu {menu:?}, splitter {splitter:?}"
+            );
+            let item = find(&format!("{slug}-item0"));
+            assert!(
+                item[1] >= menu[1] - 1.0 && item[1] + item[3] <= menu[1] + menu[3] + 1.0,
+                "{slug} item 0 is clipped by its menu at {size:?}: item {item:?}, menu {menu:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn visual_qa_workspace_capture() {
     use rune::tooling::{headless, Args};
 

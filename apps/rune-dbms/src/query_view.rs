@@ -35,7 +35,8 @@ use crate::grid::{inspector::InspectorValueStyle, GridState, HeaderSortScope};
 use crate::query_history::{HistoryEntry, HistoryStatus, QueryHistory, SnippetDraft};
 use rune::{col, el, row, text, Cx, El, Icon, Key, ScrollSpec, TextEdit, TextStyle, Tx};
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Select, TextInput,
+    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement, Select,
+    TextInput,
 };
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
@@ -683,9 +684,13 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
             model.run_menu_open = !model.run_menu_open;
         })
         .build(kit);
+    // The toolbar sits at the bottom of the editor pane, so its menus open
+    // upward: opening below would cross the splitter and paint under the
+    // results status row.
     let run_menu = Menu::new("query-run-menu")
         .trigger(run_menu_trigger)
         .open(model.run_menu_open)
+        .placement(Placement::TopStart)
         .min_width(220.0)
         .item(
             MenuItem::new("Run statement")
@@ -843,6 +848,7 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
     let explain_menu = Menu::new("query-explain-menu")
         .trigger(explain_menu_trigger)
         .open(model.explain_menu_open)
+        .placement(Placement::TopStart)
         .min_width(180.0)
         .item(
             MenuItem::new("Explain")
@@ -887,6 +893,7 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
     let export_menu = Menu::new("query-export-menu")
         .trigger(export_menu_trigger)
         .open(model.export_menu_open)
+        .placement(Placement::TopStart)
         .min_width(200.0)
         .item(
             MenuItem::new("Export results…")
@@ -1144,15 +1151,54 @@ pub fn status_view<H: QueryConsoleHost + CompletionHost>(
             "query-running-spinner",
         ));
     }
+    // A failed run's message is the only diagnosis the user gets, so keep a
+    // few wrapped lines, expose the full text on hover, make it selectable and
+    // offer explicit Copy / jump-to-line actions instead of one truncated line.
+    let status_copy = model.error.as_deref().unwrap_or(&model.message);
     status_row = status_row.child(
-        text(model.error.as_deref().unwrap_or(&model.message))
+        text(status_copy)
             .key("query-status-copy")
             .font(crate::theme::text::body())
             .color(status_color)
-            .w_full()
+            .grow(1.0)
             .min_w(0.0)
-            .truncate(),
+            .wrap()
+            .max_lines(3)
+            .selectable(true)
+            .help_when_truncated(status_copy),
     );
+    if let Some(error) = model.error.as_deref() {
+        let error_owned = error.to_owned();
+        status_row = status_row.child(
+            IconButton::new(&rune_theme_opencode::icons::COPY)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Copy error")
+                .help("Copy the full error message")
+                .on_press_tx(move |_: &mut H, tx: &mut Tx| tx.copy(error_owned.clone()))
+                .build(kit)
+                .key("query-copy-error"),
+        );
+        if let Some(line) = error_line_number(error) {
+            status_row = status_row.child(
+                Button::new(format!("Go to line {line}"))
+                    .variant(ButtonVariant::Ghost)
+                    .help("Put the editor caret on the line the database reported")
+                    .on_press(move |host: &mut H| {
+                        let Some(caret) =
+                            line_start_for_number(&host.query_model().editor.text, line)
+                        else {
+                            return;
+                        };
+                        let model = host.query_model_mut();
+                        model.editor.set_caret(caret);
+                        model.editor.focused = true;
+                        model.goto_line.focused = false;
+                    })
+                    .build(kit)
+                    .key("query-error-jump"),
+            );
+        }
+    }
     if model.result_is_status_page {
         status_row = status_row.child(
             text("Statement completed")
@@ -1991,6 +2037,31 @@ fn replace_editor_text_undoable(editor: &mut TextEdit, text: String, caret: usiz
         editor.insert(&text);
         editor.set_caret(caret.min(editor.text.len()));
     });
+}
+
+/// The 1-based line a database error points at, from the forms MySQL and D1
+/// use ("at line 3", "Line: 3"). Errors without a line keep no jump action.
+pub(crate) fn error_line_number(error: &str) -> Option<usize> {
+    let lower = error.to_ascii_lowercase();
+    for (index, _) in lower.match_indices("line") {
+        if lower[..index]
+            .chars()
+            .next_back()
+            .is_some_and(|character| character.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        let after = lower[index + "line".len()..].trim_start();
+        let after = after.strip_prefix(':').unwrap_or(after).trim_start();
+        let digits: String = after
+            .chars()
+            .take_while(|character| character.is_ascii_digit())
+            .collect();
+        if let Some(line) = digits.parse::<usize>().ok().filter(|line| *line > 0) {
+            return Some(line);
+        }
+    }
+    None
 }
 
 /// Return the byte offset of a 1-based line, including the final empty line
@@ -4955,6 +5026,68 @@ mod tests {
         assert!(!mounted_keys(&runtime)
             .iter()
             .any(|key| key.starts_with("query-running-spinner")));
+    }
+
+    #[test]
+    fn error_line_numbers_are_read_from_mysql_and_d1_messages() {
+        assert_eq!(error_line_number("... near 'SELEC' at line 2"), Some(2));
+        assert_eq!(error_line_number("Line: 12:5: syntax error"), Some(12));
+        assert_eq!(error_line_number("LINE 7"), Some(7));
+        assert_eq!(error_line_number("line 0"), None);
+        assert_eq!(error_line_number("online 3 is not a line"), None);
+        assert_eq!(error_line_number("syntax error near SELEC"), None);
+    }
+
+    #[test]
+    fn query_error_keeps_its_full_text_is_copyable_and_jumps_to_the_line() {
+        let error = format!(
+            "Query failed: You have an error in your SQL syntax; check the manual that \
+             corresponds to your MySQL server version for the right syntax to use near \
+             '{}' at line 2",
+            "SELEC id FROM customers WHERE note = '".to_owned() + &"x".repeat(200) + "'"
+        );
+        let mut host = QueryRunHost::default();
+        host.model.editor = TextEdit::new("SELECT 1;\nSELEC id FROM customers;");
+        host.model.error = Some(error.clone());
+        host.model.message = "Run failed.".into();
+
+        let clipboard = rune::clipboard::memory();
+        let mut runtime = Runtime::new(
+            host,
+            |state, cx| {
+                let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+                view(state, cx, &kit)
+            },
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.use_clipboard(&clipboard);
+        runtime.frame(0.0);
+
+        let status = mounted_element(&runtime, "query-status-copy");
+        assert_eq!(status.text.as_deref(), Some(error.as_str()));
+        assert_eq!(
+            status.help.as_deref(),
+            Some(error.as_str()),
+            "a clipped error keeps its full text in the tooltip"
+        );
+
+        let press = |runtime: &mut Runtime<QueryRunHost>, key: &str| {
+            let rect = mounted_element(runtime, key).rect;
+            let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+            runtime.pointer_down(point.0, point.1);
+            runtime.pointer_up(point.0, point.1);
+            runtime.frame(1.0 / 60.0);
+        };
+        press(&mut runtime, "query-copy-error");
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(error.as_str())
+        );
+
+        press(&mut runtime, "query-error-jump");
+        assert_eq!(runtime.state.model.editor.focus, "SELECT 1;\n".len());
+        assert!(runtime.state.model.editor.focused);
     }
 
     #[test]

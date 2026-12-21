@@ -5,7 +5,7 @@
 //! navigation actions; it has no persistence or database behavior.
 
 use super::scratchpad::{InvestigationScratchpad, ScratchpadEntry, ScratchpadEntryId};
-use rune::{col, row, text, Cx, El, ScrollSpec, TextStyle, Tx};
+use rune::{col, row, text, Cx, El, Key, KeyEvent, ScrollSpec, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Kit};
 
 /// The mounting host pins the panel 16pt from the window bottom. Keep the
@@ -294,6 +294,9 @@ fn entry_row<H: ScratchpadHost>(entry: &ScratchpadEntry, selected: bool, kit: &K
         .padding(6.0)
         .radius(7.0)
         .fill(selected_fill)
+        .role("button")
+        .label(format!("{}.{}", entry.table_name, entry.column_name))
+        .focusable(true)
         .on_press(move |host: &mut H| {
             host.scratchpad_panel_state_mut().selected_entry_id = Some(id);
             if let Some(entry) = host
@@ -306,8 +309,55 @@ fn entry_row<H: ScratchpadHost>(entry: &ScratchpadEntry, selected: bool, kit: &K
                 host.scratchpad_navigate(entry);
             }
         })
+        .on_key(|host: &mut H, event: &KeyEvent, tx: &mut Tx| entry_key(host, event, tx))
         .child(content)
         .child(col().gap(3.0).child(copy).child(remove))
+}
+
+/// Keyboard parity for a focused entry: arrows move the selection, Return
+/// navigates, Cmd-C copies the selected value and Delete removes it. Click
+/// behaviour stays on the row itself.
+fn entry_key<H: ScratchpadHost>(host: &mut H, event: &KeyEvent, tx: &mut Tx) -> bool {
+    let entries: Vec<ScratchpadEntry> = host.scratchpad().entries().to_vec();
+    if entries.is_empty() {
+        return false;
+    }
+    let selected = host.scratchpad_panel_state().selected_entry_id;
+    let index = selected.and_then(|id| entries.iter().position(|entry| entry.id == id));
+    match event.key {
+        Key::Down => {
+            let next = index.map_or(0, |index| (index + 1).min(entries.len() - 1));
+            host.scratchpad_panel_state_mut().selected_entry_id = Some(entries[next].id);
+            true
+        }
+        Key::Up => {
+            let previous = index.map_or(entries.len() - 1, |index| index.saturating_sub(1));
+            host.scratchpad_panel_state_mut().selected_entry_id = Some(entries[previous].id);
+            true
+        }
+        Key::Enter => {
+            if let Some(entry) = index.map(|index| entries[index].clone()) {
+                host.scratchpad_navigate(entry);
+            }
+            true
+        }
+        Key::Command('c') => {
+            let Some(entry) = index.map(|index| &entries[index]) else {
+                return false;
+            };
+            tx.copy(entry.copy_value().to_owned());
+            true
+        }
+        Key::Delete | Key::Backspace => {
+            let Some(id) = selected else {
+                return false;
+            };
+            host.scratchpad_remove_entry(id);
+            host.scratchpad_panel_state_mut().selected_entry_id = None;
+            true
+        }
+        _ => false,
+    }
 }
 
 fn id_key(id: ScratchpadEntryId) -> String {
@@ -519,6 +569,77 @@ mod tests {
         click(&mut runtime, &format!("scratchpad-entry-{}", id_key(id)));
         assert_eq!(runtime.state.ui.selected_entry_id, Some(id));
         assert_eq!(runtime.state.navigated, vec![captured]);
+    }
+
+    #[test]
+    fn mounted_entries_move_selection_with_arrows_and_copy_with_cmd_c() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let mut host = Host::default();
+        let first = entry(Some("first value"));
+        let second = entry(Some("second value"));
+        host.pad.add(first.clone());
+        host.pad.add(second.clone());
+        let clipboard = rune::clipboard::memory();
+        let mut runtime = Runtime::new(host, mounted, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.use_clipboard(&clipboard);
+        runtime.frame(0.0);
+
+        // Entries list newest first: `second` is row 0, `first` is row 1.
+        click(
+            &mut runtime,
+            &format!("scratchpad-entry-{}", id_key(first.id)),
+        );
+        assert_eq!(runtime.state.ui.selected_entry_id, Some(first.id));
+
+        runtime.key(KeyEvent {
+            key: Key::Up,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.ui.selected_entry_id, Some(second.id));
+
+        runtime.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.ui.selected_entry_id, Some(first.id));
+
+        runtime.key(KeyEvent {
+            key: Key::Command('c'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(first.copy_value())
+        );
+
+        runtime.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.navigated.last(), Some(&first));
+
+        runtime.key(KeyEvent {
+            key: Key::Delete,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.removed, vec![first.id]);
+        assert_eq!(runtime.state.ui.selected_entry_id, None);
+
+        runtime.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.ui.selected_entry_id, Some(second.id));
     }
 
     #[test]
