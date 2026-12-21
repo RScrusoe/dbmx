@@ -455,7 +455,7 @@ fn e2e_selected_export_json_with_save_dialog() {
     assert!(rt.state.export_open);
     assert!(active_key(&rt, "export-title"));
     assert!(active_key(&rt, "export-save-json"));
-    assert!(mounted_text_contains(&rt, "Export selected 1 row"));
+    assert!(mounted_text_contains(&rt, "Export 1 selected row"));
     assert!(has_role(&rt, "button"));
 
     click_key(&mut rt, "export-save-json");

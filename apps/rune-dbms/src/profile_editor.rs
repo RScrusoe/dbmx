@@ -514,7 +514,7 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
         );
     }
     body = body.child(section_heading("Profile", kit));
-    let name_field = field(
+    let name_field = field_with_error(
         "Name",
         input(
             &editor.name,
@@ -525,6 +525,7 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             |s: &mut S| &mut s.profile_editor_mut().name,
         ),
         None,
+        name_invalid.then_some("Enter a profile name."),
         kit,
     );
     let color_field = field(
@@ -660,7 +661,7 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             kit,
         );
         body = body.child(pair(engine_field, tls_field));
-        let host_field = field(
+        let host_field = field_with_error(
             "Host",
             input(
                 &editor.host,
@@ -671,9 +672,10 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
                 |s: &mut S| &mut s.profile_editor_mut().host,
             ),
             None,
+            host_invalid.then_some("Enter a MySQL host."),
             kit,
         );
-        let port_field = field(
+        let port_field = field_with_error(
             "Port",
             input(
                 &editor.port,
@@ -684,6 +686,7 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
                 |s: &mut S| &mut s.profile_editor_mut().port,
             ),
             None,
+            port_invalid.then_some("Enter a valid port."),
             kit,
         );
         body = body.child(pair(host_field, port_field));
@@ -756,7 +759,7 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
         body = body.child(engine_field);
         body = body.child(divider(kit));
         body = body.child(section_heading("Credentials", kit));
-        body = body.child(field(
+        body = body.child(field_with_error(
             "D1 database",
             input(
                 &editor.default_database,
@@ -767,6 +770,7 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
                 |s: &mut S| &mut s.profile_editor_mut().default_database,
             ),
             None,
+            database_invalid.then_some("Enter the D1 database name."),
             kit,
         ));
         body = body.child(field(
@@ -845,11 +849,17 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
         .disabled(saving)
         .on_press_tx(cancel::<S>)
         .build(kit);
-    let save_button = Button::new("Save")
-        .icon(&rune_theme_opencode::icons::CHECK)
+    let save = Button::new("Save")
         .variant(ButtonVariant::Contrast)
         .disabled(!enabled || save_blocked.is_some())
-        .on_press_tx(|s: &mut S, tx| dispatch(s, ProfileEditorAction::Save, tx))
+        .on_press_tx(|s: &mut S, tx| dispatch(s, ProfileEditorAction::Save, tx));
+    // A disabled Save must not keep the check icon that claims the form is ready.
+    let save = if enabled && save_blocked.is_none() {
+        save.icon(&rune_theme_opencode::icons::CHECK)
+    } else {
+        save
+    };
+    let save_button = save
         .build(kit)
         // Contrast's sheen has no kit colour hook; transparent stops leave the fill flat.
         .gradient(Color::TRANSPARENT, Color::TRANSPARENT);
@@ -871,7 +881,14 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
         .child(save_button);
     let mut footer = col().gap(8.0).w_full().pt(12.0);
     footer = footer.child(divider(kit));
-    if let Some(message) = &editor.validation_error {
+    // Field validation renders under its field; the footer only carries
+    // messages that have no field to sit in, plus save/test outcomes.
+    let field_owns_error = name_invalid || host_invalid || port_invalid || database_invalid;
+    if let Some(message) = editor
+        .validation_error
+        .as_ref()
+        .filter(|_| !field_owns_error)
+    {
         footer = footer.child(
             text(message.clone())
                 .key("profile-validation-error")
@@ -886,16 +903,20 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             _ => kit.c.text_muted,
         }));
     }
-    // The shadow fades in as the field list scrolls past its top edge; a
-    // latest-wins live value keeps the scroll itself free of view runs.
+    // The shadows fade in as the field list scrolls past its top edge or still
+    // has content below its bottom edge; latest-wins live values keep the
+    // scroll itself free of view runs.
     let shadow_opacity = rune::Live::new(0.0f32);
+    let fade_opacity = rune::Live::new(0.0f32);
     let shadow_follow = shadow_opacity.clone();
+    let fade_follow = fade_opacity.clone();
     let scroll = body
         .key("profile-editor-fields")
         .grow(1.0)
         .min_h(0.0)
         .on_scroll_offset(move |at: rune::ScrollPos| {
             shadow_follow.set((at.offset[1] / 8.0).clamp(0.0, 1.0));
+            fade_follow.set(((at.max[1] - at.offset[1]) / 8.0).clamp(0.0, 1.0));
         })
         .scroll(ScrollSpec {
             stick_bottom: false,
@@ -913,6 +934,13 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
                 .h(1.0)
                 .shadow(4.0, 10.0, kit.c.scrim.alpha(0.45))
                 .live_opacity(&shadow_opacity),
+        )
+        .child(
+            el().key("profile-editor-scroll-fade")
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .h(1.0)
+                .shadow(-4.0, 10.0, kit.c.scrim.alpha(0.45))
+                .live_opacity(&fade_opacity),
         );
     let panel = col()
         .key("profile-editor-panel")
@@ -1044,6 +1072,27 @@ fn field(label: &str, control: El, suffix: Option<&str>, kit: &Kit) -> El {
     field.build(kit)
 }
 
+/// A field whose validation message renders inside the field group, directly
+/// under the control it complains about.
+fn field_with_error(
+    label: &str,
+    control: El,
+    suffix: Option<&str>,
+    error: Option<&str>,
+    kit: &Kit,
+) -> El {
+    let control = match error {
+        Some(message) => col().gap(4.0).w_full().items_start().child(control).child(
+            text(message)
+                .key("profile-validation-error")
+                .font(kit.ty.small)
+                .color(kit.c.danger.fg),
+        ),
+        None => control,
+    };
+    field(label, control, suffix, kit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1162,17 +1211,21 @@ mod tests {
                     "{label} outside {size:?}: {r:?}"
                 );
             }
-            let fields = elements
+            let name_group = elements
                 .iter()
-                .find(|e| e.key.as_deref() == Some("profile-editor-fields"))
-                .unwrap()
+                .find(|e| e.role == "group" && e.label.as_deref() == Some("Name"))
+                .expect("Name field group")
                 .rect;
             let message = elements
                 .iter()
                 .find(|e| e.key.as_deref() == Some("profile-validation-error"))
-                .unwrap()
+                .expect("name validation message")
                 .rect;
-            assert!(message[1] >= fields[1] + fields[3]);
+            assert!(
+                message[1] >= name_group[1]
+                    && message[1] + message[3] <= name_group[1] + name_group[3] + 1.0,
+                "validation message {message:?} must sit inside the Name field group {name_group:?}"
+            );
         }
     }
 
@@ -2047,6 +2100,38 @@ mod tests {
         });
         runtime.frame(1.0 / 60.0);
         assert!(runtime.state.dismissed, "Escape must dismiss the dialog");
+    }
+
+    #[test]
+    fn disabled_save_drops_the_check_icon() {
+        fn save_has_check_icon(editor: ProfileEditorState) -> bool {
+            let runtime = mounted_at(editor, (900.0, 720.0));
+            let elements = runtime.elements();
+            let save = elements
+                .iter()
+                .find(|element| {
+                    element.role == "button" && element.label.as_deref() == Some("Save")
+                })
+                .expect("Save button");
+            let prefix = format!("{}/", save.path);
+            elements
+                .iter()
+                .any(|element| element.path.starts_with(&prefix) && element.role == "icon")
+        }
+
+        assert!(
+            !save_has_check_icon(ProfileEditorState::default()),
+            "a disabled Save must not claim the form is ready with a check icon"
+        );
+        let valid = ProfileEditorState::new(ProfileForm {
+            name: "Local".into(),
+            host: "db.example.test".into(),
+            ..ProfileForm::default()
+        });
+        assert!(
+            save_has_check_icon(valid),
+            "an enabled Save keeps its check icon"
+        );
     }
 
     #[test]

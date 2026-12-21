@@ -167,6 +167,7 @@ impl Action {
         match self {
             Self::NewTab => Some("New tab"),
             Self::DuplicateTab => Some("Duplicate tab"),
+            Self::OpenDatabaseChooser => Some("Open database chooser"),
             Self::AddFilter => Some("Add filter"),
             Self::ClearFilters => Some("Clear all filters"),
             Self::ToggleInspector => Some("Toggle row inspector"),

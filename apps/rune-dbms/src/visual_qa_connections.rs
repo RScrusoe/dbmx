@@ -274,6 +274,14 @@ fn profile_editor_lower_fields_scroll_into_view_while_actions_stay_reachable() {
             shadow.opacity <= 0.0,
             "the scroll shadow is hidden at the top in {name} form: {shadow:?}"
         );
+        let fade = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("profile-editor-scroll-fade"))
+            .expect("scroll fade");
+        assert!(
+            fade.opacity > 0.0,
+            "the bottom fade shows while content is clipped below in {name} form: {fade:?}"
+        );
 
         runtime.wheel(viewport[0] + 20.0, viewport[1] + 20.0, -100000.0);
         for frame in 1..12 {
@@ -300,6 +308,14 @@ fn profile_editor_lower_fields_scroll_into_view_while_actions_stay_reachable() {
         assert!(
             shadow.opacity > 0.0,
             "the scroll shadow shows once the fields scroll in {name} form: {shadow:?}"
+        );
+        let fade = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("profile-editor-scroll-fade"))
+            .expect("scroll fade");
+        assert!(
+            fade.opacity <= 0.0,
+            "the bottom fade hides at the end of the list in {name} form: {fade:?}"
         );
         let footer_labels = ["Test connection", "Cancel", "Save"];
         for label in footer_labels {

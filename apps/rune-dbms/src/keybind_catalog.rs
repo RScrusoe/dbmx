@@ -195,6 +195,14 @@ pub static CATALOG: &[Keybind] = &[
         probe: "event.is_command('k')",
     },
     Keybind {
+        action: "Open database chooser",
+        chords: &[Chord::cmd_shift("o")],
+        route: Route::Global,
+        detail: "Search this connection's databases and open one.",
+        source: "main.rs",
+        probe: "fn database_chooser_chord",
+    },
+    Keybind {
         action: "New tab",
         chords: &[Chord::cmd("t")],
         route: Route::Global,

@@ -94,6 +94,8 @@
 |text||false|false
 |text|Action|true|false
 |text||true|false
+|group|⌘⇧O|true|false
+|text||true|false
 |text|Connection|false|false
 |text||false|false
 |text|Action|false|false
@@ -459,6 +461,7 @@ key0|group||false|false
 key0|group||true|false
 key0|group||true|false
 key0|group||false|false
+key0|group||true|false
 key0|group||true|false
 key1|group||true|false
 key1|group||true|false

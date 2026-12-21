@@ -116,7 +116,7 @@ use rune::{
     TextEdit, TextStyle, Titlebar, Transition, Tx,
 };
 use rune_kit::{
-    Badge, Button, ButtonVariant, Checkbox, IconButton, IconButtonVariant, Menu, MenuItem,
+    Badge, Button, ButtonVariant, Checkbox, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
     Placement, SegmentedControl, Select, SelectAppearance, Sidebar, SidebarRow, SortDir,
     TableState, TextInput,
 };
@@ -1283,6 +1283,16 @@ fn exact_count_chord(event: &rune::KeyEvent) -> bool {
         && !event.mods.ctrl
         && (event.is_command('e')
             || matches!(&event.key, rune::Key::Text(key) if key.eq_ignore_ascii_case("e")))
+}
+
+/// Cmd/Ctrl-Shift-O opens the database chooser from anywhere.
+fn database_chooser_chord(event: &rune::KeyEvent) -> bool {
+    event.mods.cmd
+        && event.mods.shift
+        && !event.mods.alt
+        && !event.mods.ctrl
+        && (event.is_command('o')
+            || matches!(&event.key, rune::Key::Text(key) if key.eq_ignore_ascii_case("o")))
 }
 
 fn freshness_label_for(age: Duration) -> String {
@@ -4240,6 +4250,14 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         navigation_host::show_palette(s);
         return true;
     }
+    if database_chooser_chord(event) && !modal_open {
+        if s.profile.is_some() {
+            start_view::open_database_chooser(s, tx);
+        } else {
+            s.status = "Unavailable: select a connection first.".into();
+        }
+        return true;
+    }
     if navigation_host::history_shortcut(event, tx.focused()) {
         let forward = matches!(&event.key, rune::Key::Text(key) if key == "+" || key == "]");
         navigation_host::step_table_history(s, forward);
@@ -6620,19 +6638,10 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             selected_export_count(s)
         };
         let scope = grid::GridStateAccess::grid_state(s).export_column_scope();
-        let column_suffix = scope
-            .map(|columns| {
-                format!(
-                    ", {} selected column{}",
-                    columns.len(),
-                    if columns.len() == 1 { "" } else { "s" }
-                )
-            })
-            .unwrap_or_default();
-        let title = text(format!(
-            "Export {} {rows} row{}{column_suffix}",
-            if s.export_all_rows { "all" } else { "selected" },
-            if rows == 1 { "" } else { "s" }
+        let title = text(export_chooser_title(
+            s.export_all_rows,
+            rows,
+            scope.map(|columns| columns.len()),
         ))
         .font(k.ty.body)
         .color(k.c.text_base)
@@ -6703,7 +6712,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             })
             .build(&k)
             .key("export-copy-insert-sql");
-        let sql_without_primary_key = Button::new("Copy as INSERT SQL (omit primary-key columns)")
+        let sql_without_primary_key = Button::new("Copy INSERT SQL (no PK)")
             .variant(ButtonVariant::Neutral)
             .disabled(!sql_supported)
             .on_press_tx(|state: &mut State, tx: &mut Tx| {
@@ -6719,20 +6728,34 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             })
             .build(&k)
             .key("export-save-insert-sql");
-        let save_sql_without_primary_key =
-            Button::new("Export INSERT SQL (omit primary-key columns)…")
-                .variant(ButtonVariant::Neutral)
-                .disabled(!sql_supported)
-                .on_press_tx(|state: &mut State, tx: &mut Tx| {
-                    save_selected_export(state, tx, grid::TypedExportFormat::InsertSql, false)
-                })
-                .build(&k)
-                .key("export-save-insert-sql-without-primary-key");
+        let save_sql_without_primary_key = Button::new("Export INSERT SQL (no PK)…")
+            .variant(ButtonVariant::Neutral)
+            .disabled(!sql_supported)
+            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                save_selected_export(state, tx, grid::TypedExportFormat::InsertSql, false)
+            })
+            .build(&k)
+            .key("export-save-insert-sql-without-primary-key");
         let close = Button::new("Done")
             .variant(ButtonVariant::Ghost)
             .on_press(|state: &mut State| state.export_open = false)
             .build(&k)
             .key("export-close");
+        let copy_grid = export_button_grid(vec![
+            Some(csv),
+            Some(json),
+            Some(markdown),
+            current_view_sql,
+            Some(sql),
+            Some(sql_without_primary_key),
+        ]);
+        let save_grid = export_button_grid(vec![
+            Some(save_csv),
+            Some(save_json),
+            Some(save_markdown),
+            Some(save_sql),
+            Some(save_sql_without_primary_key),
+        ]);
         overlays.push(
             rune::el()
                 .key("export-scrim")
@@ -6753,7 +6776,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .child(
                     col()
                         .key("export-panel")
-                        .w(420.0)
+                        .w(520.0)
                         .gap(10.0)
                         .padding(18.0)
                         .radius(12.0)
@@ -6766,21 +6789,18 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                         .shadow(18.0, 36.0, k.c.scrim.alpha(0.45))
                         .transition(Transition::scale(0.97).combined(Transition::opacity()))
                         .child(title)
-                        .child(headers)
-                        .child(if let Some(button) = current_view_sql {
-                            button
-                        } else {
-                            rune::el()
-                        })
-                        .child(csv)
-                        .child(json)
-                        .child(row().gap(8.0).child(markdown).child(save_markdown))
-                        .child(save_csv)
-                        .child(save_json)
-                        .child(sql)
-                        .child(sql_without_primary_key)
-                        .child(save_sql)
-                        .child(save_sql_without_primary_key)
+                        .child(export_section(
+                            "Copy",
+                            "export-section-copy",
+                            col().gap(8.0).w_full().child(headers).child(copy_grid),
+                            &k,
+                        ))
+                        .child(export_section(
+                            "Save to file",
+                            "export-section-save",
+                            save_grid,
+                            &k,
+                        ))
                         .child(
                             if sql_supported {
                                 text("INSERT targets the current table")
@@ -6833,6 +6853,55 @@ fn export_rows_label(state: &State) -> &'static str {
     } else {
         "selected rows"
     }
+}
+
+/// "Export 1 selected row", "Export 3 selected rows", "Export all 12 rows",
+/// with the picked-column scope appended when the grid has one.
+fn export_chooser_title(export_all: bool, rows: usize, columns: Option<usize>) -> String {
+    let scope = if export_all {
+        format!("all {rows}")
+    } else {
+        format!("{rows} selected")
+    };
+    let column_suffix = columns.map_or_else(String::new, |columns| {
+        format!(
+            ", {columns} selected column{}",
+            if columns == 1 { "" } else { "s" }
+        )
+    });
+    format!(
+        "Export {scope} row{}{column_suffix}",
+        if rows == 1 { "" } else { "s" }
+    )
+}
+
+/// A fixed two-column grid of export buttons. `None` entries are skipped and a
+/// lone last button keeps half a row, so every row lines up.
+fn export_button_grid(buttons: Vec<Option<El>>) -> El {
+    let mut grid = col().gap(8.0).w_full();
+    let mut pending: Vec<El> = Vec::new();
+    for button in buttons.into_iter().flatten() {
+        pending.push(button);
+        if pending.len() == 2 {
+            grid = grid.child(export_button_row(std::mem::take(&mut pending)));
+        }
+    }
+    if !pending.is_empty() {
+        grid = grid.child(export_button_row(pending));
+    }
+    grid
+}
+
+fn export_button_row(buttons: Vec<El>) -> El {
+    row().w_full().gap(8.0).equal_columns(2).children(buttons)
+}
+
+fn export_section(title: &str, key: &'static str, content: El, k: &Kit) -> El {
+    col()
+        .gap(6.0)
+        .w_full()
+        .child(text(title).key(key).font(k.ty.small).color(k.c.text_muted))
+        .child(content)
 }
 
 fn set_selected_export_error(state: &mut State, message: String) {
@@ -17171,7 +17240,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             title.text.as_deref(),
-            Some("Export selected 1 row, 1 selected column")
+            Some("Export 1 selected row, 1 selected column")
         );
         runtime.state.grid.clear_column_selection();
         runtime.frame(1.0 / 60.0);
@@ -17180,7 +17249,24 @@ mod tests {
             .into_iter()
             .find(|element| element.key.as_deref() == Some("export-title"))
             .unwrap();
-        assert_eq!(title.text.as_deref(), Some("Export selected 1 row"));
+        assert_eq!(title.text.as_deref(), Some("Export 1 selected row"));
+    }
+
+    #[test]
+    fn selected_export_title_pluralizes_rows() {
+        assert_eq!(
+            export_chooser_title(false, 1, None),
+            "Export 1 selected row"
+        );
+        assert_eq!(
+            export_chooser_title(false, 4, None),
+            "Export 4 selected rows"
+        );
+        assert_eq!(export_chooser_title(true, 4, None), "Export all 4 rows");
+        assert_eq!(
+            export_chooser_title(false, 2, Some(3)),
+            "Export 2 selected rows, 3 selected columns"
+        );
     }
 
     #[test]
@@ -19034,6 +19120,59 @@ mod database_chooser_runtime_tests {
     }
 
     #[test]
+    fn chooser_header_is_sentence_case_and_has_no_done_button() {
+        let mut state = chooser_state();
+        state.recent_databases = vec!["tenant_03".into()];
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let dialog = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("database-chooser-dialog"))
+            .expect("chooser dialog");
+        assert_eq!(dialog.label.as_deref(), Some("Choose database"));
+        assert!(elements
+            .iter()
+            .any(|element| element.text.as_deref() == Some("Choose database")));
+        assert!(elements
+            .iter()
+            .any(|element| element.text.as_deref() == Some("Recently used")));
+        assert!(elements
+            .iter()
+            .any(|element| element.text.as_deref() == Some("All databases")));
+        assert!(!elements
+            .iter()
+            .any(|element| element.text.as_deref() == Some("Choose Database")));
+        assert!(
+            !elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("database-chooser-done")),
+            "Enter or a click chooses; a Done button would be a second way"
+        );
+    }
+
+    #[test]
+    fn command_shift_o_opens_the_chooser() {
+        let mut state = connections::fixture_state();
+        state.profile = Some("fixture-profile-01".into());
+        state.databases = vec!["tenant_01".into()];
+        tabs_host::initialize(&mut state, None);
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        let mut event = KeyEvent {
+            key: Key::Command('o'),
+            mods: Default::default(),
+        };
+        event.mods.cmd = true;
+        event.mods.shift = true;
+        runtime.key(event);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.database_select_open);
+        assert!(runtime.state.database_search.focused);
+    }
+
+    #[test]
     fn mounted_chooser_shows_loading_and_retryable_catalog_failure() {
         let mut state = chooser_state();
         state.database_catalog_loading = true;
@@ -19140,7 +19279,7 @@ mod database_chooser_runtime_tests {
             );
             mounted.frame(0.0);
             let json = mounted.accessibility_json();
-            assert!(json.to_string().contains("Choose Database"));
+            assert!(json.to_string().contains("Choose database"));
             assert!(json.to_string().contains("Search databases"));
             assert!(json.to_string().contains("tenant_02"));
             std::fs::write(

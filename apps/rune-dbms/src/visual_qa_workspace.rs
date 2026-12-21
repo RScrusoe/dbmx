@@ -591,6 +591,13 @@ fn state_database_chooser_search_results() -> State {
     state
 }
 
+fn state_database_chooser_recent() -> State {
+    let mut state = state_database_chooser_ready();
+    state.recent_databases = vec!["tenant_07".into(), "tenant_03".into()];
+    state.database_chooser_highlight = Some("tenant_07".into());
+    state
+}
+
 #[test]
 fn visual_qa_snapshot_query_idle() {
     assert_element_tree_snapshot(
@@ -1055,6 +1062,7 @@ fn visual_qa_workspace_capture() {
             "database-chooser-search-results",
             state_database_chooser_search_results,
         ),
+        ("database-chooser-recent", state_database_chooser_recent),
     ];
 
     for (width, height) in [(900u32, 620u32), (1280u32, 800u32)] {
@@ -1214,7 +1222,9 @@ fn visual_qa_workspace_capture() {
                         .iter()
                         .any(|e| e.key.as_deref() == Some("database-chooser-retry")));
                 }
-                "database-chooser-ready" | "database-chooser-search-results" => {
+                "database-chooser-ready"
+                | "database-chooser-search-results"
+                | "database-chooser-recent" => {
                     let node = elements
                         .iter()
                         .find(|e| e.key.as_deref() == Some("database-chooser-list"))
@@ -1229,6 +1239,11 @@ fn visual_qa_workspace_capture() {
                         })
                         .count();
                     assert!(rows > 0, "database chooser should show synthetic results");
+                    if *slug == "database-chooser-recent" {
+                        assert!(elements
+                            .iter()
+                            .any(|e| e.text.as_deref() == Some("Recently used")));
+                    }
                 }
                 _ => {}
             }

@@ -4,8 +4,8 @@
 //! stay meaningful; only the composition and visual weight change.
 
 use my_dbms_ffi::{TableFilterInput, TableFilterOperator};
-use rune::{col, icon, row, text, El, Icon, TextStyle, Tx};
-use rune_kit::{Button, ButtonVariant, Kit};
+use rune::{col, icon, row, spacer, text, El, Icon, TextStyle, Tx};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 
 use crate::{
     cancel_and_load_without_filters, profile_actions_host, request_table_page,
@@ -15,6 +15,45 @@ use crate::{
 const CARD_MAX_WIDTH: f32 = 560.0;
 const MAX_FILTER_LINES: usize = 4;
 const MAX_VALUE_CHARS: usize = 48;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryAction {
+    StopWithoutFilters,
+    Retry,
+    RetryWithoutFilters,
+    Reconnect,
+}
+
+/// The card's recovery actions, each with its button weight. Exactly one is
+/// primary (`Submit`): a dead connection makes Reconnect primary and demotes
+/// the retries, which cannot succeed until the connection is back.
+fn recovery_plan(
+    slow: bool,
+    failed: bool,
+    connection_down: bool,
+    has_applied_filters: bool,
+) -> Vec<(RecoveryAction, ButtonVariant)> {
+    if slow {
+        let mut plan = vec![(RecoveryAction::StopWithoutFilters, ButtonVariant::Submit)];
+        if connection_down {
+            plan.push((RecoveryAction::Reconnect, ButtonVariant::Neutral));
+        }
+        return plan;
+    }
+    let retry_weight = if connection_down {
+        ButtonVariant::Neutral
+    } else {
+        ButtonVariant::Submit
+    };
+    let mut plan = vec![(RecoveryAction::Retry, retry_weight)];
+    if failed && has_applied_filters {
+        plan.push((RecoveryAction::RetryWithoutFilters, ButtonVariant::Neutral));
+    }
+    if connection_down {
+        plan.insert(0, (RecoveryAction::Reconnect, ButtonVariant::Submit));
+    }
+    plan
+}
 
 pub(crate) fn view(s: &State, k: &Kit) -> El {
     let loading = s.loading;
@@ -34,10 +73,10 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
         )
     } else if loading {
         "Loading the first page of this table…".to_owned()
-    } else if !s.status.trim().is_empty() {
-        s.status.clone()
     } else if failed {
         "Check the connection or saved filters, then try again.".to_owned()
+    } else if !s.status.trim().is_empty() {
+        s.status.clone()
     } else {
         "No page has been loaded for this table.".to_owned()
     };
@@ -75,6 +114,16 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
             .wrap()
             .key("browse-page-detail"),
     );
+    // The status is a breadcrumb, not a second title: keep it small and faint.
+    if failed && !s.status.trim().is_empty() {
+        body = body.child(
+            text(s.status.clone())
+                .key("browse-page-status")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap(),
+        );
+    }
 
     if let Some(error) = s.error.as_deref() {
         body = body.child(
@@ -98,6 +147,22 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
                         .selectable(true)
                         .selection_color(crate::theme::selection(k))
                         .key("browse-page-error"),
+                )
+                .child(spacer())
+                .child(
+                    IconButton::new(&rune_theme_opencode::icons::COPY)
+                        .label("Copy error")
+                        .help("Copy the error text")
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                            if let Some(error) = state.error.clone() {
+                                tx.copy(error);
+                                state.status = "Error copied".into();
+                            }
+                        })
+                        .build(k)
+                        .key("browse-page-copy-error"),
                 ),
         );
     }
@@ -106,66 +171,51 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
         body = body.child(applied_filters(s, k, slow));
     }
 
+    let connection_down = matches!(
+        s.connection_status,
+        ConnectionStatus::Disconnected | ConnectionStatus::Failed
+    );
+    let reconnect = |variant: ButtonVariant| {
+        Button::new("Reconnect")
+            .variant(variant)
+            .help("Reconnect this profile")
+            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                if let Some(profile) = state.profile.clone() {
+                    profile_actions_host::request_reconnect(state, &profile, tx);
+                }
+            })
+            .build(k)
+            .key("browse-page-reconnect")
+    };
     let mut actions = row().gap(8.0).flex_wrap();
-    if slow {
-        actions = actions.child(
-            Button::new("Stop and load without filters")
-                .variant(ButtonVariant::Submit)
+    for (action, variant) in recovery_plan(
+        slow,
+        failed,
+        connection_down,
+        !s.browse.filters.is_empty() || s.browse.sort.is_some(),
+    ) {
+        let button = match action {
+            RecoveryAction::StopWithoutFilters => Button::new("Stop and load without filters")
+                .variant(variant)
                 .on_press(cancel_and_load_without_filters)
                 .build(k)
                 .key("load-without-filters"),
-        );
-    } else {
-        actions = actions.child(
-            Button::new("Retry loading table")
-                .variant(ButtonVariant::Submit)
+            RecoveryAction::Retry => Button::new("Retry loading table")
+                .variant(variant)
                 .disabled(loading)
                 .on_press(|state: &mut State| {
                     request_table_page(state, false, state.browse.sort.clone())
                 })
                 .build(k)
                 .key("browse-page-retry"),
-        );
-        if failed && (!s.browse.filters.is_empty() || s.browse.sort.is_some()) {
-            actions = actions.child(
-                Button::new("Retry without filters")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(retry_without_filters)
-                    .build(k)
-                    .key("browse-page-retry-without-filters"),
-            );
-        }
-    }
-    if s.error.is_some() {
-        actions = actions.child(
-            Button::new("Copy error")
-                .variant(ButtonVariant::Neutral)
-                .on_press_tx(|state: &mut State, tx: &mut Tx| {
-                    if let Some(error) = state.error.clone() {
-                        tx.copy(error);
-                        state.status = "Error copied".into();
-                    }
-                })
+            RecoveryAction::RetryWithoutFilters => Button::new("Retry without filters")
+                .variant(variant)
+                .on_press(retry_without_filters)
                 .build(k)
-                .key("browse-page-copy-error"),
-        );
-    }
-    if matches!(
-        s.connection_status,
-        ConnectionStatus::Disconnected | ConnectionStatus::Failed
-    ) {
-        actions = actions.child(
-            Button::new("Reconnect")
-                .variant(ButtonVariant::Neutral)
-                .help("Reconnect this profile")
-                .on_press_tx(|state: &mut State, tx: &mut Tx| {
-                    if let Some(profile) = state.profile.clone() {
-                        profile_actions_host::request_reconnect(state, &profile, tx);
-                    }
-                })
-                .build(k)
-                .key("browse-page-reconnect"),
-        );
+                .key("browse-page-retry-without-filters"),
+            RecoveryAction::Reconnect => reconnect(variant),
+        };
+        actions = actions.child(button);
     }
     body = body.child(actions);
 
@@ -565,5 +615,68 @@ mod tests {
         assert!(elements
             .iter()
             .any(|element| element.key.as_deref() == Some("browse-page-retry-without-filters")));
+    }
+
+    #[test]
+    fn dead_connection_makes_reconnect_the_only_primary_recovery() {
+        let plan = recovery_plan(false, true, true, true);
+        assert_eq!(
+            plan.first(),
+            Some(&(RecoveryAction::Reconnect, ButtonVariant::Submit))
+        );
+        assert_eq!(
+            plan.iter()
+                .filter(|(_, variant)| *variant == ButtonVariant::Submit)
+                .count(),
+            1,
+            "a dead connection offers exactly one primary action: {plan:?}"
+        );
+        assert!(plan
+            .iter()
+            .any(|(action, _)| *action == RecoveryAction::RetryWithoutFilters));
+    }
+
+    #[test]
+    fn live_connection_keeps_retry_primary() {
+        let plan = recovery_plan(false, true, false, true);
+        assert_eq!(
+            plan.first(),
+            Some(&(RecoveryAction::Retry, ButtonVariant::Submit))
+        );
+        assert_eq!(
+            plan.iter()
+                .filter(|(_, variant)| *variant == ButtonVariant::Submit)
+                .count(),
+            1
+        );
+        assert!(!plan
+            .iter()
+            .any(|(action, _)| *action == RecoveryAction::Reconnect));
+    }
+
+    #[test]
+    fn failed_state_puts_copy_error_on_the_error_row() {
+        let mut host = scene(0, Some("connection refused"));
+        host.state.connection_status = ConnectionStatus::Disconnected;
+        let mut runtime = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let error = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("browse-page-error"))
+            .expect("error text")
+            .rect;
+        let copy = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("browse-page-copy-error"))
+            .expect("copy error icon")
+            .rect;
+        assert!(
+            copy[1] >= error[1] - 1.0 && copy[1] <= error[1] + error[3] + 1.0,
+            "copy error belongs to the error row: copy {copy:?} vs error {error:?}"
+        );
+        assert!(elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some("browse-page-reconnect")));
     }
 }

@@ -47,7 +47,7 @@ fn e2e_connect_profile_to_browse_via_clicks() {
     assert_eq!(h.rt.state.connection_status, ConnectionStatus::Connected);
     assert_eq!(h.rt.state.databases, ["tenant_01", "tenant_02"]);
     let dialog = h.assert_mounted("database-chooser-dialog", "dialog");
-    assert_eq!(dialog.label.as_deref(), Some("Choose Database"));
+    assert_eq!(dialog.label.as_deref(), Some("Choose database"));
     let list = h.assert_mounted("database-chooser-list", "listbox");
     assert_eq!(list.label.as_deref(), Some("Databases"));
     h.assert_mounted("database-row-0", "option");
@@ -144,7 +144,7 @@ fn e2e_choose_database_and_table_by_pointer() {
     h.click_key("database-select-trigger");
     assert!(h.rt.state.database_select_open);
     let dialog = h.assert_mounted("database-chooser-dialog", "dialog");
-    assert_eq!(dialog.label.as_deref(), Some("Choose Database"));
+    assert_eq!(dialog.label.as_deref(), Some("Choose database"));
     h.assert_mounted("database-chooser-list", "listbox");
     let option = h.assert_mounted("database-row-1", "option");
     assert_eq!(option.label.as_deref(), Some("tenant_02"));

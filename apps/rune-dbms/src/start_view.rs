@@ -2,7 +2,7 @@
 use crate::popup_guard::GuardedModal;
 use crate::*;
 
-fn open_database_chooser(s: &mut State, tx: &mut rune::Tx) {
+pub(super) fn open_database_chooser(s: &mut State, tx: &mut rune::Tx) {
     crate::popup_guard::opened(tx);
     s.database_select_open = true;
     s.database_search.focused = true;
@@ -443,10 +443,10 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
         }
     };
     if recent_count > 0 {
-        add_section(&mut rows, "Recently Used", &names[..recent_count]);
+        add_section(&mut rows, "Recently used", &names[..recent_count]);
     }
     if names.len() > recent_count {
-        add_section(&mut rows, "All Databases", &names[recent_count..]);
+        add_section(&mut rows, "All databases", &names[recent_count..]);
     }
     if s.database_catalog_loading || s.database_catalog_error.is_some() {
         rows = col()
@@ -512,7 +512,7 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
             col()
                 .gap(3.0)
                 .child(
-                    text("Choose Database")
+                    text("Choose database")
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base),
                 )
@@ -527,14 +527,6 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
                     .font(k.ty.small)
                     .color(k.c.text_muted),
                 ),
-        )
-        .child(spacer())
-        .child(
-            Button::new("Done")
-                .variant(ButtonVariant::Submit)
-                .on_press(commit_database_chooser)
-                .build(k)
-                .key("database-chooser-done"),
         );
     let search_row = row()
         .w_full()
@@ -552,7 +544,7 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
     let mut panel = col()
         .key("database-chooser-dialog")
         .role("dialog")
-        .label("Choose Database")
+        .label("Choose database")
         .description("Search cached databases and choose one for this connection.")
         .w(620.0)
         .max_w(680.0)
@@ -1624,6 +1616,18 @@ mod table_sidebar_tests {
             database_chooser_names(&state),
             ["north_multitenant", "north_multitenant_resume"],
             "the recent section yields to ranked matches while typing"
+        );
+    }
+
+    #[test]
+    fn recent_databases_listed_first() {
+        let mut state = State::default();
+        state.databases = vec!["alpha".into(), "beta".into(), "gamma".into()];
+        state.recent_databases = vec!["gamma".into(), "beta".into()];
+        assert_eq!(
+            database_chooser_names(&state),
+            ["gamma", "beta", "alpha"],
+            "recent databases lead the chooser, then the rest of the catalog"
         );
     }
 
