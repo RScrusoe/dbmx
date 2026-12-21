@@ -488,6 +488,10 @@ mod history_shortcut_tests {
 }
 
 pub(super) fn show_palette(state: &mut State) {
+    show_palette_in(state, Layer::Default);
+}
+
+fn show_palette_in(state: &mut State, layer: Layer) {
     cache_active_catalogs(state);
     next_generation(&mut state.palette_generation);
     state.palette_open = true;
@@ -495,8 +499,23 @@ pub(super) fn show_palette(state: &mut State) {
     state.palette_loading = false;
     state.palette_ui = CommandPaletteViewState::default();
     state.palette_ui.query.focused = true;
-    state.palette_layer = Layer::Default;
+    state.palette_layer = layer;
     rerank(state);
+}
+
+/// Cmd-P: the palette opens on this database's tables, so quick switching
+/// never leaves the table layer. Without a database it is the usual palette.
+pub(super) fn show_table_palette(state: &mut State) {
+    let layer = match (&state.profile, &state.database) {
+        (Some(profile_id), Some(database)) => Layer::Tables {
+            database: Database {
+                profile_id: profile_id.clone(),
+                name: database.clone(),
+            },
+        },
+        _ => Layer::Default,
+    };
+    show_palette_in(state, layer);
 }
 
 fn switch_layer(state: &mut State, layer: Layer) {
@@ -1353,6 +1372,14 @@ impl CommandPaletteHost for State {
                         self.status =
                             "Unavailable: select a database before changing tables.".into();
                     }
+                }
+                Action::PreviousTable => {
+                    self.palette_dismiss();
+                    crate::table_sidebar_navigation::step_table(self, false);
+                }
+                Action::NextTable => {
+                    self.palette_dismiss();
+                    crate::table_sidebar_navigation::step_table(self, true);
                 }
                 Action::RefreshPage => {
                     if let Some(table) = self.table.clone() {

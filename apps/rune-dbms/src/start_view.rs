@@ -318,20 +318,40 @@ pub(super) fn retain_database_chooser_highlight(s: &mut State) {
     }
 }
 
-fn move_database_chooser_highlight(s: &mut State, down: bool, tx: &mut Tx) {
-    let names = database_chooser_names(s);
-    if names.is_empty() {
-        return;
-    }
+/// Rows one Page Up/Down moves the chooser highlight, matching a screen of
+/// the default dialog viewport.
+const DATABASE_CHOOSER_PAGE_ROWS: usize = 10;
+
+/// The row a chooser key moves to, mirroring Rune's combobox: Page Up/Down
+/// page, Home/End jump only while the search is empty (with text they belong
+/// to the field's caret), and Up/Down walk one row with the ends clamping.
+fn database_chooser_index(s: &State, names: &[String], event: &rune::KeyEvent) -> Option<usize> {
+    let last = names.len().checked_sub(1)?;
     let current = s
         .database_chooser_highlight
         .as_ref()
         .and_then(|highlight| names.iter().position(|name| name == highlight));
-    let index = if down {
-        current.map_or(0, |index| (index + 1).min(names.len() - 1))
-    } else {
-        current.map_or(names.len() - 1, |index| index.saturating_sub(1))
-    };
+    Some(match event.key {
+        rune::Key::Down => current.map_or(0, |index| (index + 1).min(last)),
+        rune::Key::Up => current.map_or(last, |index| index.saturating_sub(1)),
+        rune::Key::PageDown => current
+            .unwrap_or(0)
+            .saturating_add(DATABASE_CHOOSER_PAGE_ROWS)
+            .min(last),
+        rune::Key::PageUp => current
+            .unwrap_or(0)
+            .saturating_sub(DATABASE_CHOOSER_PAGE_ROWS),
+        rune::Key::Home if s.database_search.text.is_empty() => 0,
+        rune::Key::End if s.database_search.text.is_empty() => last,
+        _ => return None,
+    })
+}
+
+fn move_database_chooser_highlight(s: &mut State, index: usize, tx: &mut Tx) {
+    let names = database_chooser_names(s);
+    if index >= names.len() {
+        return;
+    }
     s.database_chooser_highlight = Some(names[index].clone());
     tx.scroll_into_view_in("database-chooser-list", format!("database-row-{index}"));
 }
@@ -356,15 +376,12 @@ fn database_chooser_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> b
     if event.mods.cmd || event.mods.ctrl || event.mods.shift {
         return false;
     }
+    let names = database_chooser_names(s);
+    if let Some(index) = database_chooser_index(s, &names, event) {
+        move_database_chooser_highlight(s, index, tx);
+        return true;
+    }
     match event.key {
-        rune::Key::Up => {
-            move_database_chooser_highlight(s, false, tx);
-            true
-        }
-        rune::Key::Down => {
-            move_database_chooser_highlight(s, true, tx);
-            true
-        }
         rune::Key::Enter => {
             commit_database_chooser(s);
             true
@@ -1783,6 +1800,68 @@ mod table_sidebar_tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.database.as_deref(), Some("fixture_archive"));
         assert!(!rt.state.database_select_open);
+    }
+
+    #[test]
+    fn chooser_pages_and_ends_only_with_an_empty_search_and_escape_returns_focus() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.databases = (0..30).map(|index| format!("db_{index:02}")).collect();
+        state.database = Some("db_00".into());
+        state.recent_databases.clear();
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let trigger = rect_for(&rt, "database-select-trigger");
+        let (x, y) = (trigger[0] + trigger[2] / 2.0, trigger[1] + trigger[3] / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.database_select_open);
+        let press = |rt: &mut Runtime<State>, key: Key| {
+            rt.key(KeyEvent {
+                key,
+                mods: Default::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        };
+        let highlight = |rt: &Runtime<State>| rt.state.database_chooser_highlight.clone();
+        assert_eq!(highlight(&rt).as_deref(), Some("db_00"));
+        press(&mut rt, Key::PageDown);
+        assert_eq!(highlight(&rt).as_deref(), Some("db_10"));
+        press(&mut rt, Key::PageDown);
+        assert_eq!(highlight(&rt).as_deref(), Some("db_20"));
+        press(&mut rt, Key::PageUp);
+        assert_eq!(highlight(&rt).as_deref(), Some("db_10"));
+        press(&mut rt, Key::End);
+        assert_eq!(highlight(&rt).as_deref(), Some("db_29"));
+        press(&mut rt, Key::Home);
+        assert_eq!(highlight(&rt).as_deref(), Some("db_00"));
+
+        // With search text, Home and End stay the field's caret keys.
+        for character in "db_2".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(character.to_string()),
+                mods: Default::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(highlight(&rt), None, "the stale highlight is cleared");
+        press(&mut rt, Key::Home);
+        assert_eq!(highlight(&rt), None);
+        press(&mut rt, Key::End);
+        assert_eq!(highlight(&rt), None);
+
+        press(&mut rt, Key::Escape);
+        assert!(!rt.state.database_select_open);
+        assert_eq!(
+            rt.elements()
+                .into_iter()
+                .find(|element| element.focused)
+                .and_then(|element| element.key)
+                .as_deref(),
+            Some("database-select-trigger"),
+            "Escape gives focus back to the database trigger"
+        );
     }
 
     #[test]

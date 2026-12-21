@@ -499,10 +499,60 @@ pub(super) fn visible_names(state: &State) -> Vec<String> {
 const PAGE_ROWS: usize = 10;
 
 pub(super) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if !matches!(tx.focused(), Some("table-sidebar-list")) {
+    match tx.focused() {
+        Some("table-sidebar-list") => {
+            handle_key(state, event, tx) || handle_list_key(state, event, tx)
+        }
+        Some("browse-grid") => grid_table_chord(state, event, tx),
+        _ => false,
+    }
+}
+
+/// Option-Up/Down in the browse grid steps to the previous/next table of the
+/// sidebar list. The filter value claims Option-Down and the SQL editor claims
+/// Option-Up/Down, so the chord only exists while the grid owns the keyboard.
+fn grid_table_chord(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    let mods = event.mods;
+    if !mods.alt || mods.cmd || mods.ctrl || mods.shift || mods.logo {
         return false;
     }
-    handle_key(state, event, tx) || handle_list_key(state, event, tx)
+    let forward = match event.key {
+        Key::Up => false,
+        Key::Down => true,
+        _ => return false,
+    };
+    if step_table(state, forward) {
+        // Choosing a table rebuilds the browse surface; land focus back on the
+        // grid once its new tree is mounted so the next chord still reaches it.
+        tx.focus_when_shown("browse-grid", false);
+    }
+    true
+}
+
+/// Moves the open table one position in the sidebar list. Returns whether it
+/// switched; the ends clamp exactly like the sidebar's own Up/Down walk.
+pub(crate) fn step_table(state: &mut State, forward: bool) -> bool {
+    if state.route != crate::Route::Browse || state.profile_editor.is_some() {
+        return false;
+    }
+    let names = visible_names(state);
+    if names.len() < 2 {
+        return false;
+    }
+    let current = state
+        .table
+        .as_ref()
+        .and_then(|table| names.iter().position(|name| name == table));
+    let index = match current {
+        Some(index) if forward => (index + 1).min(names.len() - 1),
+        Some(index) => index.saturating_sub(1),
+        None => 0,
+    };
+    if Some(index) == current {
+        return false;
+    }
+    crate::choose_table(state, names[index].clone(), false);
+    true
 }
 
 /// Keys only the focused list owns. The search field keeps Home/End for its

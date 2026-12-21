@@ -164,6 +164,7 @@ quick-connect-card-4-host|text||true|false
 quick-connect-card-4-last-used|text||true|false
 quick-connect-card-4-name|text||true|false
 quick-connect-footer|group||true|false
+quick-connect-grid|list|Recent destinations|true|false
 quick-connect-hero|group||true|false
 quick-connect-hero-icon|group||true|false
 quick-connect-landing|group||true|false

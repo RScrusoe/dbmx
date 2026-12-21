@@ -90,6 +90,8 @@ pub enum Action {
     Back,
     Forward,
     ChangeTable,
+    PreviousTable,
+    NextTable,
     RefreshPage,
     ReloadTables,
     AddFilter,
@@ -109,7 +111,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 26] = [
         Self::BrowseTable,
         Self::RecentTables,
         Self::OpenDatabaseChooser,
@@ -118,6 +120,8 @@ impl Action {
         Self::Back,
         Self::Forward,
         Self::ChangeTable,
+        Self::PreviousTable,
+        Self::NextTable,
         Self::RefreshPage,
         Self::ReloadTables,
         Self::AddFilter,
@@ -146,6 +150,8 @@ impl Action {
             | Self::Back
             | Self::Forward => Group::Navigate,
             Self::ChangeTable
+            | Self::PreviousTable
+            | Self::NextTable
             | Self::RefreshPage
             | Self::ReloadTables
             | Self::AddFilter
@@ -171,6 +177,9 @@ impl Action {
             Self::OpenDatabaseChooser => Some("Open database chooser"),
             Self::AddFilter => Some("Add filter"),
             Self::ClearFilters => Some("Clear all filters"),
+            Self::ChangeTable => Some("Quick table jump"),
+            Self::PreviousTable => Some("Previous table"),
+            Self::NextTable => Some("Next table"),
             Self::ToggleInspector => Some("Toggle row inspector"),
             Self::Back | Self::Forward => Some("Back / forward through table history"),
             Self::OpenDiagnostics => Some("Toggle diagnostics"),
@@ -189,6 +198,8 @@ impl Action {
             Self::Back => "Back",
             Self::Forward => "Forward",
             Self::ChangeTable => "Change table…",
+            Self::PreviousTable => "Previous table",
+            Self::NextTable => "Next table",
             Self::RefreshPage => "Refresh page",
             Self::ReloadTables => "Reload tables",
             Self::AddFilter => "Add filter",
@@ -218,6 +229,8 @@ impl Action {
             Self::Back => "Return to the previous table in this tab",
             Self::Forward => "Return to the next table in this tab",
             Self::ChangeTable => "Choose another table in the current database",
+            Self::PreviousTable => "Switch to the previous table in the sidebar list",
+            Self::NextTable => "Switch to the next table in the sidebar list",
             Self::RefreshPage => "Refetch the current page with diff highlighting",
             Self::ReloadTables => "Refetch this database's table catalog",
             Self::AddFilter => "Open the filter editor for this table",
@@ -249,6 +262,8 @@ impl Action {
             Self::Back => "back",
             Self::Forward => "forward",
             Self::ChangeTable => "changeTable",
+            Self::PreviousTable => "previousTable",
+            Self::NextTable => "nextTable",
             Self::RefreshPage => "refreshPage",
             Self::ReloadTables => "reloadTables",
             Self::AddFilter => "addFilter",
@@ -1108,7 +1123,7 @@ mod tests {
         a.id = "same-id".into();
         let r = Model.rank(&[a, b], "prod");
         assert_eq!(r.items.len(), 2);
-        assert_eq!(Action::ALL.len(), 24);
+        assert_eq!(Action::ALL.len(), 26);
         assert_eq!(Item::action(Action::RefreshPage).id, "action:refreshPage");
         assert_eq!(
             Item::action(Action::ProfileColumnData).id,

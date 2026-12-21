@@ -199,6 +199,9 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
                 })
                 .build(kit)
                 .key(format!("context-tab-close-{id}"))
+                // The tab itself is the Tab stop. Closing stays on Cmd-W and
+                // the tab's menu; the pointer can still press this affordance.
+                .tab_index(-1)
         } else {
             row()
                 .key(format!("context-tab-close-{id}"))
@@ -961,6 +964,77 @@ mod tests {
                 "close:one",
                 "close:one"
             ]
+        );
+    }
+
+    #[test]
+    fn mounted_tabs_are_single_tab_stops_and_arrows_home_end_walk_them() {
+        use rune::{Env, Mods, Runtime};
+        let host = Host {
+            items: vec![
+                TabPresentation::new("one", "First", true),
+                TabPresentation::new("two", "Second", true),
+                TabPresentation::new("three", "Third", true),
+            ],
+            active: "one".into(),
+            add_ok: true,
+            ..Host::default()
+        };
+        let mut runtime = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let press = |runtime: &mut Runtime<Host>, key: Key| {
+            runtime.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            runtime.frame(0.05);
+        };
+        let focused_key = |runtime: &Runtime<Host>| {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.focused)
+                .and_then(|element| element.key)
+        };
+        let mut stops = Vec::new();
+        for _ in 0..4 {
+            press(&mut runtime, Key::Tab);
+            stops.push(focused_key(&runtime).expect("Tab lands on a stop"));
+        }
+        assert!(
+            stops
+                .iter()
+                .all(|stop| !stop.starts_with("context-tab-close-")),
+            "a tab's close button is never a Tab stop: {stops:?}"
+        );
+        assert_eq!(
+            &stops[..2],
+            ["context-tab-strip", "context-tab-one"],
+            "each tab contributes exactly one stop, the tab itself"
+        );
+        assert_eq!(&stops[2..], &stops[..2], "the Tab cycle repeats");
+
+        press(&mut runtime, Key::End);
+        press(&mut runtime, Key::Home);
+        press(&mut runtime, Key::Right);
+        press(&mut runtime, Key::Left);
+        assert_eq!(
+            runtime.state.actions,
+            ["select:three", "select:one", "select:two", "select:one"],
+            "arrows and Home/End walk the visible tabs"
+        );
+        runtime.key(KeyEvent {
+            key: Key::Command('w'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        runtime.frame(0.05);
+        assert_eq!(
+            runtime.state.actions.last().map(String::as_str),
+            Some("close:one"),
+            "Cmd-W closes the active tab without a close button"
         );
     }
 

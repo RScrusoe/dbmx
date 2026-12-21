@@ -47,6 +47,10 @@
 |text||true|false
 |group|/|true|false
 |text||true|false
+|text|Action|true|false
+|text||true|false
+|group|⌥↓|true|false
+|text||true|false
 |text|Action|false|false
 |text||false|false
 |text|Action|false|false
@@ -59,8 +63,10 @@
 |text||true|false
 |text|Action|true|false
 |text||true|false
-|text|Action|true|false
+|group|⌘P|true|false
 |text||true|false
+|text|Action|false|false
+|text||false|false
 |text|Action|true|false
 |text||true|false
 |text|Action|true|false
@@ -77,17 +83,21 @@
 |text||true|false
 |text|Action|true|false
 |text||true|false
+|text|Action|true|false
+|text||true|false
+|group|⌥↑|true|false
+|text||true|false
 |text|Action|false|false
 |text||false|false
 |text|Action|false|false
 |text||false|false
 |group|⌘⇧D|false|false
 |text||false|false
-|text|Action|true|false
-|text||true|false
-|group|Space ⌘I|true|false
-|text||true|false
-|text||true|false
+|text|Action|false|false
+|text||false|false
+|group|Space ⌘I|false|false
+|text||false|false
+|text||false|false
 |text|Action|false|false
 |text||false|false
 |text|Action|false|false
@@ -320,6 +330,7 @@ command-palette-result:13:0action:newTab|option|New tab, Open a blank context ta
 command-palette-result:14:0action:forward|option|Forward, Return to the next table in this tab|true|false
 command-palette-result:14:0tab:rune-tab-1|option|Fixture connection · fixture_database › fixture_events, Open tab|true|false
 command-palette-result:16:0action:addFilter|option|Add filter, Open the filter editor for this table|true|false
+command-palette-result:16:0action:nextTable|option|Next table, Switch to the next table in the sidebar list|true|false
 command-palette-result:16:0action:reconnect|option|Reconnect, Reconnect the current connection profile|false|false
 command-palette-result:17:0action:cheatSheet|option|Keyboard shortcuts, Show every keyboard shortcut|false|false
 command-palette-result:17:0action:scanSchema|option|Scan schema, Scan the current table's schema for problems|false|false
@@ -332,11 +343,12 @@ command-palette-result:19:0action:duplicateTab|option|Duplicate tab, Duplicate t
 command-palette-result:19:0action:openSettings|option|Open settings, Show application settings|false|false
 command-palette-result:19:0action:recentTables|option|Recent tables…, Reopen a recently visited table in a new tab|true|false
 command-palette-result:19:0action:reloadTables|option|Reload tables, Refetch this database's table catalog|true|false
+command-palette-result:20:0action:previousTable|option|Previous table, Switch to the previous table in the sidebar list|true|false
 command-palette-result:21:0action:changeDatabase|option|Change database…, Switch this tab to another database on the current connection|false|false
 command-palette-result:22:0action:openDiagnostics|option|Open diagnostics, Open the session query and performance trace.|false|false
-command-palette-result:22:0action:toggleInspector|option|Toggle inspector, Show or hide details for the selected row|true|false
+command-palette-result:22:0action:toggleInspector|option|Toggle inspector, Show or hide details for the selected row|false|false
 command-palette-result:23:0action:compareDatabases|option|Compare databases, Compare this database's structure and rows with another|false|false
-command-palette-result:24:0action:profileColumnData|option|Profile column data…, Profile a column of the current table over a bounded MySQL sample|true|false
+command-palette-result:24:0action:profileColumnData|option|Profile column data…, Profile a column of the current table over a bounded MySQL sample|false|false
 command-palette-result:26:0action:openDatabaseChooser|option|Open database chooser, Choose a database on the current connection|true|false
 command-palette-result:26:0connection:fixture-profile|option|Fixture connection, fixture.invalid:3306 · Read only|false|false
 command-palette-result:27:0action:refreshObjectCatalog|option|Refresh object catalog, Refetch this database's object-name catalog|false|false
@@ -459,15 +471,18 @@ key0|group||true|false
 key0|group||true|false
 key0|group||true|false
 key0|group||true|false
-key0|group||false|false
-key0|group||true|false
 key0|group||true|false
 key0|group||false|false
 key0|group||true|false
 key0|group||true|false
+key0|group||true|false
+key0|group||true|false
+key0|group||false|false
+key0|group||false|false
+key0|group||true|false
 key1|group||true|false
 key1|group||true|false
-key1|group||true|false
+key1|group||false|false
 key2|group||true|false
 key2|group||true|false
 key3|group||true|false

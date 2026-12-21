@@ -507,6 +507,9 @@ struct State {
     /// events change it; generic UI errors never do.
     connection_status: ConnectionStatus,
     connection_status_changed_at: Option<Duration>,
+    /// Whether the landing was already on screen last poll. Focus enters the
+    /// active connection only on the frame the landing appears.
+    landing_was_shown: bool,
     /// Monotonic instant the current browse load started; drives the slow-load
     /// escape copy and button. Cleared when the load finishes or is stopped.
     table_load_started_at: Option<std::time::Duration>,
@@ -4449,6 +4452,17 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         navigation_host::show_palette(s);
         return true;
     }
+    // Cmd-P jumps straight to this database's tables; without one it is the
+    // same palette Cmd-K opens.
+    if event.is_command('p')
+        && !event.mods.shift
+        && !event.mods.alt
+        && !event.mods.ctrl
+        && !modal_open
+    {
+        navigation_host::show_table_palette(s);
+        return true;
+    }
     if database_chooser_chord(event) && !modal_open {
         if s.profile.is_some() {
             start_view::open_database_chooser(s, tx);
@@ -4460,6 +4474,15 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if navigation_host::history_shortcut(event, tx.focused()) {
         let forward = matches!(&event.key, rune::Key::Text(key) if key == "+" || key == "]");
         navigation_host::step_table_history(s, forward);
+        return true;
+    }
+    if event.is_command('n')
+        && !event.mods.shift
+        && !event.mods.alt
+        && !event.mods.ctrl
+        && !modal_open
+    {
+        open_new_profile(s);
         return true;
     }
     if event.is_command('t') && !event.mods.shift && !modal_open {
@@ -8815,6 +8838,21 @@ pub(crate) fn apply_startup_theme(state: &mut State, stored: Option<&str>) {
 }
 
 fn shell_poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    // The landing is the connection browser: when it appears, put the keyboard
+    // on the active connection (else the first saved one) so arrows and Enter
+    // work without a Tab. Focus the user already moved elsewhere is kept.
+    let landing_shown = state.database.is_none() && state.route != Route::Settings;
+    let landing_appeared = landing_shown && !state.landing_was_shown;
+    state.landing_was_shown = landing_shown;
+    if landing_appeared && tx.focused().is_none() {
+        if let Some(id) = state
+            .profile
+            .clone()
+            .or_else(|| state.profiles.first().map(|profile| profile.id.clone()))
+        {
+            tx.focus_when_shown(format!("connection-profile-{id}"), false);
+        }
+    }
     let rebuild_profile_ids = {
         let cached = &state.recent_table_profile_ids;
         cached.len() != state.profiles.len()
@@ -11850,6 +11888,92 @@ mod tests {
         });
         rt.frame(0.2);
         assert_eq!(rt.state.profile.as_deref(), Some("fixture-profile-02"));
+    }
+
+    #[test]
+    fn mounted_grid_option_arrows_switch_tables_and_cmd_p_scopes_the_palette() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.tables = vec!["customers".into(), "fixture_events".into(), "orders".into()];
+        // A live engine keeps the browse surface mounted while the next page
+        // loads, as it does in the product; the worker itself never completes
+        // here because the test has no app handle to deliver into.
+        state.engine = Some(isolated_test_engine("grid-table-switch"));
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+        runtime.set_system_reduced_motion(true);
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        click_element(&mut runtime, "browse-grid");
+        let option_arrow = |runtime: &mut Runtime<State>, key: Key| {
+            runtime.key(KeyEvent {
+                key,
+                mods: rune::Mods {
+                    alt: true,
+                    ..Default::default()
+                },
+            });
+            for _ in 0..5 {
+                runtime.frame(1.0 / 60.0);
+            }
+        };
+        // The engine would deliver the next page and remount the grid; this
+        // fixture has no app handle to deliver into, so restore the page mount
+        // that focus returns to after a real load.
+        let remount_page = |runtime: &mut Runtime<State>| {
+            runtime.state.has_page = true;
+            runtime.invalidate();
+            for _ in 0..5 {
+                runtime.frame(1.0 / 60.0);
+            }
+        };
+        option_arrow(&mut runtime, Key::Down);
+        assert_eq!(runtime.state.table.as_deref(), Some("orders"));
+        remount_page(&mut runtime);
+        option_arrow(&mut runtime, Key::Down);
+        assert_eq!(
+            runtime.state.table.as_deref(),
+            Some("orders"),
+            "the last table clamps"
+        );
+        remount_page(&mut runtime);
+        option_arrow(&mut runtime, Key::Up);
+        assert_eq!(runtime.state.table.as_deref(), Some("fixture_events"));
+        remount_page(&mut runtime);
+        option_arrow(&mut runtime, Key::Up);
+        assert_eq!(runtime.state.table.as_deref(), Some("customers"));
+        remount_page(&mut runtime);
+        option_arrow(&mut runtime, Key::Up);
+        assert_eq!(
+            runtime.state.table.as_deref(),
+            Some("customers"),
+            "the first table clamps"
+        );
+
+        runtime.key(KeyEvent {
+            key: Key::Command('p'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.palette_open);
+        assert_eq!(
+            runtime.state.palette_layer,
+            command_palette::Layer::Tables {
+                database: command_palette::Database {
+                    profile_id: "fixture-profile".into(),
+                    name: "fixture_database".into(),
+                }
+            },
+            "Cmd-P opens the palette already scoped to this database's tables"
+        );
+        assert!(runtime
+            .state
+            .palette_results
+            .items
+            .iter()
+            .any(|item| item.title == "orders"));
     }
 
     #[test]

@@ -239,6 +239,14 @@ pub static CATALOG: &[Keybind] = &[
         probe: "fn database_chooser_chord",
     },
     Keybind {
+        action: "New connection",
+        chords: &[Chord::cmd("n")],
+        route: Route::Global,
+        detail: "Open a new connection profile editor.",
+        source: "main.rs",
+        probe: "open_new_profile(s);",
+    },
+    Keybind {
         action: "New tab",
         chords: &[Chord::cmd("t")],
         route: Route::Global,
@@ -740,6 +748,36 @@ pub static CATALOG: &[Keybind] = &[
         detail: "Activate the selected sidebar table.",
         source: "table_sidebar_navigation.rs",
         probe: "Key::Enter",
+    },
+    Keybind {
+        action: "Previous table",
+        chords: &[Chord {
+            alt: true,
+            ..Chord::plain("up")
+        }],
+        route: Route::TableBrowse,
+        detail: "Context-local: in the browse grid, step back one table in the sidebar list. The SQL editor keeps Option-Up for moving its line.",
+        source: "table_sidebar_navigation.rs",
+        probe: "fn grid_table_chord",
+    },
+    Keybind {
+        action: "Next table",
+        chords: &[Chord {
+            alt: true,
+            ..Chord::plain("down")
+        }],
+        route: Route::TableBrowse,
+        detail: "Context-local: in the browse grid, step forward one table in the sidebar list. A filter value keeps Option-Down for its operator list.",
+        source: "table_sidebar_navigation.rs",
+        probe: "fn grid_table_chord",
+    },
+    Keybind {
+        action: "Quick table jump",
+        chords: &[Chord::cmd("p")],
+        route: Route::TableBrowse,
+        detail: "Open the command palette on this database's tables.",
+        source: "main.rs",
+        probe: "show_table_palette(s)",
     },
     Keybind {
         action: "Table sidebar: row menu",
@@ -1461,6 +1499,25 @@ mod tests {
             ("grid.rs", "multi_select(true)", Chord::plain("pageup")),
             ("grid.rs", "multi_select(true)", Chord::plain("pagedown")),
             ("grid.rs", "multi_select(true)", Chord::plain("escape")),
+            // Quick table switching stays off the fields that claim these chords.
+            (
+                "table_sidebar_navigation.rs",
+                "fn grid_table_chord",
+                Chord {
+                    alt: true,
+                    ..Chord::plain("up")
+                },
+            ),
+            (
+                "table_sidebar_navigation.rs",
+                "fn grid_table_chord",
+                Chord {
+                    alt: true,
+                    ..Chord::plain("down")
+                },
+            ),
+            ("main.rs", "show_table_palette(s)", Chord::cmd("p")),
+            ("main.rs", "open_new_profile(s);", Chord::cmd("n")),
             // Tabs and scratchpad.
             (
                 "tabs_view.rs",
@@ -1549,6 +1606,17 @@ mod tests {
             .find(|entry| entry.action == "Focus filter operator")
             .expect("filter operator entry");
         assert!(filter.detail.contains("Context-local"), "{}", filter.detail);
+        for action in ["Previous table", "Next table"] {
+            let entry = all()
+                .iter()
+                .find(|entry| entry.action == action)
+                .unwrap_or_else(|| panic!("missing {action}"));
+            assert!(
+                entry.detail.contains("Context-local"),
+                "{action} shares a chord with a field: {}",
+                entry.detail
+            );
+        }
         for action in [
             "Connection menu: edit",
             "Connection menu: duplicate",

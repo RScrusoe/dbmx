@@ -1021,7 +1021,7 @@ mod tests {
             .any(|element| element.key.as_deref() == Some("command-palette-group-navigate-0")));
         assert!(elements
             .iter()
-            .any(|element| element.key.as_deref() == Some("command-palette-group-app-22")));
+            .any(|element| element.key.as_deref() == Some("command-palette-group-app-24")));
     }
 
     #[test]

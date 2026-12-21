@@ -655,6 +655,10 @@ pub fn sidebar(state: &State, cx: &mut Cx<State>, kit: &Kit, layer: &mut Vec<El>
                 let selected = state.profile.as_deref() == Some(profile.id.as_str());
                 let profile_name = profile.name.clone();
                 let row_key = format!("connection-profile-{}", profile.id);
+                let menu_anchor = cx
+                    .window_layout(&row_key)
+                    .map(|rect| [rect[0] + 8.0, rect[1] + rect[3]])
+                    .unwrap_or([0.0, 0.0]);
                 let mut profile_row = row()
                     .key(row_key)
                     .w_full()
@@ -720,6 +724,7 @@ pub fn sidebar(state: &State, cx: &mut Cx<State>, kit: &Kit, layer: &mut Vec<El>
                 let id_for_press = id.clone();
                 let id_for_context = id.clone();
                 let id_for_key = id.clone();
+                let id_for_menu = id.clone();
                 let profile_row = kit
                     .interactive(profile_row)
                     .on_press(move |state: &mut State| {
@@ -735,6 +740,14 @@ pub fn sidebar(state: &State, cx: &mut Cx<State>, kit: &Kit, layer: &mut Vec<El>
                         );
                     })
                     .on_key(move |state: &mut State, event, _| {
+                        if crate::keybind_catalog::is_context_menu_key(event) {
+                            profile_actions_host::toggle_menu(
+                                state,
+                                id_for_menu.clone(),
+                                menu_anchor,
+                            );
+                            return true;
+                        }
                         if event.key == Key::Escape {
                             clear_connection_drag(state);
                             return true;
@@ -1120,6 +1133,15 @@ pub fn landing(state: &State, cx: &Cx<State>, kit: &Kit, columns: usize) -> El {
         );
     } else {
         let columns = columns.clamp(1, 5);
+        // One roving group: Tab enters at the active profile's card, arrows
+        // walk the grid, Enter opens and the Menu key shows the card menu.
+        let mut cards_grid = col()
+            .key("quick-connect-grid")
+            .role("list")
+            .label("Recent destinations")
+            .w_full()
+            .gap(12.0)
+            .focus_group();
         for (row_index, chunk) in destinations.chunks(columns).enumerate() {
             let mut cards = row().w_full().equal_columns(columns).gap(12.0);
             for (column_index, destination) in chunk.iter().enumerate() {
@@ -1128,6 +1150,7 @@ pub fn landing(state: &State, cx: &Cx<State>, kit: &Kit, columns: usize) -> El {
                     .iter()
                     .find(|profile| profile.id == destination.profile_id)
                     .expect("destinations were filtered to saved profiles");
+                let selected = state.profile.as_deref() == Some(destination.profile_id.as_str());
                 cards = cards.child(
                     destination_card(
                         destination,
@@ -1138,11 +1161,13 @@ pub fn landing(state: &State, cx: &Cx<State>, kit: &Kit, columns: usize) -> El {
                         kit,
                         colors,
                     )
-                    .min_w(0.0),
+                    .min_w(0.0)
+                    .focus_selected(selected),
                 );
             }
-            recent_content = recent_content.child(cards);
+            cards_grid = cards_grid.child(cards);
         }
+        recent_content = recent_content.child(cards_grid);
     }
     body = body.child(
         col()
@@ -1427,6 +1452,118 @@ mod tests {
         // A ~1920px window reaches five compact cards; the cap holds on ultra-wide panes.
         assert_eq!(columns_for_pane_width(1493.0), 5);
         assert_eq!(columns_for_pane_width(2200.0), 5);
+    }
+
+    #[test]
+    fn mounted_landing_focuses_active_profile_and_cards_form_one_group() {
+        let mut state = fixture_state();
+        state.profile = Some("fixture-profile-02".into());
+        let mut runtime = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        runtime.poll = Some(crate::shell_poll);
+        runtime.on_key = Some(crate::copy_shortcut);
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        runtime.frame(1.0 / 60.0);
+        let focused = |runtime: &Runtime<State>| {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.focused)
+                .and_then(|element| element.key)
+        };
+        assert_eq!(
+            focused(&runtime).as_deref(),
+            Some("connection-profile-fixture-profile-02"),
+            "the landing puts the keyboard on the active connection"
+        );
+
+        // The Menu key opens the focused profile's menu, like a right-click.
+        runtime.key(KeyEvent {
+            key: Key::ContextMenu,
+            mods: Default::default(),
+        });
+        runtime.frame(0.1);
+        assert_eq!(
+            runtime.state.profile_action_menu_profile_id.as_deref(),
+            Some("fixture-profile-02")
+        );
+
+        // The quick-connect cards are one roving group: Tab enters at the
+        // active profile's card, arrows walk inside, and Tab leaves the grid.
+        profile_actions_host::close_menu(&mut runtime.state);
+        runtime.invalidate();
+        runtime.frame(0.15);
+        let mut entered = None;
+        for step in 0..20 {
+            runtime.key(KeyEvent {
+                key: Key::Tab,
+                mods: Default::default(),
+            });
+            runtime.frame(0.2 + step as f64 * 0.05);
+            if let Some(key) = focused(&runtime) {
+                if key.starts_with("quick-connect-card-") {
+                    entered = Some(key);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            entered.as_deref(),
+            Some("quick-connect-card-1"),
+            "Tab enters the card grid at the active profile's card"
+        );
+        runtime.key(KeyEvent {
+            key: Key::Down,
+            mods: Default::default(),
+        });
+        runtime.frame(1.5);
+        assert_eq!(
+            focused(&runtime).as_deref(),
+            Some("quick-connect-card-2"),
+            "arrows walk the card grid"
+        );
+        runtime.key(KeyEvent {
+            key: Key::Tab,
+            mods: Default::default(),
+        });
+        runtime.frame(2.0);
+        assert!(
+            !focused(&runtime)
+                .unwrap_or_default()
+                .starts_with("quick-connect-card-"),
+            "the card grid is a single Tab stop: {:?}",
+            focused(&runtime)
+        );
+        runtime.key(KeyEvent {
+            key: Key::Tab,
+            mods: rune::Mods {
+                shift: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(2.5);
+        runtime.key(KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        runtime.frame(3.0);
+        assert!(
+            runtime.state.quick_connect_error.is_some(),
+            "Enter activates the focused card (the fixture has no connection store)"
+        );
+
+        runtime.key(KeyEvent {
+            key: Key::Command('n'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(4.0);
+        assert!(
+            runtime.state.profile_editor.is_some(),
+            "Cmd-N opens a new connection editor"
+        );
     }
 
     #[test]
