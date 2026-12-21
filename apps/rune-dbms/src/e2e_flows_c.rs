@@ -930,7 +930,6 @@ fn e2e_browse_tab_retention_across_two_tables() {
     let filters = h.rt.state.browse.filters.clone();
     let sort = h.rt.state.browse.sort.clone();
     let orders_tab = tabs_host::active_tab_id(&h.rt.state);
-    let orders_generation = h.rt.state.page_generation;
 
     // A second tab browsing events leaves orders retained, not live.
     h.click_key("add-context-tab");
@@ -956,13 +955,22 @@ fn e2e_browse_tab_retention_across_two_tables() {
     h.complete_page(page(&["customer.updated", "invoice.sent"], 0, 25, false));
     assert_eq!(h.rt.state.grid.row_count(), 2);
 
-    // Back on orders: every control is restored before the page reply.
+    // Back on orders: the retained page is reinstalled synchronously. No page
+    // request is dispatched, so there is no loading gap and no generation bump.
+    let generation_before_switch = h.rt.state.page_generation;
     h.click_key(&format!("context-tab-{orders_tab}"));
     assert_eq!(tabs_host::active_tab_id(&h.rt.state), orders_tab);
     assert_eq!(h.rt.state.table.as_deref(), Some("orders"));
-    assert!(
-        h.rt.state.inspector.is_none(),
-        "the tab switch clears row detail until the retained page returns"
+    assert_eq!(
+        h.rt.state.page_generation, generation_before_switch,
+        "switching back to an unchanged tab dispatches no page request"
+    );
+    assert!(!h.rt.state.loading, "the retained page installs at once");
+    assert!(h.rt.state.has_page);
+    assert_eq!(
+        h.rt.state.grid.row_count(),
+        2,
+        "the retained grid is already installed"
     );
     assert_eq!(h.rt.state.browse.offset, 25);
     assert_eq!(h.rt.state.browse.filters, filters);
@@ -971,16 +979,8 @@ fn e2e_browse_tab_retention_across_two_tables() {
         h.rt.state.browse.selected_row.as_deref(),
         Some(selected.as_str())
     );
-    assert!(h.rt.state.loading, "the revisit requests its retained page");
-    assert!(h.rt.state.page_generation > orders_generation);
 
-    // The reply carries the same inputs and restores the same rows and UI.
-    h.complete_page(page(
-        &["invoice.created", "payment.authorized"],
-        25,
-        25,
-        false,
-    ));
+    // The same inputs, rows and UI are restored without a reply.
     assert_eq!(h.rt.state.grid.row_count(), 2);
     assert_eq!(h.rt.state.grid.selected_row_indices(), vec![0]);
     let displayed =
@@ -1024,11 +1024,22 @@ fn e2e_browse_tab_retention_across_two_tables() {
     assert_eq!(h.rt.state.table.as_deref(), Some("events"));
     assert_eq!(h.rt.state.browse.offset, 0);
     assert!(h.rt.state.browse.filters.is_empty());
-    h.complete_page(page(&["customer.updated", "invoice.sent"], 0, 25, false));
     assert_eq!(h.rt.state.grid.row_count(), 2);
     assert_eq!(
         h.rt.state.grid.display_cell_value(0, 1),
         Some("customer.updated")
+    );
+
+    // Direct timing of the restore path, without frame-layout noise: a
+    // retained page must install synchronously.
+    let started = std::time::Instant::now();
+    tabs_host::select(&mut h.rt.state, &orders_tab);
+    let restore_elapsed = started.elapsed();
+    assert_eq!(h.rt.state.table.as_deref(), Some("orders"));
+    assert!(h.rt.state.has_page);
+    assert!(
+        restore_elapsed < std::time::Duration::from_millis(20),
+        "a retained restore must not pay a page transfer/decode: {restore_elapsed:?}"
     );
 
     h.restore_handle(previous_handle);

@@ -39,9 +39,7 @@ use rune_kit::{
     TextInput,
 };
 use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -145,26 +143,45 @@ pub(crate) fn activity_spinner(kit: &Kit, reduced: bool, key: &str) -> El {
 }
 
 /// Last statement the Explain controls were resolved for. `view` runs every
-/// frame, so the tokenizer/`query_is_read_only` scan is cached by a cheap edit
-/// fingerprint and only repeats when the text or caret actually moves.
+/// frame, so the tokenizer/`query_is_read_only` scan is cached by an O(1)
+/// editor revision and only repeats when the text or caret actually moves.
 #[derive(Clone, Debug, Default)]
 struct ExplainCache {
-    revision: Option<u64>,
+    revision: Option<EditorRevision>,
     sql: Option<String>,
 }
 
-fn editor_revision(editor: &TextEdit) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    editor.text.hash(&mut hasher);
-    editor.anchor.hash(&mut hasher);
-    editor.focus.hash(&mut hasher);
-    hasher.finish()
+/// O(1) change fingerprint of the SQL editor: the mutation counter maintained
+/// by the edit paths plus the fields edits change without touching the text.
+/// It never hashes the document, so a frame costs the same for a 20-byte query
+/// and a 200 KB script.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct EditorRevision {
+    edits: u64,
+    bytes: usize,
+    anchor: usize,
+    focus: usize,
+    focused: bool,
+}
+
+fn editor_revision(editor: &TextEdit, edits: u64) -> EditorRevision {
+    EditorRevision {
+        edits,
+        bytes: editor.text.len(),
+        anchor: editor.anchor,
+        focus: editor.focus,
+        focused: editor.focused,
+    }
 }
 
 /// State a host embeds in its Rune application state. Keep this value alive
 /// while switching destinations to preserve the user's draft and caret.
 pub struct QueryConsoleModel {
     pub editor: TextEdit,
+    /// Monotonic count of editor mutations. Every path that changes the text
+    /// bumps it, so per-frame consumers can detect "unchanged" in O(1)
+    /// instead of hashing the whole document.
+    editor_edits: u64,
     /// Transient line number entry used by the editor's Go to line field. It
     /// intentionally stays in the tab model so focus survives a redraw, but
     /// is never sent to the engine or persisted.
@@ -229,6 +246,7 @@ impl Default for QueryConsoleModel {
     fn default() -> Self {
         Self {
             editor: TextEdit::new(""),
+            editor_edits: 0,
             goto_line: TextEdit::new(""),
             row_limit: 200,
             row_limit_select_open: false,
@@ -263,11 +281,29 @@ impl Default for QueryConsoleModel {
 }
 
 impl QueryConsoleModel {
+    /// O(1) fingerprint of everything a frame depends on in the editor.
+    pub fn editor_revision(&self) -> EditorRevision {
+        editor_revision(&self.editor, self.editor_edits)
+    }
+
+    /// Record that the editor may have changed, then hand out the editor.
+    /// Every text mutation goes through here (or [`Self::note_editor_changed`]),
+    /// so revision-based caches never miss an edit.
+    pub fn editor_edit_mut(&mut self) -> &mut TextEdit {
+        self.editor_edits = self.editor_edits.wrapping_add(1);
+        &mut self.editor
+    }
+
+    /// Record an editor change made through another borrow.
+    pub fn note_editor_changed(&mut self) {
+        self.editor_edits = self.editor_edits.wrapping_add(1);
+    }
+
     /// Refresh the Explain/Analyze enablement only when the editor moved. The
     /// cache is derived purely from the editor, so recomputation is idempotent
     /// and safe even when a frame renders more than once.
     fn refresh_explain_cache(&self) {
-        let revision = editor_revision(&self.editor);
+        let revision = self.editor_revision();
         let mut cache = self.explain_cache.borrow_mut();
         if cache.revision == Some(revision) {
             return;
@@ -1059,12 +1095,12 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
                                 "-- Write SQL. ⌘↵ runs the statement at the cursor",
                                 t.text_faint,
                             )
-                            .on_edit(|host: &mut H| &mut host.query_model_mut().editor)
+                            .on_edit(|host: &mut H| host.query_model_mut().editor_edit_mut())
                             // Rune's multiline paragraph submits plain Return by default.
                             // Keep the SQL editor multiline, while Command–Return follows
                             // the same current-statement action as the toolbar button.
                             .on_submit(|host: &mut H, _| {
-                                host.query_model_mut().editor.insert("\n");
+                                host.query_model_mut().editor_edit_mut().insert("\n");
                             })
                             .on_input_key(|host: &mut H, event, tx| {
                                 handle_editor_key(host, event, tx)
@@ -1272,7 +1308,7 @@ pub(crate) fn insert_history_sql<H: QueryConsoleHost>(host: &mut H, sql: String)
     let caret = model.editor.focus;
     let source = model.editor.text.clone();
     let (text, caret) = history_insert_text(&source, caret, &sql);
-    model.editor.replace_text(text);
+    model.editor_edit_mut().replace_text(text);
     model.editor.set_caret(caret);
     model.editor.focused = true;
     host.set_query_history_open(false);
@@ -1284,6 +1320,7 @@ pub(crate) fn insert_history_sql<H: QueryConsoleHost>(host: &mut H, sql: String)
 /// statement policy are applied. Nothing is dispatched directly from history.
 pub(crate) fn rerun_history_sql<H: QueryConsoleHost>(host: &mut H, sql: String) {
     host.query_model_mut().editor = TextEdit::new(sql);
+    host.query_model_mut().note_editor_changed();
     host.set_query_history_open(false);
     run(host, StatementSelection::All);
 }
@@ -1303,6 +1340,7 @@ pub(crate) fn run_snippet_sql<H: QueryConsoleHost>(host: &mut H, sql: String) {
     let mut editor = TextEdit::new(sql);
     editor.focused = true;
     host.query_model_mut().editor = editor;
+    host.query_model_mut().note_editor_changed();
     host.set_query_history_open(false);
     let Some(context) = host.query_context() else {
         let model = host.query_model_mut();
@@ -2016,7 +2054,7 @@ pub fn format_editor<H: QueryConsoleHost>(host: &mut H) {
     if formatted == original {
         return;
     }
-    let editor = &mut host.query_model_mut().editor;
+    let editor = host.query_model_mut().editor_edit_mut();
     let caret = editor.focus.min(formatted.len());
     editor.undo_group(|editor| {
         editor.set_selection(0, editor.text.len());
@@ -2028,11 +2066,12 @@ pub fn format_editor<H: QueryConsoleHost>(host: &mut H) {
 /// Replace the editor document while keeping the operation as one native undo
 /// step. `TextEdit::replace_text` is an app-owned reset and intentionally
 /// clears history, so editor commands must use the normal insertion path.
-fn replace_editor_text_undoable(editor: &mut TextEdit, text: String, caret: usize) {
-    if editor.text == text {
-        editor.set_caret(caret.min(editor.text.len()));
+fn replace_editor_text_undoable(model: &mut QueryConsoleModel, text: String, caret: usize) {
+    if model.editor.text == text {
+        model.editor.set_caret(caret.min(model.editor.text.len()));
         return;
     }
+    let editor = model.editor_edit_mut();
     editor.undo_group(|editor| {
         editor.set_selection(0, editor.text.len());
         editor.insert(&text);
@@ -2110,21 +2149,21 @@ pub(crate) fn goto_editor_line<H: QueryConsoleHost>(host: &mut H) {
 fn apply_editor_tool<H: QueryConsoleHost>(host: &mut H, choice: &str) {
     match choice {
         "Go to line (⌃G)" => focus_goto_line(host),
-        "Undo (⌘Z)" => host.query_model_mut().editor.undo(),
-        "Redo (⇧⌘Z)" => host.query_model_mut().editor.redo(),
+        "Undo (⌘Z)" => host.query_model_mut().editor_edit_mut().undo(),
+        "Redo (⇧⌘Z)" => host.query_model_mut().editor_edit_mut().redo(),
         "Comment line (⌘/)" => {
             let (text, caret) = {
                 let editor = &host.query_model().editor;
                 toggle_sql_comment(&editor.text, editor.focus)
             };
-            replace_editor_text_undoable(&mut host.query_model_mut().editor, text, caret);
+            replace_editor_text_undoable(host.query_model_mut(), text, caret);
         }
         "Duplicate line (⇧⌥↓)" => {
             let (text, caret) = {
                 let editor = &host.query_model().editor;
                 move_sql_line(&editor.text, editor.focus, false, true)
             };
-            replace_editor_text_undoable(&mut host.query_model_mut().editor, text, caret);
+            replace_editor_text_undoable(host.query_model_mut(), text, caret);
         }
         "Move line up (⌥↑)" | "Move line down (⌥↓)" => {
             let up = choice == "Move line up (⌥↑)";
@@ -2132,7 +2171,7 @@ fn apply_editor_tool<H: QueryConsoleHost>(host: &mut H, choice: &str) {
                 let editor = &host.query_model().editor;
                 move_sql_line(&editor.text, editor.focus, up, false)
             };
-            replace_editor_text_undoable(&mut host.query_model_mut().editor, text, caret);
+            replace_editor_text_undoable(host.query_model_mut(), text, caret);
         }
         _ => {}
     }
@@ -2333,11 +2372,16 @@ fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
         )
     {
         let cut = matches!(&event.key, rune::Key::Command('x'));
-        let editor = &mut host.query_model_mut().editor;
-        let (copied, text, caret) = copy_or_cut_sql(&editor.text, editor.anchor, editor.focus, cut);
+        let model = host.query_model_mut();
+        let (copied, text, caret) = copy_or_cut_sql(
+            &model.editor.text,
+            model.editor.anchor,
+            model.editor.focus,
+            cut,
+        );
         tx.copy(copied);
         if cut {
-            replace_editor_text_undoable(editor, text, caret);
+            replace_editor_text_undoable(model, text, caret);
         }
         return true;
     }
@@ -2346,7 +2390,7 @@ fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
             let editor = &host.query_model().editor;
             toggle_sql_comment(&editor.text, editor.focus)
         };
-        replace_editor_text_undoable(&mut host.query_model_mut().editor, text, caret);
+        replace_editor_text_undoable(host.query_model_mut(), text, caret);
         return true;
     }
     if event.mods.alt && !event.mods.cmd && matches!(&event.key, rune::Key::Up | rune::Key::Down) {
@@ -2355,7 +2399,7 @@ fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
             let editor = &host.query_model().editor;
             move_sql_line(&editor.text, editor.focus, up, event.mods.shift)
         };
-        replace_editor_text_undoable(&mut host.query_model_mut().editor, text, caret);
+        replace_editor_text_undoable(host.query_model_mut(), text, caret);
         return true;
     }
     let consumed = handle_key(host, event, tx);
@@ -5694,15 +5738,41 @@ mod tests {
 
     #[test]
     fn editor_revision_tracks_text_and_selection_but_not_unrelated_fields() {
-        let mut editor = TextEdit::new("SELECT 1");
-        let initial = editor_revision(&editor);
-        assert_eq!(editor_revision(&editor), initial);
-        editor.anchor = 1;
-        editor.focus = 4;
-        assert_ne!(editor_revision(&editor), initial);
-        let selected = editor_revision(&editor);
-        editor.text = "SELECT 2".into();
-        assert_ne!(editor_revision(&editor), selected);
+        let mut model = QueryConsoleModel::default();
+        let initial = model.editor_revision();
+        assert_eq!(model.editor_revision(), initial);
+        model.editor.anchor = 1;
+        model.editor.focus = 4;
+        assert_ne!(model.editor_revision(), initial);
+        let selected = model.editor_revision();
+        model.editor_edit_mut().text = "SELECT 2".into();
+        assert_ne!(model.editor_revision(), selected);
+    }
+
+    #[test]
+    fn frame_revision_hashes_at_most_constant_metadata_per_frame() {
+        let mut model = QueryConsoleModel::default();
+        // ~200 KB: large enough that hashing the text per frame would show up.
+        model.editor = TextEdit::new("SELECT id FROM users WHERE tenant = 1;\n".repeat(5_000));
+        let first = model.editor_revision();
+        assert_eq!(
+            model.editor_revision(),
+            first,
+            "an idle frame repeats the same O(1) fingerprint"
+        );
+
+        // Same length and selection, different content: a per-frame text hash
+        // would change, an O(1) fingerprint cannot.
+        model.editor.text = model.editor.text.replace("tenant = 1", "tenant = 2");
+        assert_eq!(
+            model.editor_revision(),
+            first,
+            "the per-frame fingerprint must not hash the document text"
+        );
+
+        // Only an actual edit, which bumps the revision, invalidates it.
+        model.editor_edit_mut();
+        assert_ne!(model.editor_revision(), first);
     }
 
     #[test]

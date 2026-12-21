@@ -94,6 +94,7 @@ fn begin_table_history_step(state: &mut State, forward: bool, activate: impl FnO
 
     super::stash_active_browse_state(state);
     super::tabs_host::snapshot_active(state);
+    super::tabs_host::retain_active_browse_grid(state);
     let stepped = state
         .tabs
         .as_mut()

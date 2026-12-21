@@ -321,11 +321,132 @@ fn reconcile_connection_status_on_switch(
     }
 }
 
+/// Retains the live browse grid for the outgoing tab. Call right after
+/// `stash_active_browse_state` on every tab switch: the decoded page then
+/// survives the switch and can be reinstalled without an FFI transfer.
+pub(super) fn retain_active_browse_grid(state: &mut State) {
+    if !state.has_page || state.browse.filter_loading {
+        return;
+    }
+    let (Some(profile), Some(database), Some(table)) = (
+        state.profile.clone(),
+        state.database.clone(),
+        state.table.clone(),
+    ) else {
+        return;
+    };
+    let table_key = super::grid_table_key(&profile, &database, &table);
+    if state.grid_key.as_deref() != Some(table_key.as_str()) {
+        return;
+    }
+    let ui_key = contextual_ui_key(state, &profile, &database, &table);
+    // Identity comes from the request that produced the installed page, never
+    // from the current browse controls: a filter draft or page-size change
+    // edited since the page arrived must not make the old page look current.
+    let Some(input) = state
+        .displayed_browse_request
+        .as_ref()
+        .map(|displayed| displayed.input.clone())
+    else {
+        return;
+    };
+    state.browse_retained.insert(
+        ui_key,
+        browse_retained::RetainedBrowsePage {
+            grid: std::mem::take(&mut state.grid),
+            table_key,
+            input,
+            secondary_sorts: state.browse.secondary_sorts.clone(),
+            keyset_cursor: state.browse.keyset_cursor.clone(),
+            has_more: state.grid_has_more,
+            status: state.status.clone(),
+            retained_data_error: state.retained_data_error.clone(),
+            page_loaded_at: state.page_loaded_at,
+            data_revision: state.installed_page_revision,
+        },
+    );
+    state.has_page = false;
+}
+
+/// Reinstalls the retained page for the current tab+table when it still
+/// describes the request this tab would make. Returns whether it did, in which
+/// case the caller must not dispatch a page request.
+fn try_restore_retained_browse(state: &mut State) -> bool {
+    let (Some(profile), Some(database), Some(table)) = (
+        state.profile.clone(),
+        state.database.clone(),
+        state.table.clone(),
+    ) else {
+        return false;
+    };
+    let table_key = super::grid_table_key(&profile, &database, &table);
+    let ui_key = contextual_ui_key(state, &profile, &database, &table);
+    let input = TableBrowseInput {
+        offset: state.browse.offset,
+        page_size: state.browse.page_size,
+        sort: state.browse.sort.clone(),
+        filters: state.browse.filters.clone(),
+        default_sort: None,
+    };
+    let revision = state.browse_retained.revision(&table_key);
+    let Some(page) = state.browse_retained.take_if_matches(
+        &ui_key,
+        &table_key,
+        &input,
+        &state.browse.secondary_sorts,
+        state.browse.keyset_cursor.as_deref(),
+        revision,
+    ) else {
+        return false;
+    };
+    state.grid = page.grid;
+    state.grid_key = Some(table_key.clone());
+    state.has_page = true;
+    state.grid_has_more = page.has_more;
+    state.installed_page_revision = page.data_revision;
+    state.status = page.status;
+    state.retained_data_error = page.retained_data_error;
+    state.page_loaded_at = page.page_loaded_at;
+    state.page_freshness_label = page
+        .page_loaded_at
+        .map(|loaded| {
+            freshness_label_for(browse_refresh_host::monotonic_now().saturating_sub(loaded))
+        })
+        .unwrap_or_default();
+    state.displayed_browse_request = Some(DisplayedBrowseRequest {
+        context: SelectedExportContext::capture(state),
+        input: page.input,
+    });
+    state.loading = false;
+    state.error = None;
+    state.browse.filter_loading = false;
+    if state.filter_editor_key.as_deref() != Some(table_key.as_str()) {
+        let columns = state.grid.column_metadata();
+        state
+            .filter_editor
+            .restore(&columns, &state.browse.filters, &state.browse.filter_draft);
+        state.filter_editor_key = Some(table_key);
+    }
+    if let Some(inspected) = state.browse.inspected_row.clone() {
+        if let Some(index) = (0..state.grid.row_count())
+            .find(|index| state.grid.row_identity_at(*index) == Some(inspected.as_str()))
+        {
+            state.inspector = grid::inspector::inspect_row(&state.grid, index);
+        }
+    }
+    state.grid.set_find_query(state.grid_find_text.text.clone());
+    // The retained page proves this context connected successfully; no page
+    // completion will follow to settle a Connecting state.
+    state.set_connection_status(ConnectionStatus::Connected);
+    true
+}
+
 pub(super) fn restore_active(state: &mut State, request_page: bool) {
     let Some(tab) = state.tabs.as_ref().map(|tabs| tabs.active().clone()) else {
         return;
     };
     let previous_profile = state.profile.clone();
+    let previous_context = (state.profile.clone(), state.database.clone());
     let previous_overview_identity = super::overview::overview_identity(state);
     super::invalidate_query_context(state);
     if let Some(runtime) = state.query_tab_runtime.remove(&tab.id) {
@@ -334,6 +455,7 @@ pub(super) fn restore_active(state: &mut State, request_page: bool) {
     } else {
         state.query_grid = grid::GridState::default();
         state.query_model.editor = rune::TextEdit::new(tab.sql.clone());
+        state.query_model.note_editor_changed();
         state.query_model.row_limit = QueryConsoleModel::default().row_limit;
         state.query_model.message = "Write a query and press Command-Return".into();
         state.query_model.error = None;
@@ -360,20 +482,26 @@ pub(super) fn restore_active(state: &mut State, request_page: bool) {
     // Catalog arrays are presentation state shared by the current context.
     // Swap them from the matching process caches (or clear them) immediately
     // so a cross-profile tab never briefly displays the previous tab's names.
-    state.databases = state
-        .profile
-        .as_ref()
-        .and_then(|profile| state.palette_database_catalogs.get(profile))
-        .cloned()
-        .unwrap_or_default();
-    state.install_tables(match (&state.profile, &state.database) {
-        (Some(profile), Some(database)) => state
-            .palette_table_catalogs
-            .get(&(profile.clone(), database.clone()))
+    // Returning to a tab of the same profile/database reuses the live array:
+    // re-cloning thousands of names on every table switch is pure waste.
+    if state.profile != previous_context.0 {
+        state.databases = state
+            .profile
+            .as_ref()
+            .and_then(|profile| state.palette_database_catalogs.get(profile))
             .cloned()
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    });
+            .unwrap_or_default();
+    }
+    if (state.profile.clone(), state.database.clone()) != previous_context {
+        state.install_tables(match (&state.profile, &state.database) {
+            (Some(profile), Some(database)) => state
+                .palette_table_catalogs
+                .get(&(profile.clone(), database.clone()))
+                .cloned()
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        });
+    }
     state.recent_databases.clear();
     state.database_search.replace_text("");
     state.table_search.replace_text("");
@@ -419,7 +547,9 @@ pub(super) fn restore_active(state: &mut State, request_page: bool) {
         state.filter_editor_key = None;
         if request_page {
             state.browse.fetch_mode = super::keyset_fetch_mode(state, false);
-            super::request_table_page(state, false, None);
+            if !try_restore_retained_browse(state) {
+                super::request_table_page(state, false, None);
+            }
         }
     } else {
         state.browse = browse::BrowseState::default();
@@ -442,6 +572,7 @@ pub(super) fn select(state: &mut State, id: &str) {
     if !cancelled_history {
         super::stash_active_browse_state(state);
         snapshot_active(state);
+        retain_active_browse_grid(state);
     }
     let _ = state
         .tabs
@@ -459,6 +590,7 @@ pub(super) fn add(state: &mut State) {
     if !cancelled_history {
         super::stash_active_browse_state(state);
         snapshot_active(state);
+        retain_active_browse_grid(state);
     }
     let pair = allocate(state);
     if let Some(tabs) = state.tabs.as_mut() {
@@ -491,6 +623,7 @@ pub(super) fn open_sql_console_with_sql(state: &mut State, sql: String) {
     state.route = Route::Sql;
     refresh_presentations(state);
     state.query_model.editor = rune::TextEdit::new(sql);
+    state.query_model.note_editor_changed();
     state.query_model.last_run_sql.clear();
     state.query_model.result_rows = 0;
     state.query_model.has_more = false;
@@ -513,6 +646,7 @@ pub(super) fn duplicate(state: &mut State) {
     }
     super::stash_active_browse_state(state);
     snapshot_active(state);
+    retain_active_browse_grid(state);
     let request = BrowseRequest {
         offset: 0,
         page_size: state.browse.page_size,
@@ -601,6 +735,7 @@ pub(super) fn close(state: &mut State, id: &str) {
     }
     if let Some(closed_ui_key) = closed_ui_key {
         state.ui_sessions.remove(&closed_ui_key);
+        state.browse_retained.remove(&closed_ui_key);
     }
     if was_active {
         restore_active(state, true);
@@ -650,6 +785,7 @@ pub(super) fn switch_by_cycle(state: &mut State, forward: bool) {
     if !cancelled_history {
         super::stash_active_browse_state(state);
         snapshot_active(state);
+        retain_active_browse_grid(state);
     }
     if state
         .tabs
@@ -1102,6 +1238,28 @@ mod tests {
         assert_eq!(state.profile.as_deref(), Some("second-profile"));
         assert_eq!(state.databases, ["second-db"]);
         assert!(state.tables.is_empty());
+    }
+
+    #[test]
+    fn switching_to_a_tab_in_the_same_database_reuses_the_live_catalogs() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "first-profile".into(),
+            database_name: Some("first-db".into()),
+            table_name: Some("second-table".into()),
+        });
+        state.install_tables(vec!["live-only".into()]);
+        let revision = state.tables_revision;
+
+        select(&mut state, "rune-tab-2");
+
+        assert_eq!(state.profile.as_deref(), Some("first-profile"));
+        assert_eq!(state.databases, ["first-db"]);
+        assert_eq!(
+            state.tables,
+            ["live-only"],
+            "the shared catalog must not be rebuilt from the cache"
+        );
+        assert_eq!(state.tables_revision, revision);
     }
 
     #[test]

@@ -238,21 +238,20 @@ pub fn explain_target(
     caret_utf16: usize,
     selection: StatementSelection,
 ) -> Option<String> {
-    let segments = query_statement::statements(source);
-    let selected: Vec<SqlStatement> = match selection {
-        StatementSelection::All => segments,
+    match selection {
+        // Copy only the statement at the caret; the rest stay uncopied ranges.
         StatementSelection::Current => {
-            query_statement::statement_at_utf16(source, &segments, caret_utf16)
-                .into_iter()
-                .collect()
+            query_statement::statement_text_at_utf16(source, caret_utf16)
         }
-    };
-    let mut statements = selected.into_iter();
-    let first = statements.next()?;
-    if statements.next().is_some() {
-        return None;
+        StatementSelection::All => {
+            let mut segments = query_statement::statements(source).into_iter();
+            let first = segments.next()?;
+            if segments.next().is_some() {
+                return None;
+            }
+            Some(first.text)
+        }
     }
-    Some(first.text)
 }
 
 #[derive(Clone, Debug, PartialEq)]

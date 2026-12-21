@@ -9,7 +9,6 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use rune::{Color, Span};
-use rune_kit::syntax::{Highlighter, Paint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -94,59 +93,156 @@ impl Palette {
 }
 
 thread_local! {
-    // Rune's cache is bounded and keys results by highlighter, language and exact source.
-    // Distinct keys retain the two appearance palettes without rescanning on each render.
-    static LIGHT: Highlighter = Highlighter::new(|_, source| highlights(source, Palette::new(false))).key("mydbms-swift-sql-light-v1");
-    static DARK: Highlighter = Highlighter::new(|_, source| highlights(source, Palette::new(true))).key("mydbms-swift-sql-dark-v1");
-    // The derived `Vec<Span>` is rebuilt on every call even on a highlight cache
-    // hit, so keep the last (source, palette) result ready to clone.
-    static SPANS: RefCell<Option<(String, bool, Rc<Vec<Span>>)>> = const { RefCell::new(None) };
+    // Per-line token cache. A keystroke changes one line, so an unchanged
+    // 200 KB script re-uses every other line's tokens instead of rescanning
+    // the whole document. Lines are cached only when they start and end in the
+    // default scanner state, so a cache hit can never hide the start of a
+    // multi-line string or block comment.
+    static LINES: RefCell<LineCache> = RefCell::new(LineCache::default());
+}
+
+const MAX_CACHED_LINES: usize = 4096;
+
+/// Scanner state at a line boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Scan {
+    /// Open quote byte while inside a string, else 0.
+    quote: u8,
+    /// Inside a `/* ... */` comment.
+    block_comment: bool,
+}
+
+type LineTokens = Vec<(Range<usize>, Kind)>;
+
+#[derive(Default)]
+struct LineCache {
+    lines: std::collections::HashMap<String, Rc<LineTokens>>,
+    order: std::collections::VecDeque<String>,
+    #[cfg(test)]
+    tokenized_lines: usize,
+}
+
+impl LineCache {
+    fn get(&self, line: &str) -> Option<Rc<LineTokens>> {
+        self.lines.get(line).cloned()
+    }
+
+    fn insert(&mut self, line: String, tokens: Rc<LineTokens>) {
+        if self.lines.insert(line.clone(), tokens).is_none() {
+            self.order.push_back(line);
+        }
+        while self.order.len() > MAX_CACHED_LINES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.lines.remove(&oldest);
+            }
+        }
+    }
 }
 
 pub(super) fn spans(source: &str, dark: bool) -> Vec<Span> {
-    let cached = SPANS.with(|cell| {
-        let cache = cell.borrow();
-        cache.as_ref().and_then(|(text, cached_dark, spans)| {
-            (text == source && *cached_dark == dark).then(|| spans.clone())
-        })
-    });
-    if let Some(spans) = cached {
-        return (*spans).clone();
-    }
-    let found = if dark {
-        DARK.with(|h| h.highlight(Some("mydbms-sql"), source))
-    } else {
-        LIGHT.with(|h| h.highlight(Some("mydbms-sql"), source))
-    };
-    let spans: Vec<Span> = found
-        .iter()
-        .map(|(range, paint)| {
-            let color = match paint {
-                Paint::Color(color) => *color,
-                Paint::Kind(_) => unreachable!("the SQL highlighter emits fixed colors"),
-            };
-            let mut span = Span::new(range.start, range.end);
-            span.color = Some(color);
+    let palette = Palette::new(dark);
+    let mut spans = Vec::new();
+    let mut scan = Scan::default();
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        let entry = scan;
+        let cached = if entry == Scan::default() {
+            LINES.with(|cache| cache.borrow().get(line))
+        } else {
+            None
+        };
+        let tokens = match cached {
+            Some(tokens) => tokens,
+            None => {
+                let mut current = entry;
+                let tokens = tokenize_line(line, &mut current);
+                let tokens = Rc::new(tokens);
+                if entry == Scan::default() && current == Scan::default() {
+                    LINES.with(|cache| cache.borrow_mut().insert(line.to_owned(), tokens.clone()));
+                }
+                #[cfg(test)]
+                LINES.with(|cache| cache.borrow_mut().tokenized_lines += 1);
+                scan = current;
+                tokens
+            }
+        };
+        spans.extend(tokens.iter().map(|(range, kind)| {
+            let mut span = Span::new(offset + range.start, offset + range.end);
+            span.color = Some(palette.color(*kind));
             span
-        })
-        .collect();
-    SPANS.with(|cell| {
-        *cell.borrow_mut() = Some((source.to_owned(), dark, Rc::new(spans.clone())));
-    });
+        }));
+        offset += line.len();
+    }
     spans
 }
 
-fn highlights(source: &str, palette: Palette) -> Vec<(Range<usize>, Paint)> {
-    tokens(source)
-        .into_iter()
-        .map(|(range, kind)| (range, Paint::Color(palette.color(kind))))
-        .collect()
+#[cfg(test)]
+fn take_tokenized_lines() -> usize {
+    LINES.with(|cache| std::mem::take(&mut cache.borrow_mut().tokenized_lines))
 }
 
+/// Tokens of a whole source, split per line with the same scanner state the
+/// per-frame highlighter carries. Kept as the reference the parity tests read.
 fn tokens(source: &str) -> Vec<(Range<usize>, Kind)> {
-    let bytes = source.as_bytes();
+    let mut scan = Scan::default();
+    let mut found = Vec::new();
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        for (range, kind) in tokenize_line(line, &mut scan) {
+            found.push((offset + range.start..offset + range.end, kind));
+        }
+        offset += line.len();
+    }
+    found
+}
+
+fn tokenize_line(line: &str, scan: &mut Scan) -> LineTokens {
+    let bytes = line.as_bytes();
     let mut index = 0;
     let mut found = Vec::new();
+
+    if scan.block_comment {
+        let start = 0;
+        let mut closed = false;
+        while index < bytes.len() {
+            if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                index += 2;
+                closed = true;
+                break;
+            }
+            index += 1;
+        }
+        found.push((start..index, Kind::Comment));
+        if !closed {
+            return found;
+        }
+        scan.block_comment = false;
+    } else if scan.quote != 0 {
+        let start = 0;
+        let quote = scan.quote;
+        let mut closed = false;
+        while index < bytes.len() {
+            let inner = bytes[index];
+            if inner == b'\\' {
+                index = (index + 2).min(bytes.len());
+                continue;
+            }
+            if quote == b'\'' && inner == quote && bytes.get(index + 1) == Some(&quote) {
+                index += 2;
+                continue;
+            }
+            index += 1;
+            if inner == quote {
+                closed = true;
+                break;
+            }
+        }
+        found.push((start..index, Kind::String));
+        if !closed {
+            return found;
+        }
+        scan.quote = 0;
+    }
 
     while index < bytes.len() {
         let byte = bytes[index];
@@ -159,18 +255,25 @@ fn tokens(source: &str) -> Vec<(Range<usize>, Kind)> {
         } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
             let start = index;
             index += 2;
+            let mut closed = false;
             while index < bytes.len() {
                 if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
                     index += 2;
+                    closed = true;
                     break;
                 }
                 index += 1;
             }
             found.push((start..index, Kind::Comment));
+            if !closed {
+                scan.block_comment = true;
+                return found;
+            }
         } else if byte == b'\'' || byte == b'"' {
             let start = index;
             let quote = byte;
             index += 1;
+            let mut closed = false;
             while index < bytes.len() {
                 let inner = bytes[index];
                 if inner == b'\\' {
@@ -183,10 +286,15 @@ fn tokens(source: &str) -> Vec<(Range<usize>, Kind)> {
                 }
                 index += 1;
                 if inner == quote {
+                    closed = true;
                     break;
                 }
             }
             found.push((start..index, Kind::String));
+            if !closed {
+                scan.quote = quote;
+                return found;
+            }
         } else if byte.is_ascii_digit() {
             let start = index;
             while index < bytes.len() && is_number_char(bytes[index]) {
@@ -198,7 +306,7 @@ fn tokens(source: &str) -> Vec<(Range<usize>, Kind)> {
             while index < bytes.len() && is_word_char(bytes[index]) {
                 index += 1;
             }
-            let word = source[start..index].to_ascii_lowercase();
+            let word = line[start..index].to_ascii_lowercase();
             let kind = if FUNCTIONS.contains(&word.as_str()) || bytes.get(index) == Some(&b'(') {
                 Some(Kind::Function)
             } else if KEYWORDS.contains(&word.as_str()) {
@@ -311,5 +419,115 @@ mod tests {
             && !span.mono
             && span.bg.is_none()
             && span.underline.is_none()));
+    }
+
+    #[test]
+    fn unchanged_script_reuses_cached_lines_and_an_edit_retokenizes_only_its_line() {
+        let script = "SELECT count(*) FROM users WHERE id = 1;\n".repeat(400);
+        let _ = spans(&script, true);
+        let _ = take_tokenized_lines();
+        let _ = spans(&script, true);
+        assert_eq!(
+            take_tokenized_lines(),
+            0,
+            "an unchanged frame rescans nothing"
+        );
+
+        let edited = script.replacen("SELECT count(*)", "SELECT sum(*)", 1);
+        let _ = spans(&edited, true);
+        assert_eq!(
+            take_tokenized_lines(),
+            1,
+            "only the edited line is rescanned"
+        );
+    }
+
+    #[test]
+    fn multi_line_strings_and_comments_stay_colored_after_a_cache_warm() {
+        let sql = "SELECT 'a\nb', \"c\nd\";\n/* x\ny */ SELECT 2; # tail\nSELECT 3";
+        let ranges = |spans: &[Span]| {
+            spans
+                .iter()
+                .map(|span| (span.start, span.end))
+                .collect::<Vec<_>>()
+        };
+        let first = spans(sql, true);
+        let second = spans(sql, true);
+        assert_eq!(ranges(&first), ranges(&second));
+        assert_eq!(first.len(), second.len());
+        assert_eq!(tokens(sql), tokens(sql));
+    }
+
+    #[test]
+    #[ignore = "benchmark; run with --ignored --nocapture"]
+    fn large_script_span_and_statement_timings() {
+        use std::time::Instant;
+
+        let unit = "SELECT id, email, created_at FROM users WHERE tenant_id = 42 AND status = 'active' ORDER BY created_at DESC LIMIT 50;\n";
+        let script = unit.repeat(200_000 / unit.len() + 1);
+        assert!(script.len() >= 200_000);
+        let caret = script.len() / 2;
+
+        let started = Instant::now();
+        let baseline_tokens = tokens(&script);
+        println!(
+            "tokens 200 KB, no line cache: {:?} ({} spans)",
+            started.elapsed(),
+            baseline_tokens.len()
+        );
+
+        let started = Instant::now();
+        let cold = spans(&script, true);
+        println!(
+            "spans 200 KB, cold line cache: {:?} ({} spans)",
+            started.elapsed(),
+            cold.len()
+        );
+
+        let mut warm = std::time::Duration::MAX;
+        for _ in 0..20 {
+            let started = Instant::now();
+            let painted = spans(&script, true);
+            warm = warm.min(started.elapsed());
+            assert_eq!(painted.len(), cold.len());
+        }
+        println!("spans 200 KB, warm line cache: {warm:?}");
+
+        let started = Instant::now();
+        let parts = crate::query_statement::statements(&script);
+        println!(
+            "statements 200 KB: {:?} ({} statements)",
+            started.elapsed(),
+            parts.len()
+        );
+
+        let started = Instant::now();
+        let target =
+            crate::query::explain_target(&script, caret, crate::query::StatementSelection::Current);
+        let optimized = started.elapsed();
+
+        // Baseline: the previous explain_target materialized every statement's
+        // text and then selected one from the copied list.
+        let started = Instant::now();
+        let baseline = {
+            let segments = crate::query_statement::statements(&script);
+            let selected: Vec<_> =
+                crate::query_statement::statement_at_utf16(&script, &segments, caret)
+                    .into_iter()
+                    .collect();
+            let mut statements = selected.into_iter();
+            let first = statements.next();
+            if statements.next().is_some() {
+                None
+            } else {
+                first.map(|statement| statement.text)
+            }
+        };
+        println!(
+            "explain_target 200 KB: baseline {:?} -> optimized {optimized:?} ({} bytes)",
+            started.elapsed(),
+            target.as_ref().map_or(0, |target| target.len())
+        );
+        assert_eq!(target, baseline);
     }
 }

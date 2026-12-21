@@ -4,7 +4,7 @@
 //! synchronous FFI call on a worker. This module owns trigger, debounce,
 //! stale-response, keyboard, and UTF-8 replacement behavior.
 
-use crate::query::query_view::QueryConsoleHost;
+use crate::query::query_view::{EditorRevision, QueryConsoleHost};
 use crate::query::{
     complete_request, QueryApi, QueryCompletionRequest, QueryContext, MAX_COMPLETIONS,
     MAX_COMPLETION_SQL_BYTES,
@@ -13,6 +13,7 @@ use my_dbms_ffi::{ExplorerError, SqlCompletionKind, SqlCompletionRecord};
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 pub const DEBOUNCE_SECONDS: f64 = 0.120;
 /// Key of the bounded, scrolling popup mounted by `query_view`. `Tx` reveal
@@ -28,10 +29,13 @@ pub fn completion_row_key(index: usize) -> String {
 pub struct CompletionSnapshot {
     pub context: QueryContext,
     pub tab_id: String,
-    pub sql: String,
+    /// Shared, so the debounce and the observed snapshot never copy the SQL.
+    pub sql: Rc<str>,
     pub caret_utf8: usize,
     pub anchor_utf8: usize,
     pub active_table: Option<String>,
+    /// O(1) revision of the editor and selection this snapshot was built from.
+    pub revision: EditorRevision,
 }
 
 impl CompletionSnapshot {
@@ -46,7 +50,7 @@ impl CompletionSnapshot {
         self.context.profile_id == request.profile_id
             && self.context.database == request.database
             && self.tab_id == request.tab_id
-            && self.sql == request.sql
+            && self.sql.as_ref() == request.sql
             && self.caret_utf8 == request.caret_utf8
             && self.anchor_utf8 == request.anchor_utf8
             && self.active_table == request.active_table
@@ -139,12 +143,10 @@ fn clamp_char_boundary(text: &str, offset: usize) -> usize {
 /// matching revision is used solely to skip work when nothing is on screen.
 fn source_revision<H: CompletionHost>(host: &H) -> Option<u64> {
     let context = host.query_context()?;
-    let editor = &host.query_model().editor;
+    let model = host.query_model();
     let mut hasher = DefaultHasher::new();
-    editor.text.hash(&mut hasher);
-    editor.anchor.hash(&mut hasher);
-    editor.focus.hash(&mut hasher);
-    editor.preedit().hash(&mut hasher);
+    model.editor_revision().hash(&mut hasher);
+    model.editor.preedit().hash(&mut hasher);
     context.profile_id.hash(&mut hasher);
     context.database.hash(&mut hasher);
     (context.access_mode == my_dbms_ffi::ProfileAccessMode::ReadOnly).hash(&mut hasher);
@@ -181,24 +183,33 @@ pub fn poll<H: CompletionHost>(host: &mut H, now: f64, tx: &mut Tx) -> bool {
             } else {
                 state.dismiss();
             }
-        } else if snapshot != state.observed {
-            match (state.observed.as_ref(), snapshot.as_ref()) {
-                (None, Some(snapshot)) => state.observed = Some(snapshot.clone()),
-                (Some(previous), Some(snapshot)) if previous.same_context(snapshot) => {
-                    if previous.sql != snapshot.sql {
-                        state.schedule(now, false, snapshot);
-                    } else {
+        } else {
+            let changed = match (state.observed.as_ref(), snapshot.as_ref()) {
+                (None, Some(_)) | (Some(_), None) => true,
+                (Some(previous), Some(snapshot)) => {
+                    previous.revision != snapshot.revision || !previous.same_context(snapshot)
+                }
+                (None, None) => false,
+            };
+            if changed {
+                match (state.observed.as_ref(), snapshot.as_ref()) {
+                    (None, Some(snapshot)) => state.observed = Some(snapshot.clone()),
+                    (Some(previous), Some(snapshot)) if previous.same_context(snapshot) => {
+                        if previous.revision != snapshot.revision {
+                            state.schedule(now, false, snapshot);
+                        } else {
+                            state.dismiss();
+                            state.observed = Some(snapshot.clone());
+                        }
+                    }
+                    (Some(_), Some(snapshot)) => {
                         state.dismiss();
                         state.observed = Some(snapshot.clone());
                     }
-                }
-                (Some(_), Some(snapshot)) => {
-                    state.dismiss();
-                    state.observed = Some(snapshot.clone());
-                }
-                (_, None) => {
-                    state.dismiss();
-                    state.observed = None;
+                    (_, None) => {
+                        state.dismiss();
+                        state.observed = None;
+                    }
                 }
             }
         }
@@ -216,7 +227,7 @@ pub fn poll<H: CompletionHost>(host: &mut H, now: f64, tx: &mut Tx) -> bool {
                             profile_id: snapshot.context.profile_id.clone(),
                             database: snapshot.context.database.clone(),
                             tab_id: snapshot.tab_id.clone(),
-                            sql: snapshot.sql.clone(),
+                            sql: snapshot.sql.to_string(),
                             caret_utf8: snapshot.caret_utf8,
                             anchor_utf8: snapshot.anchor_utf8,
                             active_table: snapshot.active_table.clone(),
@@ -329,7 +340,8 @@ pub fn accept_selected<H: CompletionHost>(host: &mut H) {
     else {
         return;
     };
-    insert_completion(&mut host.query_model_mut().editor, &label);
+    let model = host.query_model_mut();
+    insert_completion(model.editor_edit_mut(), &label);
     dismiss_completion(host);
 }
 
@@ -503,6 +515,7 @@ mod tests {
                     caret_utf8: 9,
                     anchor_utf8: 9,
                     active_table: Some("users".into()),
+                    revision: EditorRevision::default(),
                 }),
                 dispatched: vec![],
                 snapshot_calls: std::cell::Cell::new(0),

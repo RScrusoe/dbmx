@@ -61,7 +61,11 @@ impl QueryTabRuntime {
         }
         Self {
             grid,
-            editor: std::mem::replace(&mut model.editor, TextEdit::new("")),
+            editor: {
+                let editor = std::mem::replace(&mut model.editor, TextEdit::new(""));
+                model.note_editor_changed();
+                editor
+            },
             row_limit: model.row_limit,
             message: std::mem::take(&mut model.message),
             error: model.error.take(),
@@ -83,6 +87,7 @@ impl QueryTabRuntime {
 
     pub fn restore(self, model: &mut QueryConsoleModel) -> GridState {
         model.editor = self.editor;
+        model.note_editor_changed();
         model.row_limit = self.row_limit;
         model.message = self.message;
         model.error = self.error;

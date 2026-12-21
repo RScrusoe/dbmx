@@ -1,6 +1,7 @@
 mod browse;
 mod browse_presentation_host;
 mod browse_refresh_host;
+mod browse_retained;
 mod browse_state_view;
 #[cfg(test)]
 mod cache_acceptance_tests;
@@ -390,6 +391,12 @@ struct State {
     /// and newer in-flight requests must not change the SQL shown for this page.
     displayed_browse_request: Option<DisplayedBrowseRequest>,
     ui_sessions: browse::UiSessions,
+    /// Decoded browse pages retained per tab+table, so returning to an
+    /// unchanged tab restores its grid synchronously instead of refetching.
+    browse_retained: browse_retained::RetainedBrowsePages,
+    /// Data revision of the page currently installed in `grid`. Compared with
+    /// the table's current revision when the page is retained.
+    installed_page_revision: u64,
     profile: Option<String>,
     database: Option<String>,
     table: Option<String>,
@@ -1058,7 +1065,7 @@ impl query::query_completion::CompletionHost for State {
         Some(query::query_completion::CompletionSnapshot {
             context: self.query_context()?,
             tab_id: self.tabs.as_ref()?.active().id.clone(),
-            sql: self.query_model.editor.text.clone(),
+            sql: std::rc::Rc::from(self.query_model.editor.text.as_str()),
             caret_utf8: self
                 .query_model
                 .editor
@@ -1070,6 +1077,7 @@ impl query::query_completion::CompletionHost for State {
                 .anchor
                 .min(self.query_model.editor.text.len()),
             active_table: self.table.clone(),
+            revision: self.query_model.editor_revision(),
         })
     }
     fn dispatch_completion(&mut self, request: query::QueryCompletionRequest) {
@@ -3122,6 +3130,10 @@ fn request_table_page_inner(
     clear_browse_diff(s, &presentation_key);
     let diff_baseline = s.browse_presentation.comparison_baseline(&presentation_key);
     let key = grid_table_key(&profile, &database, &table);
+    // Any new request makes a retained page for this table stale: it may be
+    // answered by the Rust session, but the UI page it would restore predates
+    // this request's filters/sort/offset or the write that triggered it.
+    s.browse_retained.note_request(&key);
     let cached_columns =
         (s.grid_key.as_deref() == Some(key.as_str())).then(|| s.grid.column_metadata());
     let timestamp_mode = s.settings.settings.default_timestamp_mode;
@@ -3390,6 +3402,7 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 }
                 let same_table = s.grid_key.as_deref() == Some(key.as_str());
                 install_grid_page(&mut s.grid, &key, same_table, prepared, has_primary_key);
+                s.installed_page_revision = s.browse_retained.revision(&key);
                 let to_sort_dir = |direction: &TableSortDirection| match direction {
                     TableSortDirection::Ascending => SortDir::Ascending,
                     TableSortDirection::Descending => SortDir::Descending,
@@ -5021,6 +5034,7 @@ fn fixture_sql_scene(s: &mut State) {
     fixture_grid_scene(s);
     s.route = Route::Sql;
     s.query_model.editor = TextEdit::new("SELECT id, email FROM customers WHERE id = 42;");
+    s.query_model.note_editor_changed();
     s.query_model.message = "Synthetic result · no database connection".into();
     let page = TablePageRecord {
         columns: Some(vec![TableColumnRecord {
@@ -20046,13 +20060,13 @@ mod sql_completion_runtime_tests {
 
         let snapshot = query::query_completion::CompletionHost::completion_snapshot(&runtime.state)
             .expect("completion snapshot");
-        assert_eq!(snapshot.sql, "SELECT us");
+        assert_eq!(snapshot.sql.as_ref(), "SELECT us");
         let request = query::QueryCompletionRequest {
             generation: runtime.state.query_model.completion.current_generation(),
             profile_id: snapshot.context.profile_id,
             database: snapshot.context.database,
             tab_id: snapshot.tab_id,
-            sql: snapshot.sql,
+            sql: snapshot.sql.to_string(),
             caret_utf8: snapshot.caret_utf8,
             anchor_utf8: snapshot.anchor_utf8,
             active_table: snapshot.active_table,
