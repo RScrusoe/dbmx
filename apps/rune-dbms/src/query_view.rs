@@ -2366,19 +2366,17 @@ pub(crate) fn move_sql_line(
     (lines.join("\n"), prefix + offset.min(moving.len()))
 }
 
-/// Route editor keys before native text editing. Command-Return runs the current
-/// statement, Command-Shift-F formats the whole draft; the completion popup gets
-/// first refusal on every other key. Escape cancels a running query only when
-/// the popup (or another layer) did not consume it, so dismissing suggestions
-/// never stops the query behind them.
-fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
+/// Console-wide chords, shared by the SQL editor and the shell's global key
+/// handler so they also work from the results grid and toolbar. Returns true
+/// when it consumed `event`. Escape is deliberately not here: the completion
+/// popup and higher app layers get it first (see `handle_editor_key`).
+pub fn console_chord<H: QueryConsoleHost>(
     host: &mut H,
     event: &rune::KeyEvent,
-    tx: &mut Tx,
+    _tx: &mut Tx,
 ) -> bool {
     // Explain gets the Option–Command–Return chord before run chords. Keep it
-    // distinct from plain Command–Return so the existing run behavior remains
-    // unchanged and the button's shortcut is discoverable in the UI.
+    // distinct from Command–Return so the run behavior stays unambiguous.
     if event.mods.cmd
         && event.mods.alt
         && !event.mods.shift
@@ -2396,14 +2394,19 @@ fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
         focus_goto_line(host);
         return true;
     }
-    // Check the selection chord before the plain one: Command–Return also
-    // matches Command–Shift–Return unless the shift case is handled first.
+    // Shift–Command–Return runs the whole file; plain Command–Return runs the
+    // selection when there is one, else the statement at the caret. Check the
+    // shift chord first: Command–Return also matches it otherwise.
     if event.mods.cmd && event.mods.shift && matches!(&event.key, rune::Key::Enter) {
-        run_selection(host);
+        run(host, StatementSelection::All);
         return true;
     }
-    if event.mods.cmd && matches!(&event.key, rune::Key::Enter) {
-        run(host, StatementSelection::Current);
+    if event.mods.cmd
+        && !event.mods.alt
+        && !event.mods.shift
+        && matches!(&event.key, rune::Key::Enter)
+    {
+        run_selection(host);
         return true;
     }
     if event.mods.cmd && event.mods.shift && matches!(&event.key, rune::Key::Command('f')) {
@@ -2420,6 +2423,103 @@ fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
         )
     {
         stop(host);
+        return true;
+    }
+    if event.mods.cmd
+        && !event.mods.alt
+        && !event.mods.shift
+        && matches!(&event.key, rune::Key::Command('/'))
+    {
+        let (text, caret) = {
+            let editor = &host.query_model().editor;
+            toggle_sql_comment(&editor.text, editor.focus)
+        };
+        replace_editor_text_undoable(host.query_model_mut(), text, caret);
+        return true;
+    }
+    if event.mods.cmd
+        && !event.mods.alt
+        && !event.mods.shift
+        && matches!(
+            &event.key,
+            rune::Key::Command('[') | rune::Key::Command(']')
+        )
+    {
+        let outdent = matches!(&event.key, rune::Key::Command('['));
+        let (text, anchor, focus) = {
+            let editor = &host.query_model().editor;
+            indent_sql(&editor.text, editor.anchor, editor.focus, outdent)
+        };
+        replace_editor_text_undoable(host.query_model_mut(), text, focus);
+        let editor = &mut host.query_model_mut().editor;
+        editor.anchor = anchor;
+        editor.focus = focus;
+        return true;
+    }
+    false
+}
+
+/// Indent every line the selection touches by four spaces, or outdent up to
+/// four. Returns the text with the anchor and focus mapped so the selection
+/// keeps covering the same characters.
+fn indent_sql(text: &str, anchor: usize, focus: usize, outdent: bool) -> (String, usize, usize) {
+    let start = anchor.min(focus).min(text.len());
+    let end = anchor.max(focus).min(text.len());
+    let line_start = text[..start].rfind('\n').map_or(0, |index| index + 1);
+    let line_end = text[end..]
+        .find('\n')
+        .map_or(text.len(), |index| end + index);
+    let lines = text[line_start..line_end].split('\n').collect::<Vec<_>>();
+    let mut shifts = Vec::with_capacity(lines.len());
+    let mut block = String::with_capacity(line_end - line_start + lines.len() * 4);
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            block.push('\n');
+        }
+        if outdent {
+            let removed = (line.len() - line.trim_start_matches(' ').len()).min(4);
+            block.push_str(&line[removed..]);
+            shifts.push(-(removed as isize));
+        } else {
+            block.push_str("    ");
+            block.push_str(line);
+            shifts.push(4);
+        }
+    }
+    let map = |position: usize| {
+        let position = position.clamp(line_start, line_end);
+        let mut old = line_start;
+        let mut shift = 0isize;
+        for (line, delta) in lines.iter().zip(&shifts) {
+            if position < old {
+                break;
+            }
+            shift += delta;
+            if position <= old + line.len() {
+                break;
+            }
+            old += line.len() + 1;
+        }
+        (position as isize + shift).max(line_start as isize) as usize
+    };
+    let mut result = String::with_capacity(text.len() + block.len());
+    result.push_str(&text[..line_start]);
+    result.push_str(&block);
+    result.push_str(&text[line_end..]);
+    (result, map(anchor), map(focus))
+}
+
+/// Route editor keys before native text editing. Console-wide chords come
+/// first; editor-only editing follows; the completion popup gets first refusal
+/// on every other key. Escape cancels a running query only when the popup (or
+/// another layer) did not consume it, so dismissing suggestions never stops
+/// the query behind them.
+fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
+    host: &mut H,
+    event: &rune::KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    if console_chord(host, event, tx) {
         return true;
     }
     if event.mods.cmd
@@ -2442,14 +2542,6 @@ fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
         if cut {
             replace_editor_text_undoable(model, text, caret);
         }
-        return true;
-    }
-    if event.mods.cmd && matches!(&event.key, rune::Key::Command('/')) {
-        let (text, caret) = {
-            let editor = &host.query_model().editor;
-            toggle_sql_comment(&editor.text, editor.focus)
-        };
-        replace_editor_text_undoable(host.query_model_mut(), text, caret);
         return true;
     }
     if event.mods.alt && !event.mods.cmd && matches!(&event.key, rune::Key::Up | rune::Key::Down) {
@@ -3560,41 +3652,79 @@ mod tests {
     }
 
     #[test]
-    fn selection_chord_runs_the_selection_and_command_return_still_runs_current() {
+    fn return_chords_run_selection_else_statement_and_shift_runs_the_file() {
         use rune::{Key, KeyEvent, Mods};
 
         let source = "SELECT 1;\nSELECT 2;";
         let mut tx = Tx::default();
-        let mut selection_host = host_with_selection(source, "SELECT 2");
-        assert!(handle_editor_key(
-            &mut selection_host,
-            &KeyEvent {
-                key: Key::Enter,
-                mods: Mods {
-                    cmd: true,
-                    shift: true,
-                    ..Mods::default()
-                },
+        let cmd = || KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
             },
-            &mut tx
-        ));
+        };
+        let cmd_shift = || KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        };
+
+        let mut selection_host = host_with_selection(source, "SELECT 2");
+        assert!(handle_editor_key(&mut selection_host, &cmd(), &mut tx));
         assert_eq!(selection_host.dispatched[0].statements, ["SELECT 2"]);
 
-        // The plain chord keeps its original current-statement behavior.
+        // With no selection the plain chord runs the statement at the caret.
         let mut current_host = host_with_selection(source, "SELECT 2");
         current_host.model.editor.set_caret(0);
-        assert!(handle_editor_key(
-            &mut current_host,
-            &KeyEvent {
-                key: Key::Enter,
-                mods: Mods {
-                    cmd: true,
-                    ..Mods::default()
-                },
-            },
-            &mut tx
-        ));
+        assert!(handle_editor_key(&mut current_host, &cmd(), &mut tx));
         assert_eq!(current_host.dispatched[0].statements, ["SELECT 1"]);
+
+        // Shift–Command–Return runs the whole file.
+        let mut file_host = host_with_selection(source, "SELECT 2");
+        assert!(handle_editor_key(&mut file_host, &cmd_shift(), &mut tx));
+        assert_eq!(file_host.dispatched[0].statements, ["SELECT 1", "SELECT 2"]);
+    }
+
+    #[test]
+    fn comment_and_indent_chords_edit_the_editor_text() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let mut tx = Tx::default();
+        let mut host = QueryRunHost {
+            context: Some(selection_context()),
+            ..QueryRunHost::default()
+        };
+        host.model.editor = TextEdit::new("SELECT 1;\nSELECT 2;");
+        host.model.editor.set_caret(0);
+        let chord = |key| KeyEvent {
+            key: Key::Command(key),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+
+        assert!(handle_editor_key(&mut host, &chord('/'), &mut tx));
+        assert_eq!(host.model.editor.text, "-- SELECT 1;\nSELECT 2;");
+        assert!(handle_editor_key(&mut host, &chord('/'), &mut tx));
+        assert_eq!(host.model.editor.text, "SELECT 1;\nSELECT 2;");
+
+        host.model.editor.set_caret(0);
+        assert!(handle_editor_key(&mut host, &chord(']'), &mut tx));
+        assert_eq!(host.model.editor.text, "    SELECT 1;\nSELECT 2;");
+        assert_eq!(host.model.editor.focus, 4, "the caret follows the indent");
+        assert!(handle_editor_key(&mut host, &chord('['), &mut tx));
+        assert_eq!(host.model.editor.text, "SELECT 1;\nSELECT 2;");
+        assert_eq!(host.model.editor.focus, 0, "outdent clamps at column zero");
+
+        // A selection indents every line it touches.
+        host.model.editor.set_selection(0, 10);
+        assert!(handle_editor_key(&mut host, &chord(']'), &mut tx));
+        assert_eq!(host.model.editor.text, "    SELECT 1;\n    SELECT 2;");
     }
 
     #[test]

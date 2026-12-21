@@ -456,6 +456,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
     }
     col()
         .key("context-tab-strip-frame")
+        .role("navigation")
         .w_full()
         .fill(crate::theme::surface::chrome(kit))
         .child(strip)

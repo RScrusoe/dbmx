@@ -441,12 +441,19 @@ fn try_restore_retained_browse(state: &mut State) -> bool {
     true
 }
 
-/// The surface a route's user starts from: the browse grid or the SQL editor.
-/// Other routes (settings, diagnostics, connections) own no single surface.
-fn surface_key(route: Route) -> Option<&'static str> {
-    match route {
-        Route::Browse => Some("browse-grid"),
+/// The surface a route's user starts from: the browse grid or catalog search,
+/// the SQL editor, Overview's refresh control or Settings' first control.
+/// Diagnostics and the connections landing own no single surface.
+fn surface_key(state: &State) -> Option<&'static str> {
+    match state.route {
+        Route::Browse if state.table.is_some() => Some("browse-grid"),
+        // Without a table the catalog search is the surface; without a
+        // database the connection list in the sidebar is.
+        Route::Browse if state.database.is_some() => Some("table-search"),
+        Route::Browse => Some("connection-profile-list"),
         Route::Sql => Some("sql-editor"),
+        Route::Overview => Some("refresh-table-overview"),
+        Route::Settings => Some("theme-mode-segmented"),
         _ => None,
     }
 }
@@ -461,11 +468,16 @@ fn focus_is_inside(route: Route, key: Option<&str>) -> bool {
     match route {
         Route::Browse => {
             key == "browse-grid"
+                || key == "database-select-trigger"
                 || key.starts_with("browse-")
                 || key.starts_with("filter-")
                 || key == "filter-value"
+                || key.starts_with("connection-")
+                || key == "table-search"
         }
         Route::Sql => key == "sql-editor" || key.starts_with("query-"),
+        Route::Overview => key == "refresh-table-overview",
+        Route::Settings => key == "theme-mode-segmented",
         _ => true,
     }
 }
@@ -475,13 +487,21 @@ fn focus_is_inside(route: Route, key: Option<&str>) -> bool {
 /// without this focus stays unset until the user clicks or tabs from the start.
 /// `focus_when_shown` waits for the surface to mount in this same commit.
 pub(super) fn focus_surface(state: &State, tx: &mut Tx) {
-    let Some(surface) = surface_key(state.route) else {
+    let Some(surface) = surface_key(state) else {
         return;
     };
     if focus_is_inside(state.route, tx.focused()) {
         return;
     }
     tx.focus_when_shown(surface, false);
+}
+
+/// Focus the destination surface even when the departing tab had focus on the
+/// same route: a newly added or duplicated tab mounts a fresh surface.
+pub(super) fn focus_new_surface(state: &State, tx: &mut Tx) {
+    if let Some(surface) = surface_key(state) {
+        tx.focus_when_shown(surface, false);
+    }
 }
 
 pub(super) fn restore_active(state: &mut State, request_page: bool) {

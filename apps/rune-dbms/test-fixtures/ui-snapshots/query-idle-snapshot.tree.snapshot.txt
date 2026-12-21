@@ -53,7 +53,7 @@ context-tab-color-cap-rune-tab-1|group||true|false
 context-tab-rune-tab-1|tab|fixture_events|true|false
 context-tab-shell|group||true|false
 context-tab-strip|tablist|Context tabs|true|false
-context-tab-strip-frame|group||true|false
+context-tab-strip-frame|navigation||true|false
 context-tab-strip-hairline|group||true|false
 context-tab-strip-items|group||true|false
 context-tab-strip-scroll|group||true|false
@@ -114,9 +114,9 @@ sql-workspace|group||true|false
 start-context-controls|group||true|false
 start-context-controls-scroll|group||true|false
 start-context-toolbar|group||true|false
-start-main-pane|group||true|false
+start-main-pane|main||true|false
 start-shell|group||true|false
-start-sidebar|group||true|false
+start-sidebar|navigation||true|false
 table-context|group||true|false
 table-context-count|text||true|false
 table-context-database|text||true|false

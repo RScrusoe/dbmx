@@ -116,6 +116,11 @@ fn display_key(key: &str) -> String {
         "down" => "↓".into(),
         "right" => "→".into(),
         "left" => "←".into(),
+        "home" => "↖".into(),
+        "end" => "↘".into(),
+        "pageup" => "⇞".into(),
+        "pagedown" => "⇟".into(),
+        "delete" => "⌦".into(),
         "-" => "−".into(),
         "f10" => "F10".into(),
         "menu" => "Menu".into(),
@@ -278,7 +283,7 @@ pub static CATALOG: &[Keybind] = &[
         action: "Cycle tabs",
         chords: &[Chord::ctrl("tab"), Chord::ctrl_shift("tab")],
         route: Route::Global,
-        detail: "Move to the next or previous tab.",
+        detail: "Move to the next or previous tab. While a filter field is focused, Ctrl-Shift-Tab moves to its operator instead.",
         source: "main.rs",
         probe: "tabs_host::switch_by_cycle",
     },
@@ -297,6 +302,65 @@ pub static CATALOG: &[Keybind] = &[
         detail: "Move the focused tab one position left or right.",
         source: "tabs_view.rs",
         probe: "fn tab_reorder_delta",
+    },
+    Keybind {
+        action: "Cycle regions",
+        chords: &[
+            Chord::plain("f6"),
+            Chord {
+                shift: true,
+                ..Chord::plain("f6")
+            },
+        ],
+        route: Route::Global,
+        detail: "Move focus between the sidebar, tab strip, filter bar, main content and row inspector; Shift+F6 goes back.",
+        source: "start_view.rs",
+        probe: "F6 / Shift+F6 cycle these landmark regions",
+    },
+    Keybind {
+        action: "Move tab strip focus",
+        chords: &[
+            Chord::plain("left"),
+            Chord::plain("right"),
+            Chord::plain("home"),
+            Chord::plain("end"),
+        ],
+        route: Route::Global,
+        detail: "Walk the visible tabs while the tab strip owns focus.",
+        source: "tabs_view.rs",
+        probe: "Key::Left => current.checked_sub(1)",
+    },
+    Keybind {
+        action: "Scratchpad: move entry selection",
+        chords: &[Chord::plain("up"), Chord::plain("down")],
+        route: Route::Global,
+        detail: "Walk the scratchpad entries while the panel owns focus.",
+        source: "scratchpad_view.rs",
+        probe: "selected_entry_id = Some(entries[next].id);",
+    },
+    Keybind {
+        action: "Scratchpad: open entry",
+        chords: &[Chord::plain("enter")],
+        route: Route::Global,
+        detail: "Navigate to the selected scratchpad entry.",
+        source: "scratchpad_view.rs",
+        probe: "host.scratchpad_navigate(entry);",
+    },
+    Keybind {
+        action: "Scratchpad: copy entry",
+        chords: &[Chord::cmd("c")],
+        route: Route::Global,
+        detail: "Copy the selected scratchpad entry's value.",
+        source: "scratchpad_view.rs",
+        probe: "tx.copy(entry.copy_value().to_owned());",
+    },
+    Keybind {
+        action: "Scratchpad: delete entry",
+        chords: &[Chord::plain("backspace"), Chord::plain("delete")],
+        route: Route::Global,
+        detail: "Remove the selected scratchpad entry.",
+        source: "scratchpad_view.rs",
+        probe: "host.scratchpad_remove_entry(id);",
     },
     Keybind {
         action: "Toggle scratchpad",
@@ -457,7 +521,7 @@ pub static CATALOG: &[Keybind] = &[
         action: "Focus filter operator",
         chords: &[Chord::ctrl_shift("tab")],
         route: Route::TableBrowse,
-        detail: "Move from either filter value field to its operator.",
+        detail: "Move from either filter value field to its operator. Context-local: while the filter field is focused this wins over tab cycling.",
         source: "filter_editor_view.rs",
         probe: "operator_focus_chord(event)",
     },
@@ -523,6 +587,95 @@ pub static CATALOG: &[Keybind] = &[
         probe: "copy_grid_selection(s, tx)",
     },
     Keybind {
+        action: "Move column cursor",
+        chords: &[Chord::plain("left"), Chord::plain("right")],
+        route: Route::TableBrowse,
+        detail: "In the browse or SQL result grid, walk the focused column; its header is marked.",
+        source: "grid.rs",
+        probe: "fn column_cursor_arrows",
+    },
+    Keybind {
+        action: "Open cursor cell",
+        chords: &[Chord::plain("enter")],
+        route: Route::TableBrowse,
+        detail: "Open the cell under the column cursor in the browse or SQL result grid.",
+        source: "grid.rs",
+        probe: "let column = cell_column_for_row(state.grid_state(), row)",
+    },
+    Keybind {
+        action: "Copy cursor cell",
+        chords: &[Chord {
+            alt: true,
+            ..Chord::cmd("c")
+        }],
+        route: Route::TableBrowse,
+        detail: "Copy the value under the column cursor; Cmd-C still copies the selected rows.",
+        source: "main.rs",
+        probe: "fn copy_grid_cursor_cell",
+    },
+    Keybind {
+        action: "Last page",
+        chords: &[Chord::cmd_shift("right")],
+        route: Route::TableBrowse,
+        detail: "Jump to the final page when an exact row count is known.",
+        source: "main.rs",
+        probe: "last_page(s);",
+    },
+    Keybind {
+        action: "Copy query",
+        chords: &[Chord::cmd_shift("c")],
+        route: Route::TableBrowse,
+        detail: "Copy the SQL behind the current browse page; scoped to the grid.",
+        source: "main.rs",
+        probe: "copy_current_view_sql(s, tx);",
+    },
+    Keybind {
+        action: "Extend grid selection",
+        chords: &[
+            Chord {
+                shift: true,
+                ..Chord::plain("up")
+            },
+            Chord {
+                shift: true,
+                ..Chord::plain("down")
+            },
+        ],
+        route: Route::TableBrowse,
+        detail: "Extend the row selection with the keyboard in the browse or SQL result grid.",
+        source: "grid.rs",
+        probe: "multi_select(true)",
+    },
+    Keybind {
+        action: "Select all grid rows",
+        chords: &[Chord::cmd("a")],
+        route: Route::TableBrowse,
+        detail: "Select every row on the current page of the browse or SQL result grid.",
+        source: "grid.rs",
+        probe: "multi_select(true)",
+    },
+    Keybind {
+        action: "Grid page keys",
+        chords: &[
+            Chord::plain("home"),
+            Chord::plain("end"),
+            Chord::plain("pageup"),
+            Chord::plain("pagedown"),
+        ],
+        route: Route::TableBrowse,
+        detail: "Jump to the first or last row, or move one viewport at a time.",
+        source: "grid.rs",
+        probe: "multi_select(true)",
+    },
+    Keybind {
+        action: "Collapse grid selection",
+        chords: &[Chord::plain("escape")],
+        route: Route::TableBrowse,
+        detail: "Collapse a multi-row selection back to the cursor row.",
+        source: "grid.rs",
+        probe: "multi_select(true)",
+    },
+    Keybind {
         action: "Move table selection",
         chords: &[Chord::plain("up"), Chord::plain("down")],
         route: Route::TableBrowse,
@@ -567,9 +720,9 @@ pub static CATALOG: &[Keybind] = &[
         action: "Run statement",
         chords: &[Chord::cmd("enter")],
         route: Route::SqlConsole,
-        detail: "Run the statement at the caret, with focus in the SQL editor or anywhere in the SQL console.",
-        source: "main.rs",
-        probe: "run_current_statement_globally(s);",
+        detail: "Run the selected SQL when there is one, else the statement at the caret, with focus in the SQL editor or anywhere in the SQL console.",
+        source: "query_view.rs",
+        probe: "fn console_chord",
     },
     Keybind {
         action: "Format SQL",
@@ -626,6 +779,101 @@ pub static CATALOG: &[Keybind] = &[
         detail: "Back out of the save-as-snippet prompt without saving.",
         source: "query_view.rs",
         probe: "cancel_save_snippet(host)",
+    },
+    Keybind {
+        action: "Explain statement",
+        chords: &[Chord {
+            alt: true,
+            ..Chord::cmd("enter")
+        }],
+        route: Route::SqlConsole,
+        detail: "Build the query plan for the statement at the caret without running it.",
+        source: "query_view.rs",
+        probe: "run_explain(host);",
+    },
+    Keybind {
+        action: "Run file",
+        chords: &[Chord::cmd_shift("enter")],
+        route: Route::SqlConsole,
+        detail: "Run every statement in the editor draft.",
+        source: "query_view.rs",
+        probe: "run(host, StatementSelection::All);",
+    },
+    Keybind {
+        action: "Go to line",
+        chords: &[Chord::ctrl("g")],
+        route: Route::SqlConsole,
+        detail: "Focus the go-to-line field for the SQL editor.",
+        source: "query_view.rs",
+        probe: "focus_goto_line(host);",
+    },
+    Keybind {
+        action: "Toggle SQL comment",
+        chords: &[Chord::cmd("/")],
+        route: Route::SqlConsole,
+        detail: "Comment or uncomment the line under the caret.",
+        source: "query_view.rs",
+        probe: "toggle_sql_comment(&editor.text",
+    },
+    Keybind {
+        action: "Indent / outdent lines",
+        chords: &[Chord::cmd("]"), Chord::cmd("[")],
+        route: Route::SqlConsole,
+        detail: "Shift the selected lines right (⌘]) or left (⌘[) by four spaces.",
+        source: "query_view.rs",
+        probe: "fn indent_sql",
+    },
+    Keybind {
+        action: "Move line up / down",
+        chords: &[
+            Chord {
+                alt: true,
+                ..Chord::plain("up")
+            },
+            Chord {
+                alt: true,
+                ..Chord::plain("down")
+            },
+        ],
+        route: Route::SqlConsole,
+        detail: "Move the caret line past its neighbour in the SQL editor.",
+        source: "query_view.rs",
+        probe: "move_sql_line(&editor.text",
+    },
+    Keybind {
+        action: "Duplicate line up / down",
+        chords: &[
+            Chord {
+                alt: true,
+                shift: true,
+                ..Chord::plain("up")
+            },
+            Chord {
+                alt: true,
+                shift: true,
+                ..Chord::plain("down")
+            },
+        ],
+        route: Route::SqlConsole,
+        detail: "Copy the caret line above or below itself.",
+        source: "query_view.rs",
+        probe: "move_sql_line(&editor.text",
+    },
+    Keybind {
+        action: "Cut SQL editor text",
+        chords: &[Chord::cmd("x")],
+        route: Route::SqlConsole,
+        detail: "Cut the editor selection to the clipboard.",
+        source: "query_view.rs",
+        probe: "fn copy_or_cut_sql",
+    },
+    Keybind {
+        action: "Undo SQL edit",
+        chords: &[Chord::cmd("z")],
+        route: Route::SqlConsole,
+        detail: "Step back through editor edits in one undo group.",
+        source: "query_view.rs",
+        probe: "fn replace_editor_text_undoable",
     },
     // Command palette
     Keybind {
@@ -745,6 +993,38 @@ pub static CATALOG: &[Keybind] = &[
         source: "main.rs",
         probe: "cell_editor_view::copy_all_if_unselected(editor, tx)",
     },
+    Keybind {
+        action: "Connection menu: edit",
+        chords: &[Chord::cmd("e")],
+        route: Route::Modals,
+        detail: "Menu-scoped: only while the connection context menu is open.",
+        source: "profile_actions_host.rs",
+        probe: "fn menu_shortcut",
+    },
+    Keybind {
+        action: "Connection menu: duplicate",
+        chords: &[Chord::cmd_shift("d")],
+        route: Route::Modals,
+        detail: "Menu-scoped: only while the connection context menu is open.",
+        source: "profile_actions_host.rs",
+        probe: "fn menu_shortcut",
+    },
+    Keybind {
+        action: "Connection menu: reconnect",
+        chords: &[Chord::cmd("r")],
+        route: Route::Modals,
+        detail: "Menu-scoped: only while the connection context menu is open.",
+        source: "profile_actions_host.rs",
+        probe: "fn menu_shortcut",
+    },
+    Keybind {
+        action: "Connection menu: delete (armed)",
+        chords: &[Chord::cmd("backspace")],
+        route: Route::Modals,
+        detail: "Menu-scoped: only while the connection context menu is open; the first press arms, the second confirms.",
+        source: "profile_actions_host.rs",
+        probe: "fn menu_shortcut",
+    },
 ];
 
 /// Keycap labels for a catalog action, or `None` when the action is unknown.
@@ -805,6 +1085,8 @@ mod tests {
             "filter_editor_view.rs" => include_str!("filter_editor_view.rs"),
             "grid.rs" => include_str!("grid.rs"),
             "tabs_view.rs" => include_str!("tabs_view.rs"),
+            "scratchpad_view.rs" => include_str!("scratchpad_view.rs"),
+            "profile_actions_host.rs" => include_str!("profile_actions_host.rs"),
             other => panic!("catalog references unknown source file: {other}"),
         }
     }
@@ -876,7 +1158,7 @@ mod tests {
                 all()
                     .iter()
                     .filter(|entry| entry.chords.contains(&chord))
-                    .all(|entry| entry.action == action),
+                    .all(|entry| entry.action == action || entry.detail.starts_with("Menu-scoped")),
                 "{chord:?} is claimed by another action"
             );
         }
@@ -1021,5 +1303,227 @@ mod tests {
             ["⌃", "⌥", "⌘", "K"]
         );
         assert_eq!(Chord::plain("escape").keycaps(), ["Esc"]);
+    }
+
+    #[test]
+    fn every_audited_dispatch_chord_is_catalogued() {
+        // Reverse drift: the chord each dispatch site handles must have a
+        // catalog entry. The probe pins the site, so a change there fails here
+        // until the catalog and this audit move together.
+        let audit: &[(&str, &str, Chord)] = &[
+            // SQL editor and console-wide chords.
+            (
+                "query_view.rs",
+                "run_explain(host);",
+                Chord {
+                    alt: true,
+                    ..Chord::cmd("enter")
+                },
+            ),
+            ("query_view.rs", "focus_goto_line(host);", Chord::ctrl("g")),
+            (
+                "query_view.rs",
+                "run(host, StatementSelection::All);",
+                Chord::cmd_shift("enter"),
+            ),
+            ("query_view.rs", "run_selection(host);", Chord::cmd("enter")),
+            (
+                "query_view.rs",
+                "toggle_sql_comment(&editor.text",
+                Chord::cmd("/"),
+            ),
+            (
+                "query_view.rs",
+                "move_sql_line(&editor.text",
+                Chord {
+                    alt: true,
+                    ..Chord::plain("up")
+                },
+            ),
+            (
+                "query_view.rs",
+                "move_sql_line(&editor.text",
+                Chord {
+                    alt: true,
+                    shift: true,
+                    ..Chord::plain("down")
+                },
+            ),
+            ("query_view.rs", "fn copy_or_cut_sql", Chord::cmd("x")),
+            (
+                "query_view.rs",
+                "fn replace_editor_text_undoable",
+                Chord::cmd("z"),
+            ),
+            ("query_view.rs", "fn indent_sql", Chord::cmd("]")),
+            ("query_view.rs", "fn indent_sql", Chord::cmd("[")),
+            // Browse and query grids.
+            ("grid.rs", "fn column_cursor_arrows", Chord::plain("left")),
+            ("grid.rs", "fn column_cursor_arrows", Chord::plain("right")),
+            (
+                "grid.rs",
+                "let column = cell_column_for_row(state.grid_state(), row)",
+                Chord::plain("enter"),
+            ),
+            (
+                "main.rs",
+                "fn copy_grid_cursor_cell",
+                Chord {
+                    alt: true,
+                    ..Chord::cmd("c")
+                },
+            ),
+            (
+                "grid.rs",
+                "multi_select(true)",
+                Chord {
+                    shift: true,
+                    ..Chord::plain("up")
+                },
+            ),
+            (
+                "grid.rs",
+                "multi_select(true)",
+                Chord {
+                    shift: true,
+                    ..Chord::plain("down")
+                },
+            ),
+            ("grid.rs", "multi_select(true)", Chord::cmd("a")),
+            ("grid.rs", "multi_select(true)", Chord::plain("home")),
+            ("grid.rs", "multi_select(true)", Chord::plain("end")),
+            ("grid.rs", "multi_select(true)", Chord::plain("pageup")),
+            ("grid.rs", "multi_select(true)", Chord::plain("pagedown")),
+            ("grid.rs", "multi_select(true)", Chord::plain("escape")),
+            // Tabs and scratchpad.
+            (
+                "tabs_view.rs",
+                "Key::Left => current.checked_sub(1)",
+                Chord::plain("left"),
+            ),
+            (
+                "tabs_view.rs",
+                "Key::Right => (current + 1 < items.len())",
+                Chord::plain("right"),
+            ),
+            ("tabs_view.rs", "Key::Home => Some(0)", Chord::plain("home")),
+            (
+                "tabs_view.rs",
+                "Key::End => items.len().checked_sub(1)",
+                Chord::plain("end"),
+            ),
+            (
+                "scratchpad_view.rs",
+                "selected_entry_id = Some(entries[next].id);",
+                Chord::plain("down"),
+            ),
+            (
+                "scratchpad_view.rs",
+                "let previous = index.map_or(entries.len() - 1",
+                Chord::plain("up"),
+            ),
+            (
+                "scratchpad_view.rs",
+                "host.scratchpad_navigate(entry);",
+                Chord::plain("enter"),
+            ),
+            (
+                "scratchpad_view.rs",
+                "tx.copy(entry.copy_value().to_owned());",
+                Chord::cmd("c"),
+            ),
+            (
+                "scratchpad_view.rs",
+                "host.scratchpad_remove_entry(id);",
+                Chord::plain("delete"),
+            ),
+            (
+                "scratchpad_view.rs",
+                "host.scratchpad_remove_entry(id);",
+                Chord::plain("backspace"),
+            ),
+            // Connection context menu (menu-scoped).
+            (
+                "profile_actions_host.rs",
+                "fn menu_shortcut",
+                Chord::cmd("e"),
+            ),
+            (
+                "profile_actions_host.rs",
+                "fn menu_shortcut",
+                Chord::cmd_shift("d"),
+            ),
+            (
+                "profile_actions_host.rs",
+                "fn menu_shortcut",
+                Chord::cmd("r"),
+            ),
+            (
+                "profile_actions_host.rs",
+                "fn menu_shortcut",
+                Chord::cmd("backspace"),
+            ),
+        ];
+        for (source, probe, chord) in audit {
+            assert!(
+                source_text(source).contains(probe),
+                "audit probe {probe:?} no longer exists in {source}"
+            );
+            assert!(
+                all().iter().any(|entry| entry.chords.contains(chord)),
+                "{source} dispatches {chord:?} but CATALOG does not list it"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_chords_say_they_are_context_local() {
+        let filter = all()
+            .iter()
+            .find(|entry| entry.action == "Focus filter operator")
+            .expect("filter operator entry");
+        assert!(filter.detail.contains("Context-local"), "{}", filter.detail);
+        for action in [
+            "Connection menu: edit",
+            "Connection menu: duplicate",
+            "Connection menu: reconnect",
+            "Connection menu: delete (armed)",
+        ] {
+            let entry = all()
+                .iter()
+                .find(|entry| entry.action == action)
+                .unwrap_or_else(|| panic!("missing {action}"));
+            assert!(
+                entry.detail.starts_with("Menu-scoped"),
+                "{action}: {}",
+                entry.detail
+            );
+        }
+    }
+
+    #[test]
+    fn sql_console_run_chords_match_dispatch() {
+        for (action, chord) in [
+            ("Run statement", Chord::cmd("enter")),
+            ("Run file", Chord::cmd_shift("enter")),
+            (
+                "Explain statement",
+                Chord {
+                    alt: true,
+                    ..Chord::cmd("enter")
+                },
+            ),
+            ("Go to line", Chord::ctrl("g")),
+            ("Toggle SQL comment", Chord::cmd("/")),
+            ("Indent / outdent lines", Chord::cmd("]")),
+            ("Indent / outdent lines", Chord::cmd("[")),
+        ] {
+            assert!(
+                all()
+                    .iter()
+                    .any(|entry| entry.action == action && entry.chords.contains(&chord)),
+                "missing {action} {chord:?}"
+            );
+        }
     }
 }

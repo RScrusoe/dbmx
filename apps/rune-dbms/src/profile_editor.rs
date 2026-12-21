@@ -228,6 +228,7 @@ impl ProfileEditorState {
         editor.form.id = None;
         editor.form.name = format!("{} copy", profile.name);
         editor.name = TextEdit::new(editor.form.name.clone());
+        editor.focus_primary();
         // The duplicate has no stored credential yet, so its (blank) password
         // field is authoritative. Retaining a saved password would make the
         // first save fail with ProfileNotFound.
@@ -236,7 +237,7 @@ impl ProfileEditorState {
     }
 
     pub fn new(form: ProfileForm) -> Self {
-        Self {
+        let mut editor = Self {
             name: TextEdit::new(form.name.clone()),
             host: TextEdit::new(form.host.clone()),
             port: TextEdit::new(form.port.clone()),
@@ -258,7 +259,14 @@ impl ProfileEditorState {
             url_import_open: false,
             url_import_text: TextEdit::new(""),
             save_hint_open: false,
-        }
+        };
+        editor.focus_primary();
+        editor
+    }
+
+    /// The modal's primary field: the profile name.
+    pub fn focus_primary(&mut self) {
+        self.name.focused = true;
     }
 
     /// Set when opening the editor from a saved profile with an existing tag.
@@ -523,7 +531,8 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             saving,
             kit,
             |s: &mut S| &mut s.profile_editor_mut().name,
-        ),
+        )
+        .key("profile-name-input"),
         None,
         name_invalid.then_some("Enter a profile name."),
         kit,

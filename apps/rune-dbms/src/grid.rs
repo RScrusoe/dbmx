@@ -167,6 +167,9 @@ pub struct GridState {
     header_menu: Option<(usize, (f32, f32))>,
     menu_origin: (f32, f32),
     selected_columns: std::collections::BTreeSet<usize>,
+    /// Keyboard column cursor, engaged by Left/Right. An index into `columns`;
+    /// `None` until the user moves it, so Enter keeps its pre-cursor behavior.
+    column_cursor: Option<usize>,
     /// Per-tab, process-lifetime names hidden from the grid presentation only.
     /// Copy/export/inspector keep reading every column from `columns`/`rows`.
     hidden_columns: HashSet<String>,
@@ -393,6 +396,7 @@ impl GridState {
         let schema_changed = self.schema_generation != Some(prepared.schema_generation);
         if new_table || schema_changed {
             self.clear_column_selection();
+            self.column_cursor = None;
             self.table = TableState::new()
                 .key(format!("grid:{}", prepared.table_key))
                 .multi_select(true);
@@ -807,6 +811,68 @@ impl GridState {
 
     pub fn selected_column(&self) -> Option<usize> {
         self.selected_columns.iter().next().copied()
+    }
+    /// Visible column indices, left to right.
+    fn visible_columns(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.columns.len())
+            .filter(|&index| !self.hidden_columns.contains(&self.columns[index].name))
+    }
+    /// The column the keyboard cursor is on, clamped to a visible column.
+    /// `None` until Left/Right engages the cursor.
+    pub fn cursor_column(&self) -> Option<usize> {
+        let requested = self.column_cursor?;
+        let visible = self.visible_columns().collect::<Vec<_>>();
+        if visible.contains(&requested) {
+            return Some(requested);
+        }
+        if visible.is_empty() {
+            return None;
+        }
+        Some(
+            visible
+                .iter()
+                .copied()
+                .find(|&index| index > requested)
+                .unwrap_or(visible[visible.len() - 1]),
+        )
+    }
+    /// Moves the keyboard column cursor one visible column left or right,
+    /// engaging it at the first (Right) or last (Left) visible column when it
+    /// had no position yet. Returns the column it lands on.
+    pub fn move_column_cursor(&mut self, delta: isize) -> Option<usize> {
+        let visible = self.visible_columns().collect::<Vec<_>>();
+        if visible.is_empty() {
+            return None;
+        }
+        let position = match self
+            .cursor_column()
+            .and_then(|column| visible.iter().position(|&index| index == column))
+        {
+            Some(position) => position as isize,
+            None if delta < 0 => visible.len() as isize,
+            None => -1,
+        };
+        let next = (position + delta).clamp(0, visible.len() as isize - 1) as usize;
+        self.column_cursor = visible.get(next).copied();
+        // A pointer-selected cell is no longer what Enter should open once the
+        // keyboard cursor moves.
+        self.pending_cell_activation = None;
+        self.column_cursor
+    }
+    /// The cell the keyboard acts on: the table's cursor row and the column cursor.
+    pub fn cursor_cell(&self) -> Option<(usize, usize)> {
+        let row = self
+            .table
+            .cursor()
+            .and_then(|id| row_index_for_id(self, id))
+            .or_else(|| self.selected_row_indices().first().copied())?;
+        let column = self.cursor_column()?;
+        (column < self.columns.len()).then_some((row, column))
+    }
+    /// The typed target under the column cursor, for cell actions.
+    pub fn cursor_cell_target(&self) -> Option<cell_menu::CellTarget> {
+        let (row, column) = self.cursor_cell()?;
+        cell_menu::target_at(self, row, column)
     }
     /// Menu selection replaces the entire column scope.
     pub fn select_column(&mut self, column: usize) {
@@ -1912,8 +1978,11 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
     if on_cell_open.is_some() || on_inspect.is_some() || open_intent.is_some() {
         table = table.on_open(move |state, id, tx| {
             if let Some(row) = row_index_for_id(state.grid_state(), id) {
-                let hovered_column = cell_column_for_row(state.grid_state(), row);
-                if let Some(column) = hovered_column {
+                // A pointer double press keeps its hovered cell; a keyboard
+                // Enter opens the cell under the column cursor.
+                let column = cell_column_for_row(state.grid_state(), row)
+                    .or_else(|| state.grid_state().cursor_column());
+                if let Some(column) = column {
                     if let Some(callback) = open_intent {
                         if let Some(target) = cell_menu::target_at(state.grid_state(), row, column)
                         {
@@ -2480,16 +2549,22 @@ pub fn horizontal_scroll<S: GridStateAccess + 'static>(
     state: &S,
     table: El,
     cell_menu_enabled: bool,
+    kit: &rune_kit::Kit,
 ) -> El {
+    let style = table_style(kit);
+    let column_cursor = header_column_cursor(state, &style, kit);
     rune::col()
         .key(format!("{key}-hscroll"))
         .role("none")
         .scroll_x()
         .scroll_edge_fade(12.0)
         // The table root owns focus; this ancestor sees only the keys the
-        // table passed on, so the Menu key can open its menu without
-        // replacing the table's own key handler.
+        // table passed on, so Left/Right can move the column cursor and the
+        // Menu key can open its menu without replacing the table's own handler.
         .on_key(move |state: &mut S, event, _tx| {
+            if column_cursor_arrows(state, event) {
+                return true;
+            }
             grid_context_menu_key(state, event, cell_menu_enabled, 40.0)
         })
         // The table reveals keyboard-selected rows in the scope its TableState
@@ -2499,8 +2574,64 @@ pub fn horizontal_scroll<S: GridStateAccess + 'static>(
                 .key(format!("grid:{}", state.grid_state().table_key()))
                 .role("none")
                 .h_full()
-                .child(table.key(key).h_full()),
+                .child(table.key(key).h_full())
+                .child(column_cursor),
         )
+}
+
+/// Left/Right move the column cursor while the grid owns focus. Rune's Table
+/// ignores them (`handle_key`), so they bubble to the grid's scroll ancestor;
+/// text fields and menus inside the grid consume their own arrows first.
+fn column_cursor_arrows<S: GridStateAccess>(state: &mut S, event: &rune::KeyEvent) -> bool {
+    let mods = event.mods;
+    if mods.cmd || mods.ctrl || mods.alt || mods.shift {
+        return false;
+    }
+    let delta = match event.key {
+        rune::Key::Left => -1,
+        rune::Key::Right => 1,
+        _ => return false,
+    };
+    state.grid_state_mut().move_column_cursor(delta);
+    true
+}
+
+/// Paints the column cursor over the header at the cursor column's width. It
+/// takes no input: a plain element is no hit target, so header presses pass
+/// through to the column header underneath.
+fn header_column_cursor<S: GridStateAccess>(
+    state: &S,
+    style: &TableStyle,
+    kit: &rune_kit::Kit,
+) -> El {
+    let grid = state.grid_state();
+    let Some(cursor) = grid.cursor_column() else {
+        return el().size(0.0, 0.0);
+    };
+    let mut x = 0.0;
+    for (index, column) in grid.columns.iter().enumerate() {
+        if grid.hidden_columns.contains(&column.name) {
+            continue;
+        }
+        let width = grid
+            .table_state()
+            .column_width(&column.id)
+            .unwrap_or_else(|| default_column_width(column))
+            .max(72.0);
+        if index == cursor {
+            return rune::col()
+                .key("grid-column-cursor")
+                .a11y_hidden()
+                .absolute(x, 0.0)
+                .w(width)
+                .h(style.header_height)
+                .justify_end()
+                .fill(kit.alpha(kit.c.text_accent, 0.10))
+                .child(el().w_full().h(2.0).fill(kit.c.text_accent));
+        }
+        x += width;
+    }
+    el().size(0.0, 0.0)
 }
 
 fn cell_column_for_row(grid: &GridState, row: usize) -> Option<usize> {
@@ -3446,6 +3577,29 @@ mod tests {
         assert_eq!(state.table_state().selected_len(), 0);
         assert_eq!(state.table_state().column_width(&old_column), None);
         assert_ne!(state.row_identity_at(0), Some(old_row.as_str()));
+    }
+
+    #[test]
+    fn column_cursor_clamps_to_visible_columns_and_resets_with_the_table() {
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/table", &wide_text_page(3, 1), None).unwrap());
+        assert_eq!(
+            state.cursor_column(),
+            None,
+            "arrows have not engaged it yet"
+        );
+        assert_eq!(state.move_column_cursor(1), Some(0));
+        assert_eq!(state.move_column_cursor(1), Some(1));
+        assert_eq!(state.move_column_cursor(-1), Some(0));
+        assert_eq!(
+            state.move_column_cursor(-1),
+            Some(0),
+            "clamped at the first visible column"
+        );
+        state.toggle_column_hidden("column_0");
+        assert_eq!(state.cursor_column(), Some(1), "a hidden column is skipped");
+        state.install_page(prepare_page("profile/db/other", &page(&[1]), None).unwrap());
+        assert_eq!(state.cursor_column(), None, "a new table drops the cursor");
     }
 
     #[test]
@@ -5170,6 +5324,7 @@ mod tests {
 
     // Synthetic shell with both a sidebar and an open inspector. No private state.
     fn scrolling_shell(state: &CellActivationState, cx: &mut rune::Cx<CellActivationState>) -> El {
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
         rune::col()
             .w_full()
             .h_full()
@@ -5181,10 +5336,16 @@ mod tests {
                     .min_h(0.0)
                     .child(el().w(180.0).h_full().child(text("Tables")))
                     .child(
-                        horizontal_scroll("browse-grid", state, activation_view(state, cx), false)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .h_full(),
+                        horizontal_scroll(
+                            "browse-grid",
+                            state,
+                            activation_view(state, cx),
+                            false,
+                            &kit,
+                        )
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h_full(),
                     )
                     .child(el().w(240.0).h_full().child(text("Inspector"))),
             )

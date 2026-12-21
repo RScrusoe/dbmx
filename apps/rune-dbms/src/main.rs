@@ -1984,7 +1984,10 @@ fn route_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     match index {
         1 => show_browse(s, tx),
         2 => show_sql(s, tx),
-        3 if s.table.is_some() => overview::request(s),
+        3 if s.table.is_some() => {
+            overview::request(s);
+            tabs_host::focus_surface(s, tx);
+        }
         _ => {}
     }
     true
@@ -2705,6 +2708,9 @@ fn choose_database(s: &mut State, name: String) {
     s.database_select_open = false;
     s.database_dropdown_open = false;
     s.database_chooser_highlight = None;
+    // Choosing a database lands the user in the table catalog: put the
+    // caret in its search so the next keys pick a table.
+    s.table_search.focused = true;
     let Some(engine) = s.engine.clone() else {
         s.loading = false;
         s.status = "Engine unavailable".into();
@@ -3933,6 +3939,20 @@ fn previous_page(s: &mut State) {
     }
 }
 
+/// Opt-Cmd-C copies the value under the column cursor, leaving Cmd-C for
+/// selected rows. Falls back to the hovered cell when no cursor is engaged.
+fn copy_grid_cursor_cell(s: &mut State, tx: &mut Tx) {
+    let target = s
+        .grid
+        .cursor_cell_target()
+        .or_else(|| s.grid.hovered_cell_target());
+    let Some(target) = target else {
+        s.error = Some("Move the column cursor onto a cell to copy it".into());
+        return;
+    };
+    cell_menu_host::dispatch(s, target, grid::cell_menu::CellMenuIntent::CopyValue, tx);
+}
+
 fn copy_grid_selection(s: &mut State, tx: &mut Tx) {
     match grid::GridStateAccess::grid_state(s).selected_rows_pasteboard_forms() {
         Ok(forms) => {
@@ -4359,12 +4379,14 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if event.is_command('t') && !event.mods.shift && !modal_open {
         s.auto_refresh_pending = None;
         tabs_host::add(s);
+        tabs_host::focus_new_surface(s, tx);
         overview::invalidate_overview(s);
         return true;
     }
     if event.is_command('d') && !event.mods.shift && !modal_open {
         s.auto_refresh_pending = None;
         tabs_host::duplicate(s);
+        tabs_host::focus_new_surface(s, tx);
         overview::invalidate_overview(s);
         return true;
     }
@@ -4439,12 +4461,10 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if s.route == Route::Sql
-        && event.mods.cmd
-        && matches!(event.key, rune::Key::Enter)
         && !modal_open
         && (!typing_in_text_input || sql_console_field_focused(s, tx))
+        && query::query_view::console_chord(s, event, tx)
     {
-        run_current_statement_globally(s);
         return true;
     }
     if event.is_command('f')
@@ -4478,11 +4498,24 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // TablePlus-style page navigation; only the table route, never behind a
-    // modal or while typing.
+    // modal or while typing. Shift–Command–Right is the last page the button
+    // advertises; plain Command–Right is the next one.
     if s.route == Route::Browse
         && !modal_open
         && !typing_in_text_input
         && s.table.is_some()
+        && event.mods.cmd
+        && event.mods.shift
+        && matches!(event.key, rune::Key::Right)
+    {
+        last_page(s);
+        return true;
+    }
+    if s.route == Route::Browse
+        && !modal_open
+        && !typing_in_text_input
+        && s.table.is_some()
+        && !event.mods.shift
         && ((event.mods.cmd && matches!(event.key, rune::Key::Right)) || event.is_command('→'))
     {
         next_page(s);
@@ -4542,8 +4575,39 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         s.scratchpad_open = !s.scratchpad_open;
         return true;
     }
+    // Shift–Command–C copies the SQL behind the current browse result. The
+    // Copy / export menu advertises it; it is scoped to the grid so text
+    // fields keep their own clipboard chords.
+    if event.is_command('c')
+        && event.mods.shift
+        && !event.mods.alt
+        && s.route == Route::Browse
+        && s.has_page
+        && s.profile_editor.is_none()
+        && tx.focused() == Some("browse-grid")
+    {
+        copy_current_view_sql(s, tx);
+        return true;
+    }
+    if event.mods.alt
+        && event.is_command('c')
+        && !event.mods.shift
+        && ((s.route == Route::Browse && s.has_page)
+            || (s.route == Route::Sql && s.query_grid.row_count() > 0))
+        && s.profile_editor.is_none()
+        && tx.focused()
+            == Some(if s.route == Route::Sql {
+                "query-grid"
+            } else {
+                "browse-grid"
+            })
+    {
+        copy_grid_cursor_cell(s, tx);
+        return true;
+    }
     if event.is_command('c')
         && !event.mods.shift
+        && !event.mods.alt
         && ((s.route == Route::Browse && s.has_page)
             || (s.route == Route::Sql && s.query_grid.row_count() > 0))
         && s.profile_editor.is_none()
@@ -5675,6 +5739,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                             Some(overlays),
                         ),
                         true,
+                        &k,
                     )
                     .grow(1.0)
                     .min_w(0.0)
@@ -6007,6 +6072,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         };
         let filter_editor = filter_editor_view::view(s, cx, &k, overlays)
             .key("browse-filter-editor")
+            .role("search")
             .w_full()
             .h(filter_height);
         let filter_editor = if s.filter_editor_expanded {
@@ -6163,6 +6229,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 Some(overlays),
             ),
             true,
+            &k,
         )
         .min_w(0.0)
         .min_h(0.0);
@@ -7735,6 +7802,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
     let row_index = inspector.row_index;
     let mut panel = col()
         .key("row-inspector")
+        .role("complementary")
         .w(width)
         .h_full()
         .min_h(0.0)
@@ -14107,7 +14175,7 @@ mod tests {
         );
     }
 
-    fn isolated_test_engine(label: &str) -> Arc<ExplorerEngine> {
+    pub(crate) fn isolated_test_engine(label: &str) -> Arc<ExplorerEngine> {
         let artifact_dir =
             std::env::temp_dir().join(format!("mydbms-rune-{}-{}", label, std::process::id()));
         let _ = std::fs::remove_dir_all(&artifact_dir);
@@ -18202,6 +18270,7 @@ mod tests {
                 is_exact: true,
             });
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
         runtime.frame(0.0);
         let rect = |runtime: &Runtime<State>, key: &str| {
             runtime
@@ -18224,6 +18293,42 @@ mod tests {
         runtime.frame(0.0);
         click_browse_control(&mut runtime, "browse-page-last");
         assert_eq!(runtime.state.browse.offset, 200);
+
+        // Shift–Command–Right is the chord the button advertises. It must land
+        // on the last page, not page forward like plain Command–Right.
+        runtime.state.browse.offset = 0;
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Right,
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.browse.offset, 25, "plain next page");
+        runtime.state.browse.offset = 0;
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Right,
+            mods: rune::Mods {
+                cmd: true,
+                shift: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.browse.offset, 200);
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Right,
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            runtime.state.browse.offset, 225,
+            "plain Command–Right still pages next"
+        );
     }
 
     #[test]
@@ -19336,7 +19441,7 @@ mod database_chooser_runtime_tests {
     }
 
     #[test]
-    fn mounted_chooser_keeps_search_focus_previews_then_commits_and_restores_trigger_focus() {
+    fn mounted_chooser_keeps_search_focus_previews_then_commits_into_table_search() {
         let mut runtime = runtime((900.0, 620.0));
         assert!(
             runtime
@@ -19382,10 +19487,17 @@ mod database_chooser_runtime_tests {
         assert_eq!(runtime.state.database.as_deref(), Some("tenant_02"));
         assert!(!runtime.state.database_select_open);
         assert!(
-            runtime.elements().iter().any(|element| {
-                element.focused && element.key.as_deref() == Some("database-select-trigger")
-            }),
-            "closing returns focus to the chooser trigger"
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.focused && element.path.contains("/table-search/")),
+            "choosing a database lands focus in the table search: {:?}",
+            runtime
+                .elements()
+                .into_iter()
+                .filter(|element| element.focused)
+                .map(|element| (element.key, element.role, element.path))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -19922,6 +20034,223 @@ mod escape_routing_runtime_tests {
         runtime.key(route_key('2'));
         runtime.frame(1.0 / 60.0);
         assert_eq!(focused_keys(&runtime), vec!["sql-editor".to_string()]);
+    }
+
+    #[test]
+    fn overview_route_focuses_its_first_control() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut runtime = mounted(state);
+        runtime.key(KeyEvent {
+            key: Key::Command('3'),
+            mods: rune::Mods {
+                cmd: true,
+                alt: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        let focused = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .expect("Overview focuses a control");
+        assert!(
+            focused.path.contains("refresh-table-overview"),
+            "Overview focuses its first control: {focused:?}"
+        );
+    }
+
+    #[test]
+    fn closing_the_command_palette_returns_focus_to_the_tab_strip() {
+        let mut state = State::default();
+        tabs_host::initialize(&mut state, None);
+        let mut runtime = mounted(state);
+        runtime.key(KeyEvent {
+            key: Key::Command('k'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.focused && element.path.contains("command-palette")),
+            "the palette search owns focus"
+        );
+        press_escape(&mut runtime);
+        let focused = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .expect("the tab strip takes focus back");
+        assert!(
+            focused.path.contains("context-tab-strip"),
+            "closing the palette returns focus to the tab strip: {focused:?}"
+        );
+    }
+
+    #[test]
+    fn console_chords_work_from_the_toolbar_too() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let mut runtime = mounted(state);
+        click(&mut runtime, "query-format");
+        let before = runtime.state.query_model.editor.text.clone();
+
+        runtime.key(KeyEvent {
+            key: Key::Command(']'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_ne!(
+            runtime.state.query_model.editor.text, before,
+            "Cmd-] indents from the toolbar"
+        );
+
+        runtime.key(KeyEvent {
+            key: Key::Text("g".into()),
+            mods: rune::Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime.state.query_model.goto_line.focused,
+            "Ctrl-G reaches the console from the toolbar"
+        );
+    }
+
+    #[test]
+    fn shift_command_c_copies_the_current_view_sql_from_the_grid() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(crate::tests::isolated_test_engine("copy-query-chord"));
+        state.displayed_browse_request = Some(DisplayedBrowseRequest {
+            context: SelectedExportContext::capture(&state),
+            input: TableBrowseInput {
+                offset: 0,
+                page_size: BrowsePageSize::TwentyFive,
+                sort: None,
+                filters: Vec::new(),
+                default_sort: None,
+            },
+        });
+        let mut runtime = mounted(state);
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        click(&mut runtime, "browse-grid");
+        runtime.key(KeyEvent {
+            key: Key::Command('c'),
+            mods: rune::Mods {
+                cmd: true,
+                shift: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        let sql = clipboard
+            .text()
+            .expect("current-view SQL copied")
+            .to_string();
+        assert!(sql.contains("SELECT"), "{sql}");
+        assert!(sql.contains("fixture_events"), "{sql}");
+    }
+
+    #[test]
+    fn settings_route_focuses_its_first_control() {
+        let mut state = State::default();
+        tabs_host::initialize(&mut state, None);
+        let mut runtime = mounted(state);
+        click(&mut runtime, "route-settings");
+        let focused = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .expect("Settings focuses a control");
+        assert!(
+            focused.path.contains("theme-mode-segmented"),
+            "Settings focuses its first control: {focused:?}"
+        );
+    }
+
+    #[test]
+    fn new_and_duplicated_tabs_focus_their_surface() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        tabs_host::initialize(&mut state, None);
+        let mut runtime = mounted(state);
+        let command = |key| KeyEvent {
+            key: Key::Command(key),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        };
+        runtime.key(command('d'));
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            focused_keys(&runtime),
+            vec!["browse-grid".to_string()],
+            "a duplicated tab focuses its grid"
+        );
+        runtime.key(command('t'));
+        runtime.frame(1.0 / 60.0);
+        let focused = focused_keys(&runtime);
+        assert!(
+            focused
+                .first()
+                .is_some_and(|key| key.starts_with("connection-profile")),
+            "a blank tab focuses its connection list: {focused:?}"
+        );
+    }
+
+    #[test]
+    fn opening_the_cell_editor_focuses_its_primary_field() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        cell_host::open(&mut state, 0, 0);
+        let runtime = mounted(state);
+        let focused = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .expect("the cell editor focuses a field");
+        assert!(
+            focused.path.contains("cell-editor"),
+            "focus lands in the editor: {focused:?}"
+        );
+        assert!(
+            focused.path.contains("cell-editor-text"),
+            "the value field is primary: {focused:?}"
+        );
+    }
+
+    #[test]
+    fn opening_the_profile_editor_focuses_its_primary_field() {
+        let mut state = State::default();
+        fixture_profile_editor_scene(&mut state);
+        let runtime = mounted(state);
+        let focused = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .expect("the profile editor focuses a field");
+        assert_eq!(
+            focused.role, "textbox",
+            "the first form field is primary: {focused:?}"
+        );
+        assert!(
+            focused.path.contains("profile-editor"),
+            "focus lands in the editor: {focused:?}"
+        );
     }
 
     #[test]
@@ -23276,7 +23605,7 @@ mod palette_catalog_cache_tests {
 mod frontend_coverage_tests {
     use super::*;
     use crate::profile_editor::ProfileEditorHost;
-    use rune::{Env, Runtime};
+    use rune::{Env, Key, KeyEvent, Runtime};
     use std::cell::Cell;
 
     fn escape(state: &mut State, focused: Option<&str>) -> bool {
@@ -24052,6 +24381,234 @@ mod frontend_coverage_tests {
             violations.is_empty(),
             "Title Case in user-visible labels:\n{}",
             violations.join("\n")
+        );
+    }
+
+    fn landmark_path(runtime: &Runtime<State>, key: &str) -> String {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} is mounted"))
+            .path
+    }
+
+    #[test]
+    fn f6_cycles_focus_through_the_landmark_regions_in_order() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.inspector = grid::inspector::inspect_row(&state.grid, 2);
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let landmarks = [
+            "context-tab-strip-frame",
+            "start-sidebar",
+            "start-main-pane",
+            "browse-filter-editor",
+            "row-inspector",
+        ];
+        let paths = landmarks.map(|key| (key, landmark_path(&runtime, key)));
+        let current_landmark = |runtime: &Runtime<State>| {
+            let focused = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.focused)
+                .expect("F6 leaves focus somewhere");
+            paths
+                .iter()
+                .rev()
+                .find(|(_, path)| focused.path.starts_with(path.as_str()))
+                .map(|(key, _)| *key)
+                .unwrap_or_else(|| panic!("{} is inside no landmark", focused.path))
+        };
+        let mut forward = Vec::new();
+        for _ in 0..landmarks.len() * 2 {
+            runtime.key(KeyEvent {
+                key: Key::Function(6),
+                mods: Default::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+            forward.push(current_landmark(&runtime));
+        }
+        let expected = landmarks.repeat(2);
+        assert_eq!(
+            forward, expected,
+            "F6 rings the landmarks in document order"
+        );
+        let mut backward = Vec::new();
+        for _ in 0..landmarks.len() {
+            runtime.key(KeyEvent {
+                key: Key::Function(6),
+                mods: rune::Mods {
+                    shift: true,
+                    ..Default::default()
+                },
+            });
+            runtime.frame(1.0 / 60.0);
+            backward.push(current_landmark(&runtime));
+        }
+        assert_eq!(
+            backward,
+            [
+                "browse-filter-editor",
+                "start-main-pane",
+                "start-sidebar",
+                "context-tab-strip-frame",
+                "row-inspector",
+            ],
+            "Shift+F6 walks the ring backwards"
+        );
+    }
+
+    fn a11y_roles(value: &serde_json::Value, out: &mut Vec<String>) {
+        if let Some(role) = value.get("role").and_then(|role| role.as_str()) {
+            out.push(role.to_owned());
+        }
+        if let Some(children) = value
+            .get("children")
+            .and_then(|children| children.as_array())
+        {
+            for child in children {
+                a11y_roles(child, out);
+            }
+        }
+    }
+
+    #[test]
+    fn landmark_regions_expose_navigation_main_complementary_and_search_roles() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.inspector = grid::inspector::inspect_row(&state.grid, 2);
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let mut roles = Vec::new();
+        a11y_roles(&runtime.accessibility_json(), &mut roles);
+        for role in ["navigation", "main", "complementary", "search"] {
+            assert!(
+                roles.iter().any(|found| found == role),
+                "missing {role} in {roles:?}"
+            );
+        }
+        assert_eq!(
+            roles.iter().filter(|role| *role == "navigation").count(),
+            2,
+            "sidebar and tab strip are both navigation landmarks"
+        );
+    }
+
+    #[test]
+    fn mounted_column_cursor_moves_highlights_opens_and_copies() {
+        fn press(runtime: &mut Runtime<State>, key: Key) {
+            runtime.key(KeyEvent {
+                key,
+                mods: Default::default(),
+            });
+            for _ in 0..30 {
+                runtime.frame(1.0 / 60.0);
+            }
+        }
+        fn cursor_rect(runtime: &Runtime<State>) -> Option<[f32; 4]> {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("grid-column-cursor"))
+                .map(|element| element.rect)
+                .filter(|rect| rect[2] > 0.0)
+        }
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        runtime.frame(0.0);
+        let cell = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| element.role == "gridcell")
+            .min_by(|left, right| {
+                (left.rect[1], left.rect[0])
+                    .partial_cmp(&(right.rect[1], right.rect[0]))
+                    .unwrap()
+            })
+            .expect("mounted grid cell")
+            .rect;
+        let point = (cell[0] + 8.0, cell[1] + cell[3] / 2.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            cursor_rect(&runtime).is_none(),
+            "the column cursor appears only after an arrow"
+        );
+
+        press(&mut runtime, Key::Right);
+        let first = cursor_rect(&runtime).expect("the first Right engages the cursor");
+        let header_x = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.role == "columnheader")
+            .expect("first column header")
+            .rect[0];
+        assert!(
+            (first[0] - header_x).abs() < 0.5,
+            "the mark sits on the first column: {first:?} vs {header_x}"
+        );
+        press(&mut runtime, Key::Right);
+        let second = cursor_rect(&runtime).expect("the second Right moves it");
+        assert!(
+            (second[0] - (first[0] + first[2])).abs() < 0.5,
+            "the header mark follows the column: {second:?} after {first:?}"
+        );
+        press(&mut runtime, Key::Left);
+        let back = cursor_rect(&runtime).expect("Left moves back");
+        assert!((back[0] - first[0]).abs() < 0.5, "Left returns: {back:?}");
+
+        press(&mut runtime, Key::Right);
+        runtime.key(KeyEvent {
+            key: Key::Command('c'),
+            mods: rune::Mods {
+                cmd: true,
+                alt: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("invoice.created"),
+            "Opt-Cmd-C copies the cursor cell"
+        );
+
+        runtime.key(KeyEvent {
+            key: Key::Command('c'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        let rows = clipboard.text().expect("Cmd-C copies the selected rows");
+        assert_ne!(rows.as_str(), "invoice.created");
+        assert!(
+            rows.contains("invoice.created"),
+            "Cmd-C keeps copying the selected row: {rows:?}"
+        );
+
+        runtime.key(KeyEvent::from(Key::Enter));
+        runtime.frame(1.0 / 60.0);
+        let editor = runtime
+            .state
+            .cell_editor
+            .as_ref()
+            .expect("Enter opens the cursor cell");
+        assert_eq!(
+            editor
+                .target
+                .as_ref()
+                .map(|target| target.target_column.as_str()),
+            Some("event")
         );
     }
 }

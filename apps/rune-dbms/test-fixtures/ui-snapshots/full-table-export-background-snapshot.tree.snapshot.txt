@@ -11,6 +11,7 @@
 |text||true|false
 |text||true|false
 |group||false|false
+|group||false|false
 |group||true|false
 |group||true|false
 |group||true|false
@@ -192,7 +193,7 @@ browse-actions-menu-trigger|group||true|false
 browse-actions-trigger|button|Copy / export|true|false
 browse-auto-refresh|button|Auto: Off|false|false
 browse-auto-refresh-menu-trigger|group||false|false
-browse-filter-editor|group||true|false
+browse-filter-editor|search||true|false
 browse-find-toggle|button|Find in page|true|false
 browse-grid|grid|Database table rows|true|false
 browse-grid-hscroll|none||true|false
@@ -221,7 +222,7 @@ context-tab-color-cap-rune-tab-1|group||true|false
 context-tab-rune-tab-1|tab|fixture_events|true|false
 context-tab-shell|group||true|false
 context-tab-strip|tablist|Context tabs|true|false
-context-tab-strip-frame|group||true|false
+context-tab-strip-frame|navigation||true|false
 context-tab-strip-hairline|group||true|false
 context-tab-strip-items|group||true|false
 context-tab-strip-scroll|group||true|false
@@ -360,9 +361,9 @@ sidebar-scroll|group||true|false
 start-context-controls|group||true|false
 start-context-controls-scroll|group||true|false
 start-context-toolbar|group||true|false
-start-main-pane|group||true|false
+start-main-pane|main||true|false
 start-shell|group||true|false
-start-sidebar|group||true|false
+start-sidebar|navigation||true|false
 status-bar|group||true|false
 status-bar-count|text||true|false
 status-bar-diagnostics|button|Diagnostics|true|false

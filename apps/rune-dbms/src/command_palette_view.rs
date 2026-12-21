@@ -232,7 +232,7 @@ pub fn view<H: CommandPaletteHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
         .child(rune::el().w_full().h(1.0).fill(c.border_muted))
         .child(footer)
         .modal(true, |host: &mut H| host.palette_dismiss())
-        .focus_return("command-palette-trigger");
+        .focus_return("context-tab-strip");
 
     col()
         .key("command-palette-overlay")

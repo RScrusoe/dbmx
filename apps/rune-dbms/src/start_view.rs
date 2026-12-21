@@ -247,8 +247,10 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         database_chooser(s, k, &mut overlays);
     }
     let center = row().w_full().grow(1.0).min_h(0.0).justify_center();
+    // F6 / Shift+F6 cycle these landmark regions (Rune's pane ring).
     let main_pane = col()
         .key("start-main-pane")
+        .role("main")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
@@ -262,6 +264,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(
             col()
                 .key("start-sidebar")
+                .role("navigation")
                 .w(sidebar_width(s.sidebar_width, sidebar_max))
                 .h_full()
                 .fill(side_background)

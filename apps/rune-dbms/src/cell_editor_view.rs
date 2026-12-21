@@ -646,7 +646,7 @@ impl CellEditorModel {
         let controller = target
             .clone()
             .map(|target| CellEditorController::new(target, initial.clone(), truncated));
-        Self {
+        let mut model = Self {
             has_automatically_copied: false,
             pending_auto_copy: automatic_copy_payload(
                 &editor_text,
@@ -681,7 +681,9 @@ impl CellEditorModel {
             find_reveal_seq: 0,
             timestamp_preview: None,
             awaiting_open_value: false,
-        }
+        };
+        model.focus_primary();
+        model
     }
 
     /// Mounts the editor immediately with no FFI call and no value formatting.
@@ -696,7 +698,7 @@ impl CellEditorModel {
         let controller = target
             .clone()
             .map(|target| CellEditorController::new(target, CellValue::Text(String::new()), false));
-        Self {
+        let mut model = Self {
             has_automatically_copied: false,
             pending_auto_copy: None,
             editor: TextEdit::new(""),
@@ -721,7 +723,14 @@ impl CellEditorModel {
             find_reveal_seq: 0,
             timestamp_preview: None,
             awaiting_open_value: true,
-        }
+        };
+        model.focus_primary();
+        model
+    }
+
+    /// The modal's primary field: the cell value editor.
+    pub fn focus_primary(&mut self) {
+        self.editor.focused = true;
     }
 
     pub fn is_awaiting_open_value(&self) -> bool {
