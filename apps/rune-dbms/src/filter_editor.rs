@@ -6,6 +6,9 @@
 
 use my_dbms_ffi::{TableColumnRecord, TableFilterInput, TableFilterOperator};
 use rune::TextEdit;
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_FILTER_ROW_ID: AtomicU64 = AtomicU64::new(1);
@@ -249,6 +252,20 @@ pub struct FilterEditorModel {
     pub applied: Vec<TableFilterInput>,
     pub validation: Option<FilterValidationError>,
     pub selected_row: Option<u64>,
+    /// Memo for the per-frame draft probe behind the Apply label. Interior
+    /// mutability keeps the editor view a pure function of the model.
+    prepared_draft: RefCell<PreparedDraftCache>,
+}
+
+/// Last draft-matches-applied answer plus the exact inputs it was computed
+/// from. `rows`, `applied` and the column catalog are all publicly mutable, so
+/// the key is a fingerprint of their current contents rather than a counter
+/// that a missed mutation could leave stale.
+#[derive(Default)]
+struct PreparedDraftCache {
+    fingerprint: u64,
+    applied: Vec<TableFilterInput>,
+    matches: Option<bool>,
 }
 
 /// One applied filter as shown in the collapsed chip bar.
@@ -679,6 +696,53 @@ impl FilterEditorModel {
     pub fn row_mut(&mut self, id: u64) -> Option<&mut FilterRow> {
         self.rows.iter_mut().find(|r| r.id == id)
     }
+    /// Whether [`Self::prepare`] would return exactly the applied filters,
+    /// memoized until the draft rows, the applied filters, the column catalog
+    /// or `conversion_revision` change. The view asks this every frame only to
+    /// decide the Apply label, so the full conversion of every row must not
+    /// rerun when nothing moved.
+    pub fn draft_matches_applied(
+        &self,
+        columns: &[TableColumnRecord],
+        conversion_revision: u64,
+        convert: impl Fn(&str, &str) -> String,
+    ) -> bool {
+        let fingerprint = self.draft_fingerprint(columns, conversion_revision);
+        {
+            let cache = self.prepared_draft.borrow();
+            if cache.fingerprint == fingerprint && cache.applied == self.applied {
+                if let Some(matches) = cache.matches {
+                    return matches;
+                }
+            }
+        }
+        let matches = self
+            .prepare(columns, convert)
+            .is_ok_and(|filters| filters == self.applied);
+        *self.prepared_draft.borrow_mut() = PreparedDraftCache {
+            fingerprint,
+            applied: self.applied.clone(),
+            matches: Some(matches),
+        };
+        matches
+    }
+
+    fn draft_fingerprint(&self, columns: &[TableColumnRecord], conversion_revision: u64) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        columns.as_ptr().hash(&mut hasher);
+        columns.len().hash(&mut hasher);
+        conversion_revision.hash(&mut hasher);
+        for row in &self.rows {
+            row.id.hash(&mut hasher);
+            row.enabled.hash(&mut hasher);
+            row.column.hash(&mut hasher);
+            row.operator.label().hash(&mut hasher);
+            row.displayed_value().hash(&mut hasher);
+            row.displayed_second_value().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     pub fn prepare(
         &self,
         columns: &[TableColumnRecord],
@@ -1124,6 +1188,41 @@ mod tests {
             numeric.prepare(&cols, |_, value| value.to_owned()),
             Err(FilterValidationError::MissingValue)
         );
+    }
+
+    #[test]
+    fn draft_matches_applied_memoizes_until_an_input_changes() {
+        let cols = vec![
+            col("id", "int", false, "PRI"),
+            col("note", "varchar", true, ""),
+        ];
+        let convert = |_: &str, value: &str| value.to_owned();
+        let mut m = FilterEditorModel::default();
+        m.reset_default(&cols);
+        let id = m.rows[0].id;
+        m.set_enabled(id, true);
+        m.edit_value(id, false, "7".into());
+
+        assert!(!m.draft_matches_applied(&cols, 0, convert));
+        let (matches, allocations) =
+            crate::test_alloc::count(|| m.draft_matches_applied(&cols, 0, convert));
+        assert!(!matches);
+        assert_eq!(allocations, 0, "an unchanged draft is not prepared again");
+
+        // Each input of the probe invalidates the memo: draft text, conversion
+        // context, and the applied filter list.
+        m.edit_value(id, false, "8".into());
+        let (_, allocations) =
+            crate::test_alloc::count(|| m.draft_matches_applied(&cols, 0, convert));
+        assert!(allocations > 0, "a changed draft is prepared again");
+        let (_, allocations) =
+            crate::test_alloc::count(|| m.draft_matches_applied(&cols, 1, convert));
+        assert!(allocations > 0, "a changed conversion context invalidates");
+        m.mark_applied(m.prepare(&cols, convert).unwrap());
+        let (matches, allocations) =
+            crate::test_alloc::count(|| m.draft_matches_applied(&cols, 1, convert));
+        assert!(matches);
+        assert!(allocations > 0, "changed applied filters invalidate");
     }
 
     #[test]

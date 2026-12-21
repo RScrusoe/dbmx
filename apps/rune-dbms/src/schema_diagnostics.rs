@@ -18,6 +18,7 @@ use std::sync::{
 pub(crate) mod object_catalog {
     use my_dbms_ffi::object_search::ObjectCatalog;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     type Key = (String, String);
@@ -33,6 +34,17 @@ pub(crate) mod object_catalog {
         CACHE.get_or_init(|| Mutex::new(Cache::default()))
     }
 
+    /// Advances on every store/invalidate so palette candidate memos can key
+    /// on catalog identity without hashing every object name.
+    fn revision_counter() -> &'static AtomicU64 {
+        static REVISION: AtomicU64 = AtomicU64::new(0);
+        &REVISION
+    }
+
+    pub(crate) fn revision() -> u64 {
+        revision_counter().load(Ordering::Relaxed)
+    }
+
     /// Returns a snapshot only when it belongs to the current context. A
     /// profile/database change drops stale entries so nothing can bleed across
     /// tenants; a first use returns `None` and is the only implicit load point.
@@ -40,6 +52,7 @@ pub(crate) mod object_catalog {
         let key = (profile.to_owned(), database.to_owned());
         let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
         if cache.context.as_ref() != Some(&key) {
+            revision_counter().fetch_add(1, Ordering::Relaxed);
             cache.entries.clear();
             cache.context = Some(key.clone());
         }
@@ -48,6 +61,7 @@ pub(crate) mod object_catalog {
 
     /// Installs a catalog after an explicit load or refresh.
     pub(crate) fn store(profile: &str, database: &str, catalog: ObjectCatalog) {
+        revision_counter().fetch_add(1, Ordering::Relaxed);
         let key = (profile.to_owned(), database.to_owned());
         let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
         cache.context = Some(key.clone());
@@ -56,6 +70,7 @@ pub(crate) mod object_catalog {
 
     /// Explicit refresh: drops every process-lifetime entry.
     pub(crate) fn invalidate() {
+        revision_counter().fetch_add(1, Ordering::Relaxed);
         let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
         cache.entries.clear();
         cache.context = None;

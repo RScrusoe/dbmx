@@ -1243,7 +1243,7 @@ mod tests {
         let mut state = restored_state();
         state.profiles = vec![profile_record("synthetic")];
         state.engine = Some(test_engine("restore-worker"));
-        state.palette_database_catalogs.entries.clear();
+        state.palette_database_catalogs.clear();
         let startup_generation = state.startup_generation;
         restore_saved_active(&mut state, startup_generation);
         assert!(state.loading);
@@ -1252,7 +1252,7 @@ mod tests {
         let mut other = restored_state();
         other.profiles = vec![profile_record("synthetic")];
         other.engine = Some(test_engine("restore-catalogs-worker"));
-        other.palette_database_catalogs.entries.clear();
+        other.palette_database_catalogs.clear();
         restore_selected_saved_catalogs(&mut other);
         restore_test_handle(previous, sink);
     }

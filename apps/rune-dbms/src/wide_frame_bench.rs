@@ -136,6 +136,53 @@ fn measure_sidebar(tables: usize) -> (f64, f64, usize) {
     )
 }
 
+/// Frame cost of the expanded filter editor over a wide table. The metadata
+/// vector is rebuilt (and previously cloned per row) on every frame, so a
+/// 500-column schema makes the per-row copies dominate.
+fn measure_filter_editor(columns: usize, filter_rows: usize) -> (f64, f64, usize) {
+    let mut state = wide_state(columns);
+    let metadata = state.grid.column_metadata();
+    state.filter_editor.rows.clear();
+    for _ in 0..filter_rows {
+        state.filter_editor.add_row(&metadata);
+    }
+    state.filter_editor_expanded = true;
+    let mut runtime = rune::Runtime::new(state, crate::view, WINDOW, rune::Env::new(true, 1.0));
+    for _ in 0..5 {
+        runtime.invalidate();
+        runtime.frame(1.0 / 120.0);
+    }
+    runtime.invalidate();
+    let (_, allocations) = crate::test_alloc::count(|| runtime.frame(1.0 / 120.0));
+    let mut samples = Vec::with_capacity(30);
+    for _ in 0..30 {
+        runtime.invalidate();
+        let started = Instant::now();
+        runtime.frame(1.0 / 120.0);
+        samples.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples.sort_by(f64::total_cmp);
+    (
+        samples[samples.len() / 2],
+        samples[(samples.len() * 95) / 100],
+        allocations,
+    )
+}
+
+#[test]
+#[ignore = "reports frame timings and allocations; run explicitly with --ignored --nocapture"]
+fn filter_editor_wide_columns_frame_benchmark() {
+    println!(
+        "filter-editor frame benchmark: 4 filter rows, {:?} window, forced view rebuild each frame",
+        WINDOW
+    );
+    println!("columns |   p50 ms |   p95 ms | allocations/frame");
+    for columns in [60usize, 200, 500] {
+        let (p50, p95, allocations) = measure_filter_editor(columns, 4);
+        println!("{columns:>7} | {p50:>8.3} | {p95:>8.3} | {allocations:>17}");
+    }
+}
+
 #[test]
 #[ignore = "reports frame timings; run explicitly with --ignored --nocapture"]
 fn table_sidebar_catalog_frame_benchmark() {

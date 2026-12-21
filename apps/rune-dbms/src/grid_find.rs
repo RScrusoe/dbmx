@@ -27,8 +27,9 @@ pub fn matches(display_texts: &[Vec<String>], query: &str) -> Vec<GridFindMatch>
 
 /// Same row-major matching as [`matches`], over borrowed cell rows so callers
 /// with a page already in memory do not clone every display string per query.
-pub fn matches_rows<'a>(
-    rows: impl IntoIterator<Item = &'a [String]>,
+/// Cells may be any borrowed string handle (`String`, `Rc<str>`, ...).
+pub fn matches_rows<'a, T: AsRef<str> + 'a>(
+    rows: impl IntoIterator<Item = &'a [T]>,
     query: &str,
 ) -> Vec<GridFindMatch> {
     matched_rows(rows, query, None)
@@ -37,16 +38,16 @@ pub fn matches_rows<'a>(
 /// Matching restricted to visible source columns. Hit coordinates stay in source
 /// space so grid highlighting, copy/export and inspector indices keep agreeing.
 /// `visible_columns` is expected in ascending source order.
-pub fn matches_rows_visible<'a>(
-    rows: impl IntoIterator<Item = &'a [String]>,
+pub fn matches_rows_visible<'a, T: AsRef<str> + 'a>(
+    rows: impl IntoIterator<Item = &'a [T]>,
     query: &str,
     visible_columns: &[usize],
 ) -> Vec<GridFindMatch> {
     matched_rows(rows, query, Some(visible_columns))
 }
 
-fn matched_rows<'a>(
-    rows: impl IntoIterator<Item = &'a [String]>,
+fn matched_rows<'a, T: AsRef<str> + 'a>(
+    rows: impl IntoIterator<Item = &'a [T]>,
     query: &str,
     visible_columns: Option<&[usize]>,
 ) -> Vec<GridFindMatch> {
@@ -61,7 +62,7 @@ fn matched_rows<'a>(
             match visible_columns {
                 None => {
                     for (column, text) in cells.iter().enumerate() {
-                        if ascii_contains(text, &folded) {
+                        if ascii_contains(text.as_ref(), &folded) {
                             hits.push(GridFindMatch { row, column });
                         }
                     }
@@ -69,7 +70,7 @@ fn matched_rows<'a>(
                 Some(columns) => {
                     for &column in columns {
                         if let Some(text) = cells.get(column) {
-                            if ascii_contains(text, &folded) {
+                            if ascii_contains(text.as_ref(), &folded) {
                                 hits.push(GridFindMatch { row, column });
                             }
                         }
@@ -83,7 +84,7 @@ fn matched_rows<'a>(
             match visible_columns {
                 None => {
                     for (column, text) in cells.iter().enumerate() {
-                        if lowercase(text).contains(folded.as_str()) {
+                        if lowercase(text.as_ref()).contains(folded.as_str()) {
                             hits.push(GridFindMatch { row, column });
                         }
                     }
@@ -91,7 +92,7 @@ fn matched_rows<'a>(
                 Some(columns) => {
                     for &column in columns {
                         if let Some(text) = cells.get(column) {
-                            if lowercase(text).contains(folded.as_str()) {
+                            if lowercase(text.as_ref()).contains(folded.as_str()) {
                                 hits.push(GridFindMatch { row, column });
                             }
                         }

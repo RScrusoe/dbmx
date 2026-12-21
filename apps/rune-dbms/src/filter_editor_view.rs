@@ -13,6 +13,7 @@ use rune_kit::{
     popover::anchored, scrim, scroll_bar, Button, ButtonVariant, Checkbox, ControlSize, IconButton,
     IconButtonVariant, Keybind, Kit, Placement, Select, SelectAppearance, TextInput,
 };
+use std::rc::Rc;
 
 /// The column picker never gets narrower than this, nor than its longest option.
 const COLUMN_SELECT_MIN_WIDTH: f32 = 150.0;
@@ -35,7 +36,7 @@ fn column_select_width(columns: &[TableColumnRecord], label: TextStyle) -> f32 {
 /// last applied filters and its validation message on screen. Every branch
 /// dispatches an effect, so a half-typed draft can never suppress a refresh.
 pub fn apply_filter_draft<H: FilterEditorHost>(h: &mut H) {
-    let cols = h.filter_columns().to_vec();
+    let cols = h.filter_columns();
     let every_enabled_value_cleared = h.has_applied_filters()
         && h.filter_editor()
             .rows
@@ -109,7 +110,7 @@ fn close_column_picker<H: FilterEditorHost>(h: &mut H, id: u64) {
 }
 
 fn choose_column<H: FilterEditorHost>(h: &mut H, id: u64, value: &str) {
-    let cols = h.filter_columns().to_vec();
+    let cols = h.filter_columns();
     h.filter_editor_mut()
         .set_column(id, value.to_owned(), &cols);
     h.filter_column_changed(value);
@@ -296,7 +297,9 @@ fn value_shortcut<H: FilterEditorHost>(
 pub trait FilterEditorHost: 'static {
     fn filter_editor(&self) -> &FilterEditorModel;
     fn filter_editor_mut(&mut self) -> &mut FilterEditorModel;
-    fn filter_columns(&self) -> Vec<TableColumnRecord>;
+    /// The installed table's column metadata, shared rather than cloned: the
+    /// editor hands it to every row's key handlers on every frame.
+    fn filter_columns(&self) -> Rc<[TableColumnRecord]>;
     /// Whether the full editor is mounted. The host owns this UI-only flag;
     /// the default keeps a plain host showing the editor as before.
     fn filter_editor_expanded(&self) -> bool {
@@ -321,6 +324,11 @@ pub trait FilterEditorHost: 'static {
         let _ = column;
         value.to_owned()
     }
+    /// Changes whenever [`Self::convert_filter_value`] could return something
+    /// different for the same input, so the memoized draft probe invalidates.
+    fn filter_conversion_revision(&self) -> u64 {
+        0
+    }
     /// Supply the Swift-style local-time/UTC note only when the host has
     /// authoritative datetime-column metadata and timezone context.
     fn filter_value_hint(&self, column: &str) -> Option<String> {
@@ -335,7 +343,7 @@ fn expand_editor<H: FilterEditorHost>(h: &mut H) {
 }
 
 fn remove_applied_chip<H: FilterEditorHost>(h: &mut H, index: usize) {
-    let columns = h.filter_columns().to_vec();
+    let columns = h.filter_columns();
     if h.filter_editor_mut()
         .remove_applied(index, &columns)
         .is_none()
@@ -347,7 +355,7 @@ fn remove_applied_chip<H: FilterEditorHost>(h: &mut H, index: usize) {
 }
 
 pub(crate) fn clear_applied_filters<H: FilterEditorHost>(h: &mut H) {
-    let columns = h.filter_columns().to_vec();
+    let columns = h.filter_columns();
     {
         let m = h.filter_editor_mut();
         m.applied.clear();
@@ -449,11 +457,11 @@ pub fn view<H: FilterEditorHost>(
     checkbox_kit.c.std_icon = c.text_accent;
     let all_enabled = !m.rows.is_empty() && m.rows.iter().all(|r| r.enabled);
     let enabled_count = m.rows.iter().filter(|r| r.enabled).count();
-    let draft_matches_applied = m
-        .prepare(&columns, |column, value| {
-            host.convert_filter_value(column, value)
-        })
-        .is_ok_and(|filters| filters == m.applied);
+    let draft_matches_applied = m.draft_matches_applied(
+        &columns,
+        host.filter_conversion_revision(),
+        |column, value| host.convert_filter_value(column, value),
+    );
     let mut header = row()
         .w_full()
         .center_y()
@@ -481,7 +489,7 @@ pub fn view<H: FilterEditorHost>(
             .help("Add another filter row")
             .disabled(!m.can_add_row())
             .on_press(|h: &mut H| {
-                let cols = h.filter_columns().to_vec();
+                let cols = h.filter_columns();
                 h.filter_editor_mut().add_row(&cols);
             })
             .build(kit)
@@ -855,7 +863,7 @@ pub fn view<H: FilterEditorHost>(
                 .label("Remove filter row")
                 .help("Remove this filter row")
                 .on_press(move |h: &mut H| {
-                    let cols = h.filter_columns().to_vec();
+                    let cols = h.filter_columns();
                     h.filter_editor_mut().remove_row(id, &cols);
                     apply_filter_draft(h);
                 })
@@ -917,8 +925,8 @@ mod runtime_tests {
         fn filter_editor_mut(&mut self) -> &mut FilterEditorModel {
             &mut self.model
         }
-        fn filter_columns(&self) -> Vec<TableColumnRecord> {
-            self.columns.clone()
+        fn filter_columns(&self) -> Rc<[TableColumnRecord]> {
+            Rc::from(self.columns.clone())
         }
         fn filter_editor_expanded(&self) -> bool {
             self.expanded

@@ -2,6 +2,7 @@
 use crate::{filter_editor::FilterEditorEffect, filter_editor_view::FilterEditorHost, State};
 use crate::{timestamp_formatter as formatter, timestamp_host};
 use my_dbms_ffi::TableColumnRecord;
+use std::rc::Rc;
 
 /// Shared confirmation for applying filters from the editor or the cell menu.
 pub(crate) const FILTER_APPLIED_STATUS: &str = "Filters applied";
@@ -58,8 +59,16 @@ impl FilterEditorHost for State {
         &mut self.filter_editor
     }
 
-    fn filter_columns(&self) -> Vec<TableColumnRecord> {
-        self.grid.column_metadata()
+    fn filter_columns(&self) -> Rc<[TableColumnRecord]> {
+        self.grid.column_metadata_shared()
+    }
+
+    fn filter_conversion_revision(&self) -> u64 {
+        // Canonicalization reads the installed table identity and timestamp
+        // preferences; either changing can change the prepared draft.
+        self.page_generation
+            .wrapping_mul(31)
+            .wrapping_add(self.timestamp_generation)
     }
 
     fn filter_editor_expanded(&self) -> bool {
@@ -87,12 +96,9 @@ impl FilterEditorHost for State {
         {
             return None;
         }
-        let metadata = self
-            .grid
-            .column_metadata()
-            .into_iter()
-            .find(|item| item.name == column)?;
-        if !timestamp_host::is_timestamp_type(&metadata.data_type) {
+        let metadata = self.grid.column_metadata_shared();
+        let column = metadata.iter().find(|item| item.name == column)?;
+        if !timestamp_host::is_timestamp_type(&column.data_type) {
             return None;
         }
         Some("Entered in local time · applied as UTC".to_owned())

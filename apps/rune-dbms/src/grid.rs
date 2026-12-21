@@ -33,6 +33,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::local_page_sort::{self, CellValue, Direction};
@@ -112,18 +113,22 @@ struct GridColumn {
     timestamp_like: bool,
     /// The column half of a cell's element key (`grid-cell-{row}{suffix}`).
     cell_key_suffix: String,
-    metadata: TableColumnRecord,
 }
 
 #[derive(Clone, Debug)]
 struct GridRow {
     id: String,
-    values: Vec<String>,
+    /// Display text per cell. Shared (`Arc`) so a cell that needed no
+    /// timestamp rewrite is one allocation, not two copies of the same bytes;
+    /// `Arc` because a prepared page crosses from its worker to the UI thread.
+    values: Vec<Arc<str>>,
     /// Render-only projection of `values` with embedded line breaks flattened.
     /// `None` when the display text is already single-line, so the common case
     /// costs no extra allocation; the exact `values` text is never mutated.
     render_values: Vec<Option<String>>,
-    raw_values: Vec<Option<String>>,
+    /// Raw database text per cell. `None` is SQL NULL; otherwise it aliases the
+    /// matching `values` allocation whenever display and raw text are equal.
+    raw_values: Vec<Option<Arc<str>>>,
     truncated: Vec<bool>,
     nulls: Vec<bool>,
 }
@@ -134,6 +139,10 @@ pub struct GridState {
     table_key: String,
     schema_generation: Option<u64>,
     columns: Vec<GridColumn>,
+    /// One shared metadata copy per installed page, for read-only consumers
+    /// (the filter editor) that would otherwise deep-clone the schema per row
+    /// or per frame.
+    shared_metadata: Rc<[TableColumnRecord]>,
     column_indices: std::collections::HashMap<String, usize>,
     rows: Vec<GridRow>,
     /// Cell under the pointer, used to preserve Rune Table's row click target
@@ -200,6 +209,9 @@ pub struct PreparedGridPage {
     schema_generation: u64,
     effective_sort: Option<(String, SortDir)>,
     columns: Vec<GridColumn>,
+    /// The full metadata records, owned once. Installed as one shared slice so
+    /// read-only consumers never deep-clone the schema.
+    metadata: Vec<TableColumnRecord>,
     rows: Vec<GridRow>,
 }
 
@@ -297,6 +309,8 @@ fn is_timestamp_type(data_type: &str) -> bool {
 }
 
 /// Owned, bounded raw input for rebuilding presentation text off the UI thread.
+/// It must be `Send`, so shared page handles are copied into owned text here
+/// (only on an explicit timestamp preference change, never per frame).
 #[derive(Clone)]
 pub struct TimestampSourceSnapshot {
     pub table_key: String,
@@ -388,6 +402,7 @@ impl GridState {
         self.table_key = prepared.table_key;
         self.schema_generation = Some(prepared.schema_generation);
         self.columns = prepared.columns;
+        self.shared_metadata = prepared.metadata.into();
         self.column_indices = self
             .columns
             .iter()
@@ -511,10 +526,13 @@ impl GridState {
     }
 
     pub fn column_metadata(&self) -> Vec<TableColumnRecord> {
-        self.columns
-            .iter()
-            .map(|column| column.metadata.clone())
-            .collect()
+        self.shared_metadata.to_vec()
+    }
+
+    /// The installed page's column metadata as one shared slice. Callers that
+    /// only read it (filter editor handlers) clone the handle, not the schema.
+    pub fn column_metadata_shared(&self) -> Rc<[TableColumnRecord]> {
+        Rc::clone(&self.shared_metadata)
     }
 
     pub fn schema_generation(&self) -> Option<u64> {
@@ -602,7 +620,7 @@ impl GridState {
                         .enumerate()
                         .map(|(index, value)| {
                             (
-                                value.clone(),
+                                value.as_deref().map(str::to_owned),
                                 row.truncated.get(index).copied().unwrap_or(false),
                             )
                         })
@@ -863,7 +881,7 @@ impl GridState {
         self.rows
             .get(source_row)
             .and_then(|item| item.values.get(column))
-            .map(String::as_str)
+            .map(|value| &**value)
     }
 
     fn cell_is_null(&self, row: usize, column_id: &str) -> bool {
@@ -885,7 +903,7 @@ impl GridState {
         let row = self.rows.get(source_row)?;
         let value = match row.render_values.get(column).and_then(Option::as_deref) {
             Some(flattened) => flattened,
-            None => row.values.get(column)?.as_str(),
+            None => row.values.get(column)?.as_ref(),
         };
         let is_null = row.nulls.get(column).copied().unwrap_or(false);
         let changed = self.diff.as_ref().is_some_and(|diff| {
@@ -916,7 +934,7 @@ impl GridState {
     /// Presentation value used by grid/inspector/find. Clipboard and edit
     /// paths must continue to use `raw_cell_value`.
     pub fn display_cell_value(&self, row: usize, column: usize) -> Option<&str> {
-        self.rows.get(row)?.values.get(column).map(String::as_str)
+        self.rows.get(row)?.values.get(column).map(|value| &**value)
     }
 
     pub fn timestamp_source_snapshot(&self) -> TimestampSourceSnapshot {
@@ -927,7 +945,16 @@ impl GridState {
                 .iter()
                 .map(|column| column.data_type.clone())
                 .collect(),
-            rows: self.rows.iter().map(|row| row.raw_values.clone()).collect(),
+            rows: self
+                .rows
+                .iter()
+                .map(|row| {
+                    row.raw_values
+                        .iter()
+                        .map(|value| value.as_deref().map(str::to_owned))
+                        .collect()
+                })
+                .collect(),
             truncated: self.rows.iter().map(|row| row.truncated.clone()).collect(),
         }
     }
@@ -946,7 +973,7 @@ impl GridState {
             return false;
         }
         for (row, values) in self.rows.iter_mut().zip(values) {
-            row.values = values;
+            row.values = values.into_iter().map(Arc::from).collect();
         }
         self.find_matches = self.visible_find_matches();
         self.find_current = 0;
@@ -990,12 +1017,13 @@ impl GridState {
         if column >= item.values.len() {
             return;
         }
-        let text = value.clone().unwrap_or_default();
+        let raw = value.map(Arc::from);
+        let text: Arc<str> = raw.clone().unwrap_or_else(|| Arc::from(""));
         item.render_values[column] = match flatten_cell_display(&text) {
             Cow::Borrowed(_) => None,
             Cow::Owned(flattened) => Some(flattened),
         };
-        item.raw_values[column] = value;
+        item.raw_values[column] = raw;
         item.values[column] = text;
         item.truncated[column] = false;
     }
@@ -1010,6 +1038,21 @@ impl GridState {
             .filter(|&index| {
                 self.row_id(index)
                     .is_some_and(|id| self.table.is_selected(id))
+            })
+            .collect()
+    }
+
+    /// Owned raw rows for clipboard/export serializers, which consume owned
+    /// cells. The installed page itself keeps only one shared allocation per
+    /// cell, so this copy is made only when the user asks for an export.
+    fn raw_rows_for_export(&self) -> Vec<Vec<clipboard_export::Cell>> {
+        self.rows
+            .iter()
+            .map(|row| {
+                row.raw_values
+                    .iter()
+                    .map(|value| value.as_deref().map(str::to_owned))
+                    .collect()
             })
             .collect()
     }
@@ -1040,11 +1083,7 @@ impl GridState {
             .iter()
             .map(|column| column.name.clone())
             .collect::<Vec<_>>();
-        let rows = self
-            .rows
-            .iter()
-            .map(|row| row.raw_values.clone())
-            .collect::<Vec<_>>();
+        let rows = self.raw_rows_for_export();
         clipboard_export::export_csv(&headers, &rows, &selected, scope.as_deref())
     }
 
@@ -1077,11 +1116,7 @@ impl GridState {
             .iter()
             .map(|column| column.name.clone())
             .collect::<Vec<_>>();
-        let rows = self
-            .rows
-            .iter()
-            .map(|row| row.raw_values.clone())
-            .collect::<Vec<_>>();
+        let rows = self.raw_rows_for_export();
         Ok(crate::clipboard_pasteboard::PasteboardForms {
             string: clipboard_export::export_csv(&headers, &rows, &selected, scope.as_deref())?,
             tabular_text: clipboard_export::export_tsv(
@@ -1128,11 +1163,7 @@ impl GridState {
             .iter()
             .map(|column| column.kind)
             .collect::<Vec<_>>();
-        let rows = self
-            .rows
-            .iter()
-            .map(|row| row.raw_values.clone())
-            .collect::<Vec<_>>();
+        let rows = self.raw_rows_for_export();
         clipboard_export::export_typed_json(
             &headers,
             &data_types,
@@ -1171,7 +1202,7 @@ impl GridState {
                 is_primary_key: column.primary_key,
             })
             .collect();
-        let rows = self.rows.iter().map(|row| row.raw_values.clone()).collect();
+        let rows = self.raw_rows_for_export();
         let truncated = self.rows.iter().map(|row| row.truncated.clone()).collect();
         let page = TypedExportPage {
             table: table_name.to_owned(),
@@ -1202,7 +1233,7 @@ impl GridState {
                 is_primary_key: column.primary_key,
             })
             .collect();
-        let rows = self.rows.iter().map(|row| row.raw_values.clone()).collect();
+        let rows = self.raw_rows_for_export();
         let truncated = self.rows.iter().map(|row| row.truncated.clone()).collect();
         let page = TypedExportPage {
             table: table_name.to_owned(),
@@ -1310,7 +1341,7 @@ pub fn prepare_page_with_timestamps(
     };
 
     let columns: Vec<GridColumn> = metadata
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(index, column)| GridColumn {
             id: format!(
@@ -1330,7 +1361,6 @@ pub fn prepare_page_with_timestamps(
             numeric: is_numeric_type(&column.data_type),
             timestamp_like: is_timestamp_type(&column.data_type),
             cell_key_suffix: format!("-{index}"),
-            metadata: column,
         })
         .collect();
     let row_count = page.row_count as usize;
@@ -1359,28 +1389,36 @@ pub fn prepare_page_with_timestamps(
             let decoded = (0..columns.len())
                 .map(|column| decode_page_cell(page, column, row, &row_to_slot[column]))
                 .collect::<Vec<_>>();
-            let values = decoded
-                .iter()
-                .enumerate()
-                .map(|(column, (raw, truncated))| match raw {
-                    None if timestamp_kinds[column].is_some() => "—".to_owned(),
-                    None => "NULL".to_owned(),
-                    Some(value) => {
-                        let rendered = timestamp_kinds[column].map_or_else(
-                            || value.to_owned(),
-                            |kind| timestamp_renderer.render_kind(value, kind),
-                        );
-                        if *truncated {
-                            format!("{rendered} …")
-                        } else {
-                            rendered
-                        }
-                    }
-                })
-                .collect::<Vec<_>>();
-            let raw_values = decoded.iter().map(|(raw, _)| raw.clone()).collect();
-            let truncated = decoded.iter().map(|(_, truncated)| *truncated).collect();
-            let nulls = decoded.iter().map(|(raw, _)| raw.is_none()).collect();
+            let mut values = Vec::with_capacity(decoded.len());
+            let mut raw_values = Vec::with_capacity(decoded.len());
+            let mut truncated = Vec::with_capacity(decoded.len());
+            let mut nulls = Vec::with_capacity(decoded.len());
+            for (column, (raw, was_truncated)) in decoded.into_iter().enumerate() {
+                truncated.push(was_truncated);
+                nulls.push(raw.is_none());
+                let Some(value) = raw else {
+                    values.push(Arc::from(if timestamp_kinds[column].is_some() {
+                        "—"
+                    } else {
+                        "NULL"
+                    }));
+                    raw_values.push(None);
+                    continue;
+                };
+                // One allocation owns the text. Display reuses it whenever the
+                // only possible rewrite is a no-op, so values/raw_values alias.
+                let raw: Arc<str> = Arc::from(value);
+                let rendered: Arc<str> = match timestamp_kinds[column] {
+                    Some(kind) => timestamp_renderer.render_kind(&raw, kind).into(),
+                    None => Arc::clone(&raw),
+                };
+                values.push(if was_truncated {
+                    format!("{rendered} …").into()
+                } else {
+                    rendered
+                });
+                raw_values.push(Some(raw));
+            }
             let render_values = values
                 .iter()
                 .map(|value| match flatten_cell_display(value) {
@@ -1421,6 +1459,7 @@ pub fn prepare_page_with_timestamps(
             (sort.column.clone(), direction)
         }),
         columns,
+        metadata,
         rows,
     })
 }
@@ -2643,53 +2682,6 @@ mod tests {
         static GRID_VIEW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    /// Counts heap allocations on the current thread while a closure runs, so
-    /// a frame's per-cell cost can be asserted without timing noise.
-    mod counting_allocator {
-        use std::alloc::{GlobalAlloc, Layout, System};
-        use std::cell::Cell;
-
-        pub struct Counting;
-
-        thread_local! {
-            static ENABLED: Cell<bool> = const { Cell::new(false) };
-            static ALLOCS: Cell<usize> = const { Cell::new(0) };
-        }
-
-        fn note() {
-            ENABLED.with(|enabled| {
-                if enabled.get() {
-                    ALLOCS.with(|allocs| allocs.set(allocs.get() + 1));
-                }
-            });
-        }
-
-        unsafe impl GlobalAlloc for Counting {
-            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-                note();
-                unsafe { System.alloc(layout) }
-            }
-            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-                unsafe { System.dealloc(ptr, layout) }
-            }
-            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-                note();
-                unsafe { System.realloc(ptr, layout, new_size) }
-            }
-        }
-
-        #[global_allocator]
-        static GLOBAL: Counting = Counting;
-
-        pub fn count<T>(f: impl FnOnce() -> T) -> (T, usize) {
-            ALLOCS.with(|allocs| allocs.set(0));
-            ENABLED.with(|enabled| enabled.set(true));
-            let result = f();
-            ENABLED.with(|enabled| enabled.set(false));
-            (result, ALLOCS.with(Cell::get))
-        }
-    }
-
     #[test]
     fn table_style_selected_fill_uses_the_alpha_token() {
         let kit = rune_theme_opencode::kit(true);
@@ -2971,7 +2963,7 @@ mod tests {
             0,
         )
         .unwrap();
-        assert_eq!(prepared.rows[0].values[0], "—");
+        assert_eq!(&*prepared.rows[0].values[0], "—");
         assert_eq!(prepared.rows[0].raw_values[0], None);
 
         let mut int_page = text_page(&[None], &[], 0);
@@ -2984,8 +2976,55 @@ mod tests {
             0,
         )
         .unwrap();
-        assert_eq!(prepared.rows[0].values[0], "NULL");
+        assert_eq!(&*prepared.rows[0].values[0], "NULL");
         assert_eq!(prepared.rows[0].raw_values[0], None);
+    }
+
+    #[test]
+    fn prepared_text_page_shares_one_allocation_between_display_and_raw_cells() {
+        let values = [Some("alpha"), Some("beta beta"), Some("gamma")];
+        let prepared = prepare_page("profile/db/notes", &text_page(&values, &[], 0), None).unwrap();
+        for row in &prepared.rows {
+            for (column, value) in row.values.iter().enumerate() {
+                let raw = row.raw_values[column]
+                    .as_ref()
+                    .expect("text fixture has no NULLs");
+                assert!(
+                    Arc::ptr_eq(value, raw),
+                    "column {column} must not store the same text twice"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_text_page_retains_each_cell_text_once() {
+        let values = [Some("alpha"), Some("beta beta"), Some("gamma")];
+        let prepared = prepare_page("profile/db/notes", &text_page(&values, &[], 0), None).unwrap();
+        let mut seen = HashSet::new();
+        let mut unique_bytes = 0usize;
+        let mut retained_bytes = 0usize;
+        for row in &prepared.rows {
+            for value in &row.values {
+                retained_bytes += value.len();
+                if seen.insert(Arc::as_ptr(value) as *const u8 as usize) {
+                    unique_bytes += value.len();
+                }
+            }
+            for raw in row.raw_values.iter().flatten() {
+                retained_bytes += raw.len();
+                if seen.insert(Arc::as_ptr(raw) as *const u8 as usize) {
+                    unique_bytes += raw.len();
+                }
+            }
+        }
+        let text_bytes: usize = values.iter().flatten().map(|value| value.len()).sum();
+        assert_eq!(unique_bytes, text_bytes, "one heap copy per cell text");
+        assert_eq!(
+            retained_bytes,
+            text_bytes * 2,
+            "values and raw_values both reference that single copy"
+        );
     }
 
     #[test]
@@ -3274,7 +3313,7 @@ mod tests {
             .count();
         assert!(mounted_cells > 0, "the frame mounts cells");
         runtime.invalidate();
-        let (_, allocations) = counting_allocator::count(|| runtime.frame(1.0 / 60.0));
+        let (_, allocations) = crate::test_alloc::count(|| runtime.frame(1.0 / 60.0));
         // A cell still owns its key string and display text (plus the kit's own
         // per-cell elements); the budget leaves room for those but not for a
         // lowercased type or a tooltip copy per cell.
@@ -3718,7 +3757,7 @@ mod tests {
         let actual_raw = prepared
             .rows
             .iter()
-            .map(|row| row.raw_values[0].clone())
+            .map(|row| row.raw_values[0].as_deref().map(str::to_owned))
             .collect::<Vec<_>>();
         assert_eq!(actual_raw, expected_raw);
 

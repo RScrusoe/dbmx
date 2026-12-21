@@ -92,6 +92,8 @@ mod tabs;
 mod tabs_host;
 mod tabs_runtime;
 mod tabs_view;
+#[cfg(test)]
+mod test_alloc;
 mod theme;
 mod timestamp_controls_host;
 mod timestamp_formatter;
@@ -203,6 +205,9 @@ fn cache_palette_catalog<K: Clone + Eq + Hash>(
 struct PaletteCatalogCache<K: Eq + Hash> {
     entries: HashMap<K, Vec<String>>,
     recency: VecDeque<K>,
+    /// Advances on every content change so a consumer can key a memo on the
+    /// catalog without hashing its (possibly thousands of) names.
+    revision: u64,
 }
 
 impl<K: Eq + Hash> Default for PaletteCatalogCache<K> {
@@ -210,6 +215,7 @@ impl<K: Eq + Hash> Default for PaletteCatalogCache<K> {
         Self {
             entries: HashMap::new(),
             recency: VecDeque::new(),
+            revision: 0,
         }
     }
 }
@@ -231,7 +237,12 @@ impl<K: Eq + Hash + Clone> PaletteCatalogCache<K> {
         self.entries.contains_key(key)
     }
 
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+
     fn insert(&mut self, key: K, value: Vec<String>) -> Option<Vec<String>> {
+        self.revision = self.revision.wrapping_add(1);
         let previous = self.entries.remove(&key);
         cache_palette_catalog(&mut self.entries, &mut self.recency, key, value);
         previous
@@ -244,11 +255,22 @@ impl<K: Eq + Hash + Clone> PaletteCatalogCache<K> {
     {
         let removed = self.entries.remove(key);
         if removed.is_some() {
+            self.revision = self.revision.wrapping_add(1);
             let entries = &self.entries;
             self.recency
                 .retain(|existing| entries.contains_key::<K>(existing));
         }
         removed
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.entries.clear();
+        self.recency.clear();
     }
 
     fn retain<F>(&mut self, mut keep: F)
@@ -263,6 +285,9 @@ impl<K: Eq + Hash + Clone> PaletteCatalogCache<K> {
             }
             retained
         });
+        if !removed.is_empty() {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.recency
             .retain(|key| !removed.iter().any(|candidate| candidate == key));
     }
@@ -291,6 +316,7 @@ impl<'a, K: Eq + Hash + Clone> PaletteCatalogEntry<'a, K> {
         if cache.entries.contains_key(&key) {
             cache.touch(&key);
         } else {
+            cache.revision = cache.revision.wrapping_add(1);
             cache_palette_catalog(
                 &mut cache.entries,
                 &mut cache.recency,
@@ -510,6 +536,8 @@ struct State {
     profile_move_generation: HashMap<String, u64>,
     palette_ui: command_palette_view::CommandPaletteViewState,
     palette_layer: command_palette::Layer,
+    /// Prepared palette rows reused across keystrokes until an input changes.
+    palette_candidates: navigation_host::PaletteCandidatesCache,
     palette_results: command_palette::RankedResults,
     palette_loading: bool,
     palette_error: Option<String>,

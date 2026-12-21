@@ -9,6 +9,7 @@ use scratchpad::{
     InvestigationScratchpad, ScratchpadEntry, ScratchpadEntryId, ScratchpadRowLocation,
 };
 use scratchpad_view::{ScratchpadHost, ScratchpadPanelState};
+use std::rc::Rc;
 
 #[derive(Clone)]
 pub(super) struct PendingHistoryNavigation {
@@ -556,6 +557,105 @@ fn pinned_table_ids(state: &State) -> HashSet<String> {
         .collect()
 }
 
+/// Search-ready candidate rows and their pinned-id set, cached for one
+/// (layer, catalog revision, pins revision). Typing only re-ranks; it never
+/// rebuilds every row or its lowercased graphemes.
+#[derive(Default)]
+pub(crate) struct PaletteCandidatesCache {
+    key: Option<PaletteCandidatesKey>,
+    prepared: Rc<[command_palette::PreparedItem]>,
+    pinned_ids: Rc<HashSet<String>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PaletteCandidatesKey {
+    layer: Layer,
+    catalog_revision: u64,
+    pins_revision: u64,
+}
+
+/// Fingerprint of every input `candidates` reads. Big catalogs contribute their
+/// O(1) revision counters; the small per-session lists are hashed exactly.
+fn palette_catalog_revision(state: &State) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    state.palette_generation.hash(&mut hasher);
+    state.tables_revision.hash(&mut hasher);
+    state.recent_table_history_revision.hash(&mut hasher);
+    state.profile.hash(&mut hasher);
+    state.database.hash(&mut hasher);
+    state.table.hash(&mut hasher);
+    for profile in &state.profiles {
+        profile.id.hash(&mut hasher);
+    }
+    for snippet in &state.saved_snippets {
+        snippet.id.hash(&mut hasher);
+    }
+    for recent in &state.quick_connects {
+        recent.profile_id.hash(&mut hasher);
+        recent.database_name.hash(&mut hasher);
+        recent.table_name.hash(&mut hasher);
+    }
+    for tab in &state.tab_items {
+        tab.id.hash(&mut hasher);
+        tab.title.hash(&mut hasher);
+    }
+    if let Some(tabs) = &state.tabs {
+        tabs.active().id.hash(&mut hasher);
+    }
+    // Only the active layer's catalog can change its rows, so unrelated
+    // catalog revisions never invalidate this cache.
+    match &state.palette_layer {
+        Layer::BrowseDatabases { .. } | Layer::Databases => {
+            state.palette_database_catalogs.revision().hash(&mut hasher)
+        }
+        Layer::BrowseTables { .. } | Layer::Tables { .. } => {
+            state.palette_table_catalogs.revision().hash(&mut hasher)
+        }
+        Layer::Objects => schema_diagnostics::object_catalog::revision().hash(&mut hasher),
+        _ => {}
+    }
+    hasher.finish()
+}
+
+fn palette_pins_revision(state: &State) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for pin in &state.pinned_tables {
+        pin.profile_id.hash(&mut hasher);
+        pin.database_name.hash(&mut hasher);
+        pin.table_name.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn cached_candidates(
+    state: &mut State,
+) -> (Rc<[command_palette::PreparedItem]>, Rc<HashSet<String>>) {
+    let key = PaletteCandidatesKey {
+        layer: state.palette_layer.clone(),
+        catalog_revision: palette_catalog_revision(state),
+        pins_revision: palette_pins_revision(state),
+    };
+    if state.palette_candidates.key.as_ref() == Some(&key) {
+        return (
+            Rc::clone(&state.palette_candidates.prepared),
+            Rc::clone(&state.palette_candidates.pinned_ids),
+        );
+    }
+    let prepared: Rc<[command_palette::PreparedItem]> = candidates(state)
+        .into_iter()
+        .map(command_palette::PreparedItem::new)
+        .collect();
+    let pinned_ids = Rc::new(pinned_table_ids(state));
+    state.palette_candidates = PaletteCandidatesCache {
+        key: Some(key),
+        prepared: Rc::clone(&prepared),
+        pinned_ids: Rc::clone(&pinned_ids),
+    };
+    (prepared, pinned_ids)
+}
+
 fn rerank(state: &mut State) {
     let query = state.palette_ui.query.text.clone();
     let parsed = Query::parse(&query, &state.palette_layer);
@@ -565,8 +665,7 @@ fn rerank(state: &mut State) {
         state.palette_ui.query.replace_text(parsed.text.clone());
         state.palette_ui.query.focused = focused;
     }
-    let items = candidates(state);
-    let pinned_ids = pinned_table_ids(state);
+    let (items, pinned_ids) = cached_candidates(state);
     state.palette_results = Model.rank_promoting_pins(&items, &parsed.text, &pinned_ids);
     state.palette_ui.highlight.reset();
 }
@@ -2012,6 +2111,68 @@ mod tests {
             Some("SELECT * FROM orders WHERE total > 1000"),
             "only the validated single statement is dispatched; the controller \
              keeps the dispatch truth even when an undispatched run clears UI copy"
+        );
+    }
+
+    #[test]
+    fn palette_candidates_are_prepared_once_per_layer_catalog_and_pin_revision() {
+        let mut state = State::default();
+        state.profile = Some("p".into());
+        state.database = Some("d".into());
+        state.tables = vec!["events".into(), "orders".into()];
+        state.tables_revision = state.tables_revision.wrapping_add(1);
+        state.palette_layer = Layer::Default;
+
+        let (first, pins) = cached_candidates(&mut state);
+        let (second, _) = cached_candidates(&mut state);
+        assert!(
+            Rc::ptr_eq(&first, &second),
+            "keystrokes reuse prepared rows"
+        );
+        assert!(pins.is_empty());
+
+        // A catalog change invalidates the prepared rows.
+        state.tables.push("payments".into());
+        state.tables_revision = state.tables_revision.wrapping_add(1);
+        let (third, _) = cached_candidates(&mut state);
+        assert!(!Rc::ptr_eq(&first, &third));
+
+        // So does a layer change.
+        state.palette_layer = Layer::Actions;
+        let (actions, _) = cached_candidates(&mut state);
+        assert!(!Rc::ptr_eq(&third, &actions));
+
+        // And a pin change, even though the catalog is untouched.
+        state.pinned_tables.push(my_dbms_ffi::PinnedTableRecord {
+            profile_id: "p".into(),
+            database_name: "d".into(),
+            table_name: "events".into(),
+        });
+        let (pinned, pinned_ids) = cached_candidates(&mut state);
+        assert!(!Rc::ptr_eq(&actions, &pinned));
+        assert!(pinned_ids.contains("table:p:d:events"));
+    }
+
+    #[test]
+    fn palette_keystroke_reranks_without_rebuilding_or_repreparing_rows() {
+        let mut state = State::default();
+        state.profile = Some("p".into());
+        state.database = Some("d".into());
+        state.tables = (0..5_000)
+            .map(|index| format!("table_{index:05}"))
+            .collect();
+        state.tables_revision = state.tables_revision.wrapping_add(1);
+        state.palette_layer = Layer::Default;
+        state.palette_ui.query.replace_text("table_1");
+        rerank(&mut state);
+
+        state.palette_ui.query.replace_text("table_12");
+        let (_, allocations) = crate::test_alloc::count(|| rerank(&mut state));
+        // Ranking prepared rows costs the query split plus the capped result
+        // clones; rebuilding and re-lowercasing 5k rows was ~80k allocations.
+        assert!(
+            allocations < 2_000,
+            "{allocations} allocations for one keystroke over 5k items"
         );
     }
 

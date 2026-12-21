@@ -6,6 +6,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub const MAXIMUM_RESULTS: usize = 50;
@@ -571,6 +572,7 @@ impl Query {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Match {
     pub score: i64,
@@ -591,15 +593,19 @@ fn graphemes(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn fuzzy_match_graphemes(query: &[String], target: &[String]) -> Option<Match> {
+/// Shared matcher. `indexes` records matched positions for highlighting when
+/// the caller needs them; ranking passes `None` so a keystroke over thousands
+/// of candidates allocates nothing per match.
+fn match_graphemes(
+    query: &[String],
+    target: &[String],
+    mut indexes: Option<&mut Vec<usize>>,
+) -> Option<i64> {
     if query.is_empty() {
-        return Some(Match {
-            score: 0,
-            matched_indexes: vec![],
-        });
+        return Some(0);
     }
     let mut score = 0i64;
-    let mut indexes = Vec::with_capacity(query.len());
+    let mut matched = 0usize;
     let mut previous: Option<usize> = None;
     for q in query {
         let start = previous.map_or(0, |i| i + 1);
@@ -608,19 +614,33 @@ fn fuzzy_match_graphemes(query: &[String], target: &[String]) -> Option<Match> {
             score += 12;
         } else if index == 0 {
             score += 25;
-        } else if let Some(_) = previous {
+        } else if previous.is_some() {
             score -= 3;
         } else {
             score -= index.min(8) as i64;
         }
-        indexes.push(index);
+        if let Some(indexes) = indexes.as_deref_mut() {
+            indexes.push(index);
+        }
+        matched += 1;
         previous = Some(index);
     }
-    score -= target.len().saturating_sub(indexes.len()) as i64;
+    score -= target.len().saturating_sub(matched) as i64;
+    Some(score)
+}
+
+#[cfg(test)]
+fn fuzzy_match_graphemes(query: &[String], target: &[String]) -> Option<Match> {
+    let mut indexes = Vec::with_capacity(query.len());
+    let score = match_graphemes(query, target, Some(&mut indexes))?;
     Some(Match {
         score,
         matched_indexes: indexes,
     })
+}
+
+fn fuzzy_score_graphemes(query: &[String], target: &[String]) -> Option<i64> {
+    match_graphemes(query, target, None)
 }
 
 /// Convert grapheme indexes from `fuzzy_match` into UTF-8 byte ranges for UI text APIs.
@@ -651,6 +671,37 @@ pub fn matched_byte_ranges(target: &str, indexes: &[usize]) -> Vec<std::ops::Ran
     ranges
 }
 
+/// A palette row with its search target already lowercased and split into
+/// graphemes. Building these once per candidate list keeps every keystroke
+/// free of per-item string and grapheme allocations.
+#[derive(Clone, Debug)]
+pub struct PreparedItem {
+    pub item: Item,
+    search: Rc<[String]>,
+    /// Lowercased title graphemes for the natural-order tie-break, so sorting
+    /// never re-splits a title inside a comparison.
+    title: Rc<[String]>,
+}
+
+impl PreparedItem {
+    pub fn new(item: Item) -> Self {
+        let search = {
+            let target = item.search_text.as_deref().unwrap_or(&item.title);
+            graphemes(&target.to_lowercase()).into()
+        };
+        let title = graphemes(&item.title.to_lowercase()).into();
+        Self {
+            item,
+            search,
+            title,
+        }
+    }
+
+    fn search(&self) -> &[String] {
+        &self.search
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RankedResults {
     pub items: Vec<Item>,
@@ -661,7 +712,19 @@ pub struct RankedResults {
 pub struct Model;
 
 impl Model {
+    /// Convenience entry for callers that hold plain rows. It prepares them on
+    /// the spot; interactive ranking reuses [`PreparedItem`]s instead.
+    #[cfg(test)]
     pub fn rank(&self, items: &[Item], query: &str) -> RankedResults {
+        let prepared = items
+            .iter()
+            .cloned()
+            .map(PreparedItem::new)
+            .collect::<Vec<_>>();
+        self.rank_prepared(&prepared, query)
+    }
+
+    pub fn rank_prepared(&self, items: &[PreparedItem], query: &str) -> RankedResults {
         if query.trim().is_empty() {
             return self.rank_recency(items);
         }
@@ -670,35 +733,34 @@ impl Model {
             .iter()
             .enumerate()
             .filter_map(|(i, item)| {
-                let target = item
-                    .search_text
-                    .as_deref()
-                    .unwrap_or(&item.title)
-                    .to_lowercase();
-                fuzzy_match_graphemes(&query_chars, &graphemes(&target)).map(|m| (i, m.score))
+                fuzzy_score_graphemes(&query_chars, item.search()).map(|score| (i, score))
             })
             .collect();
         scored.sort_by(|(li, ls), (ri, rs)| {
             rs.cmp(ls)
                 .then_with(|| {
                     items[*li]
+                        .item
                         .recency_rank
                         .unwrap_or(i64::MAX)
-                        .cmp(&items[*ri].recency_rank.unwrap_or(i64::MAX))
+                        .cmp(&items[*ri].item.recency_rank.unwrap_or(i64::MAX))
                 })
                 .then_with(|| {
                     items[*ri]
+                        .item
                         .frequency
                         .unwrap_or(0)
-                        .cmp(&items[*li].frequency.unwrap_or(0))
+                        .cmp(&items[*li].item.frequency.unwrap_or(0))
                 })
-                .then_with(|| localized_standard_cmp(&items[*li].title, &items[*ri].title))
+                .then_with(|| {
+                    localized_standard_cmp_graphemes(&items[*li].title, &items[*ri].title)
+                })
         });
         let truncated = scored.len() > MAXIMUM_RESULTS;
         let ranked = scored
             .into_iter()
             .take(MAXIMUM_RESULTS)
-            .map(|(i, _)| items[i].clone())
+            .map(|(i, _)| items[i].item.clone())
             .collect();
         RankedResults {
             items: ranked,
@@ -710,15 +772,14 @@ impl Model {
     /// preserving their relative order and the order of everything else.
     /// Pinned identities are the stable item ids produced by [`Item::table`]
     /// (and the matching recent-destination ids). An empty set makes this
-    /// behave exactly like [`Self::rank`].
-    #[allow(dead_code)] // wiring API: pin-aware ranking is supplied by the host in main.rs
+    /// behave exactly like [`Self::rank_prepared`].
     pub fn rank_promoting_pins(
         &self,
-        items: &[Item],
+        items: &[PreparedItem],
         query: &str,
         pinned_ids: &HashSet<String>,
     ) -> RankedResults {
-        let mut ranked = self.rank(items, query);
+        let mut ranked = self.rank_prepared(items, query);
         if pinned_ids.is_empty() || ranked.items.is_empty() {
             return ranked;
         }
@@ -736,19 +797,21 @@ impl Model {
         ranked
     }
 
-    fn rank_recency(&self, items: &[Item]) -> RankedResults {
+    fn rank_recency(&self, items: &[PreparedItem]) -> RankedResults {
         let mut indexes: Vec<usize> = (0..items.len()).collect();
         // Stable ordering intentionally preserves input order when rank/frequency tie.
         indexes.sort_by(|&left, &right| {
             items[left]
+                .item
                 .recency_rank
                 .unwrap_or(i64::MAX)
-                .cmp(&items[right].recency_rank.unwrap_or(i64::MAX))
+                .cmp(&items[right].item.recency_rank.unwrap_or(i64::MAX))
                 .then_with(|| {
                     items[right]
+                        .item
                         .frequency
                         .unwrap_or(0)
-                        .cmp(&items[left].frequency.unwrap_or(0))
+                        .cmp(&items[left].item.frequency.unwrap_or(0))
                 })
         });
         let truncated = indexes.len() > MAXIMUM_RESULTS;
@@ -756,7 +819,7 @@ impl Model {
             items: indexes
                 .into_iter()
                 .take(MAXIMUM_RESULTS)
-                .map(|i| items[i].clone())
+                .map(|i| items[i].item.clone())
                 .collect(),
             is_truncated: truncated,
         }
@@ -766,9 +829,19 @@ impl Model {
 // Swift localizedStandardCompare is locale-aware and numeric-aware. This
 // deterministic natural, case-insensitive comparator reproduces its relevant
 // ordering for ordinary labels, while preserving original order for equal keys.
-fn localized_standard_cmp(a: &str, b: &str) -> Ordering {
-    let aa: Vec<String> = graphemes(&a.to_lowercase());
-    let bb: Vec<String> = graphemes(&b.to_lowercase());
+/// One numeric run's significant digits, leading zeros skipped, without
+/// building the concatenated string the comparison needs.
+fn significant_digits(
+    graphemes: &[String],
+    range: std::ops::Range<usize>,
+) -> impl Iterator<Item = char> + '_ {
+    graphemes[range]
+        .iter()
+        .flat_map(|grapheme| grapheme.chars())
+        .skip_while(|c| *c == '0')
+}
+
+fn localized_standard_cmp_graphemes(aa: &[String], bb: &[String]) -> Ordering {
     let (mut i, mut j) = (0, 0);
     while i < aa.len() && j < bb.len() {
         if aa[i].chars().all(|c| c.is_ascii_digit()) && bb[j].chars().all(|c| c.is_ascii_digit()) {
@@ -778,11 +851,11 @@ fn localized_standard_cmp(a: &str, b: &str) -> Ordering {
             let je = (j..bb.len())
                 .find(|&k| !bb[k].chars().all(|c| c.is_ascii_digit()))
                 .unwrap_or(bb.len());
-            let an = aa[i..ie].concat();
-            let bn = bb[j..je].concat();
-            let an = an.trim_start_matches('0');
-            let bn = bn.trim_start_matches('0');
-            let ord = an.len().cmp(&bn.len()).then_with(|| an.cmp(bn));
+            let an_len = significant_digits(aa, i..ie).count();
+            let bn_len = significant_digits(bb, j..je).count();
+            let ord = an_len
+                .cmp(&bn_len)
+                .then_with(|| significant_digits(aa, i..ie).cmp(significant_digits(bb, j..je)));
             if ord != Ordering::Equal {
                 return ord;
             }
@@ -1125,6 +1198,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "reports allocation counts and timings; run with --ignored --nocapture"]
+    fn ranking_five_thousand_items_benchmark() {
+        let items: Vec<Item> = (0..5_000)
+            .map(|index| item(&format!("table_{index:05}"), None, None))
+            .collect();
+        let prepared: Vec<PreparedItem> = items.iter().cloned().map(PreparedItem::new).collect();
+        let query = "table_1234";
+        let _ = Model.rank(&items, query);
+        let _ = Model.rank_prepared(&prepared, query);
+        let (_, unprepared_allocations) = crate::test_alloc::count(|| Model.rank(&items, query));
+        let (_, prepared_allocations) =
+            crate::test_alloc::count(|| Model.rank_prepared(&prepared, query));
+        const RUNS: usize = 20;
+        let started = std::time::Instant::now();
+        for _ in 0..RUNS {
+            let _ = Model.rank_prepared(&prepared, query);
+        }
+        let prepared_elapsed = started.elapsed() / RUNS as u32;
+        let started = std::time::Instant::now();
+        for _ in 0..RUNS {
+            let _ = Model.rank(&items, query);
+        }
+        let unprepared_elapsed = started.elapsed() / RUNS as u32;
+        println!(
+            "5k items · one keystroke: {unprepared_allocations} allocations, {unprepared_elapsed:?} per rank (prepares every item)"
+        );
+        println!(
+            "5k items · one keystroke: {prepared_allocations} allocations, {prepared_elapsed:?} per rank (prepared items)"
+        );
+    }
+
+    #[test]
     fn pinned_promote_to_front_without_reordering_the_rest() {
         let model = Model;
         let tables = [
@@ -1148,7 +1253,8 @@ mod tests {
             search_text: None,
         });
 
-        let plain = model.rank(&items, "");
+        let items: Vec<PreparedItem> = items.into_iter().map(PreparedItem::new).collect();
+        let plain = model.rank_prepared(&items, "");
         let pinned: HashSet<String> = ["table:profile:db:middle".to_owned()].into_iter().collect();
         let promoted = model.rank_promoting_pins(&items, "", &pinned);
         assert_eq!(promoted.items.len(), plain.items.len());
