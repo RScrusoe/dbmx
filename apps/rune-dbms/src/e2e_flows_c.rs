@@ -3,6 +3,7 @@
 //! mounted Rune tree through Runtime pointer/key events and checks both state
 //! invariants and the keys/roles that are actually on screen.
 
+use super::e2e_harness::Harness;
 use super::*;
 use my_dbms_ffi::ExplorerError;
 use query::query_view::QueryConsoleHost;
@@ -108,6 +109,31 @@ fn press_escape(rt: &mut Runtime<State>) {
         key: Key::Escape,
         mods: Default::default(),
     });
+    rt.frame(1.0 / 60.0);
+}
+
+fn press_enter(rt: &mut Runtime<State>) {
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Default::default(),
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn click_first_cell(rt: &mut Runtime<State>, column_identity: &str) {
+    rt.frame(0.0);
+    let rect = rt
+        .elements()
+        .into_iter()
+        .filter(|element| element.role == "gridcell" && element.path.contains(column_identity))
+        .min_by(|left, right| left.rect[1].total_cmp(&right.rect[1]))
+        .unwrap_or_else(|| panic!("no mounted gridcell for {column_identity}"))
+        .rect;
+    let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+    rt.pointer_move(point.0, point.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(point.0, point.1);
+    rt.pointer_up(point.0, point.1);
     rt.frame(1.0 / 60.0);
 }
 
@@ -591,4 +617,210 @@ fn e2e_query_error_then_retry_success() {
     assert!(active_key(&runtime, "query-status-copy"));
     assert!(active_key(&runtime, "sql-results"));
     assert!(mounted_text_contains(&runtime, "1 row"));
+}
+
+#[test]
+fn e2e_row_delete_menu_preview_copy_confirm_patches_page_locally() {
+    let mut h = Harness::fixture();
+    h.rt.state.profiles[0].access_mode = ProfileAccessMode::ReadWrite;
+    h.invalidate();
+    h.frame(0.0);
+    let previous_handle = h.activate_handle();
+    let clipboard = h.use_memory_clipboard();
+
+    let rows_before = h.rt.state.grid.row_count();
+    assert_eq!(rows_before, 12);
+    let column =
+        h.rt.state
+            .grid
+            .column_identity_at(1)
+            .expect("event column identity")
+            .to_owned();
+    let cell = h.cell_rect(&column);
+    let point = (cell[0] + 20.0, cell[1] + cell[3] / 2.0);
+    h.rt.pointer_move(point.0, point.1);
+    h.frame(1.0 / 60.0);
+    h.rt.secondary_down(point.0, point.1);
+    h.rt.secondary_up(point.0, point.1);
+    h.frame(1.0 / 60.0);
+    h.assert_mounted("grid-cell-menu-menu", "menu");
+
+    h.click_label("Delete Row", "menuitem");
+    assert!(h.rt.state.row_delete_preview.is_some());
+    assert!(h.rt.state.row_delete_confirmation.is_none());
+    assert_eq!(h.rt.state.status, "Preparing delete SQL…");
+    assert!(
+        !h.has("row-delete-modal-content"),
+        "no SQL sheet is shown before the preview arrives"
+    );
+    assert_eq!(
+        h.rt.state.grid.row_count(),
+        rows_before,
+        "requesting the preview deletes nothing"
+    );
+
+    let input =
+        h.rt.state
+            .row_delete_preview
+            .as_ref()
+            .expect("preview pending")
+            .input
+            .clone();
+    let key_value = input.rows[0].primary_key_values[0].value.clone();
+    let sql = format!("DELETE FROM `fixture_database`.`fixture_events` WHERE `id` = {key_value}");
+    h.complete_row_delete_preview(Ok(vec![sql.clone()]));
+    assert!(h.rt.state.row_delete_preview.is_none());
+    let confirmation =
+        h.rt.state
+            .row_delete_confirmation
+            .as_ref()
+            .expect("preview completion shows the confirmation");
+    assert_eq!(confirmation.sql, vec![sql.clone()]);
+    assert_eq!(confirmation.row_count, 1);
+    assert_eq!(
+        h.rt.state.status,
+        "Review the SQL, then confirm the delete."
+    );
+    assert!(h.has("row-delete-modal-content"));
+    assert_eq!(h.find("row-delete-sql").text.as_deref(), Some(sql.as_str()));
+    h.assert_mounted("row-delete-copy-sql", "button");
+    h.assert_mounted("row-delete-confirm", "button");
+    assert_eq!(
+        h.rt.state.grid.row_count(),
+        rows_before,
+        "the preview never deletes"
+    );
+
+    let identity = confirmation.context.row_identities[0].clone();
+    h.click_key("row-delete-copy-sql");
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some(sql.as_str()),
+        "Copy SQL must put the exact previewed statements on the clipboard"
+    );
+
+    let generation = h.rt.state.page_generation;
+    h.click_key("row-delete-confirm");
+    assert!(h.rt.state.row_delete_confirmation.is_none());
+    assert!(h.rt.state.row_delete_pending_delete.is_some());
+    assert_eq!(h.rt.state.status, "Deleting rows…");
+    assert_eq!(
+        h.rt.state.grid.row_count(),
+        rows_before,
+        "confirm only dispatches the worker"
+    );
+
+    h.complete_row_delete(Ok(1));
+    assert_eq!(h.rt.state.grid.row_count(), rows_before - 1);
+    assert!(
+        (0..h.rt.state.grid.row_count())
+            .all(|row| h.rt.state.grid.row_identity_at(row) != Some(identity.as_str())),
+        "the deleted row leaves the retained page"
+    );
+    assert_eq!(h.rt.state.status, "Deleted 1 row.");
+    assert_eq!(
+        h.rt.state.page_generation,
+        generation + 1,
+        "the local patch fences stale completions"
+    );
+    assert!(
+        !h.rt.state.loading,
+        "a full local patch must not refetch the page"
+    );
+    assert!(h.rt.state.pending_refresh_status.is_none());
+    assert!(h.rt.state.error.is_none());
+    assert!(h.rt.state.row_delete_pending_delete.is_none());
+    assert!(h.has("browse-grid"));
+
+    h.restore_handle(previous_handle);
+}
+
+#[test]
+fn e2e_command_palette_toggle_inspector_and_add_filter() {
+    let mut state = State::default();
+    fixture_grid_scene(&mut state);
+    state.filter_editor_expanded = false;
+    let generation = state.page_generation;
+    let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+    runtime.on_key = Some(copy_shortcut);
+    runtime.frame(0.0);
+    assert!(active_key(&runtime, "browse-grid"));
+    assert!(active_key(&runtime, "filter-add"));
+
+    let column = runtime
+        .state
+        .grid
+        .column_identity_at(1)
+        .expect("event column identity")
+        .to_owned();
+    click_first_cell(&mut runtime, &column);
+    assert_eq!(runtime.state.grid.selected_row_indices(), vec![0]);
+    assert_eq!(
+        runtime
+            .state
+            .inspector
+            .as_ref()
+            .expect("a cell click inspects the row")
+            .row_index,
+        0
+    );
+
+    press_escape(&mut runtime);
+    assert!(runtime.state.inspector.is_none());
+    assert_eq!(
+        runtime.state.grid.selected_row_indices(),
+        vec![0],
+        "closing the inspector keeps the grid selection"
+    );
+
+    chord(&mut runtime, 'k');
+    assert!(runtime.state.palette_open);
+    assert!(active_key(&runtime, "command-palette-overlay"));
+    type_text(&mut runtime, "toggle inspector");
+    assert_eq!(
+        runtime.state.palette_results.items[0].title,
+        "Toggle inspector"
+    );
+    press_enter(&mut runtime);
+    assert!(!runtime.state.palette_open, "the palette closes on select");
+    settle_until(&mut runtime, "the palette overlay to dismiss", |rt| {
+        !any_key(rt, "command-palette-overlay")
+    });
+    assert_eq!(
+        runtime
+            .state
+            .inspector
+            .as_ref()
+            .expect("Toggle inspector opens the panel")
+            .row_index,
+        0
+    );
+    assert!(active_key(&runtime, "row-inspector"));
+
+    chord(&mut runtime, 'k');
+    assert!(runtime.state.palette_open);
+    type_text(&mut runtime, "add filter");
+    assert_eq!(runtime.state.palette_results.items[0].title, "Add filter");
+    press_enter(&mut runtime);
+    assert!(!runtime.state.palette_open);
+    settle_until(
+        &mut runtime,
+        "the second palette overlay to dismiss",
+        |rt| !any_key(rt, "command-palette-overlay"),
+    );
+    assert!(runtime.state.filter_editor_expanded);
+    let id = runtime.state.filter_editor.rows[0].id;
+    assert!(runtime.state.filter_editor.rows[0].value_edit.focused);
+    assert!(
+        runtime.elements().iter().any(|element| {
+            element.focused
+                && element.role == "textbox"
+                && element.path.contains(&format!("filter-value-{id}"))
+        }),
+        "Add filter focuses the selected row's value field"
+    );
+    assert_eq!(
+        runtime.state.page_generation, generation,
+        "palette actions must not refetch the page"
+    );
 }

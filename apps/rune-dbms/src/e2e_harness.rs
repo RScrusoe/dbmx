@@ -265,6 +265,56 @@ impl Harness {
         self.settle(4);
     }
 
+    /// Install this harness's sink as the active app handle, so hosts that
+    /// dispatch worker completions can do so. Returns the previous handle for
+    /// [`Self::restore_handle`]; the sink is never drained here, so worker
+    /// results stay queued and the test injects the completion it asserts.
+    pub(crate) fn activate_handle(&self) -> Option<rune::AppHandle<State>> {
+        ACTIVE_HANDLE.with(|handle| handle.lock().unwrap().replace(self.sink.handle()))
+    }
+
+    pub(crate) fn restore_handle(&self, previous: Option<rune::AppHandle<State>>) {
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = previous);
+    }
+
+    /// Attach an in-memory clipboard to the runtime and return it for reads.
+    pub(crate) fn use_memory_clipboard(&mut self) -> rune::clipboard::MemoryClipboard {
+        let clipboard = rune::clipboard::memory();
+        self.rt.use_clipboard(&clipboard);
+        clipboard
+    }
+
+    /// Deliver the row-delete worker's SQL preview to the pending request.
+    pub(crate) fn complete_row_delete_preview(
+        &mut self,
+        result: Result<Vec<String>, engine::RowDeleteError>,
+    ) {
+        let operation_id = self
+            .rt
+            .state
+            .row_delete_preview
+            .as_ref()
+            .expect("row delete preview is pending")
+            .operation_id;
+        row_delete_host::complete_preview(&mut self.rt.state, operation_id, result);
+        self.invalidate();
+        self.settle(4);
+    }
+
+    /// Deliver the row-delete worker's deleted-row count to the pending delete.
+    pub(crate) fn complete_row_delete(&mut self, result: Result<u64, engine::RowDeleteError>) {
+        let operation_id = self
+            .rt
+            .state
+            .row_delete_pending_delete
+            .as_ref()
+            .expect("row delete is pending")
+            .operation_id;
+        row_delete_host::complete_delete(&mut self.rt.state, operation_id, result);
+        self.invalidate();
+        self.settle(4);
+    }
+
     /// Synthetic table catalog reply for `choose_database`.
     pub(crate) fn install_table_catalog(&mut self, tables: &[&str]) {
         let state = &mut self.rt.state;

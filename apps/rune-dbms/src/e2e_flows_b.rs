@@ -150,6 +150,30 @@ fn cmd_enter(rt: &mut Rt) {
     rt.frame(1.0 / 60.0);
 }
 
+fn press_escape(rt: &mut Rt) {
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+/// Hover-revealed actions are invisible at rest, so reveal them on a frame
+/// before pressing exactly as a person would.
+fn hover_click_key(rt: &mut Rt, key: &str) {
+    rt.frame(0.0);
+    let rect = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("expected mounted control {key}"))
+        .rect;
+    let point = center(rect);
+    rt.pointer_move(point.0, point.1);
+    rt.frame(1.0 / 60.0);
+    click_key(rt, key);
+}
+
 fn settle_until(rt: &mut Rt, what: &str, predicate: impl Fn(&Rt) -> bool) {
     for _ in 0..120 {
         rt.frame(1.0 / 60.0);
@@ -685,4 +709,116 @@ fn e2e_query_type_cmd_enter_results_inspector() {
 
     ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = previous_handle);
     drop(sink);
+}
+
+#[test]
+fn e2e_inspector_walk_filter_copy_and_escape() {
+    let mut state = State::default();
+    fixture_grid_scene(&mut state);
+    let clipboard = rune::clipboard::memory();
+    let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.use_clipboard(&clipboard);
+    rt.on_key = Some(copy_shortcut);
+    rt.frame(0.0);
+    assert!(active_key(&rt, "browse-grid"));
+
+    let column = rt
+        .state
+        .grid
+        .column_identity_at(1)
+        .expect("event column identity")
+        .to_owned();
+    click_cell(&mut rt, &column, false);
+    settle_until(&mut rt, "the row inspector to appear", |rt| {
+        active_key(rt, "row-inspector") && active_key(rt, "row-inspector-footer-walk-next")
+    });
+    let inspector = rt
+        .state
+        .inspector
+        .as_ref()
+        .expect("a cell click inspects the row");
+    assert_eq!(inspector.row_index, 0);
+    assert_eq!(rt.state.grid.selected_row_indices(), vec![0]);
+
+    click_key(&mut rt, "row-inspector-footer-walk-next");
+    assert_eq!(rt.state.inspector.as_ref().unwrap().row_index, 1);
+    assert_eq!(
+        rt.state.grid.selected_row_indices(),
+        vec![1],
+        "walking selects the inspected row in the grid"
+    );
+    click_key(&mut rt, "row-inspector-footer-walk-next");
+    assert_eq!(rt.state.inspector.as_ref().unwrap().row_index, 2);
+    assert_eq!(rt.state.grid.selected_row_indices(), vec![2]);
+    click_key(&mut rt, "row-inspector-footer-walk-previous");
+    assert_eq!(rt.state.inspector.as_ref().unwrap().row_index, 1);
+    assert_eq!(rt.state.grid.selected_row_indices(), vec![1]);
+
+    // The inspector reveals with a bottom-edge transition: its filter only
+    // takes presses once the reveal has uncovered its full height.
+    settle_until(
+        &mut rt,
+        "the inspector filter to be fully on screen",
+        |rt| {
+            rt.elements().iter().any(|element| {
+                element.key.as_deref() == Some("row-inspector-filter")
+                    && element.visible[3] >= element.rect[3] - 0.5
+            })
+        },
+    );
+    click_key(&mut rt, "row-inspector-filter");
+    assert!(rt
+        .elements()
+        .iter()
+        .any(|element| element.focused && element.role == "textbox"));
+    type_text(&mut rt, "payload");
+    assert_eq!(rt.state.inspector_filter.text, "payload");
+    settle_until(&mut rt, "the filtered inspector fields", |rt| {
+        active_key(rt, "row-inspector-field-4")
+            && (0..4).all(|column| !active_key(rt, &format!("row-inspector-field-{column}")))
+    });
+    assert_eq!(rt.state.inspector.as_ref().unwrap().cells.len(), 5);
+
+    hover_click_key(&mut rt, "row-inspector-copy-1-4");
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some(r#"{"source":"fixture","event":"payment.authorized","sequence":1002}"#),
+        "the field copy is the compact JSON of the inspected row"
+    );
+    assert_eq!(rt.state.status, "Field copied");
+
+    let last = rt.state.grid.row_count() - 1;
+    while rt.state.inspector.as_ref().unwrap().row_index < last {
+        click_key(&mut rt, "row-inspector-footer-walk-next");
+    }
+    assert_eq!(rt.state.inspector.as_ref().unwrap().row_index, last);
+    assert_eq!(rt.state.grid.selected_row_indices(), vec![last]);
+    let next = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("row-inspector-footer-walk-next"))
+        .expect("footer next is mounted");
+    assert!(!next.focusable, "next is disabled on the last row");
+    click_key(&mut rt, "row-inspector-footer-walk-next");
+    assert_eq!(
+        rt.state.inspector.as_ref().unwrap().row_index,
+        last,
+        "a disabled next cannot move past the last row"
+    );
+
+    // First Escape clears the column filter, the second closes the panel and
+    // returns focus to the grid.
+    click_key(&mut rt, "row-inspector-filter");
+    press_escape(&mut rt);
+    assert!(rt.state.inspector.is_some());
+    assert!(rt.state.inspector_filter.text.is_empty());
+    press_escape(&mut rt);
+    assert!(rt.state.inspector.is_none());
+    assert!(!active_key(&rt, "row-inspector"));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| element.focused && element.key.as_deref() == Some("browse-grid")),
+        "closing the inspector returns focus to the grid"
+    );
 }
