@@ -33,6 +33,9 @@ pub struct BrowseState {
     pub local_sort: Option<TableSortInput>,
     pub widths: Vec<(String, f32)>,
     pub selected_row: Option<String>,
+    /// Row identity whose inspector was open when this session was stashed.
+    /// Returning to the tab reopens the inspector only for that same row.
+    pub inspected_row: Option<String>,
     /// Continuation cursor from the last keyset page, carried per tab in memory
     /// so a sequential Next and a revisit both reuse the retained Rust session.
     pub keyset_cursor: Option<Vec<PrimaryKeyValueInput>>,
@@ -56,6 +59,7 @@ impl Default for BrowseState {
             local_sort: None,
             widths: Vec::new(),
             selected_row: None,
+            inspected_row: None,
             keyset_cursor: None,
             fetch_mode: PageFetchMode::Offset,
             filter_loading: false,
@@ -215,6 +219,7 @@ mod tests {
             local_sort: None,
             widths: vec![("id".into(), 96.0)],
             selected_row: Some("pk:row-1".into()),
+            inspected_row: Some("pk:row-1".into()),
             keyset_cursor: None,
             fetch_mode: PageFetchMode::Offset,
             filter_loading: false,

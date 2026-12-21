@@ -2428,6 +2428,7 @@ fn stash_active_browse_state(s: &mut State) {
             .take(512)
             .collect();
         s.browse.selected_row = s.grid.table_state().cursor().map(str::to_owned);
+        s.browse.inspected_row = s.inspector.as_ref().map(|row| row.row_identity.clone());
     }
     s.ui_sessions.save(
         tabs_host::contextual_ui_key(s, profile, database, table),
@@ -3422,6 +3423,13 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                             .any(|index| s.grid.row_identity_at(index) == Some(selected.as_str()))
                         {
                             s.grid.table_state_mut().select(selected.clone());
+                        }
+                    }
+                    if let Some(inspected) = s.browse.inspected_row.clone() {
+                        if let Some(index) = (0..s.grid.row_count()).find(|index| {
+                            s.grid.row_identity_at(*index) == Some(inspected.as_str())
+                        }) {
+                            s.inspector = grid::inspector::inspect_row(&s.grid, index);
                         }
                     }
                 }

@@ -1,6 +1,6 @@
 //! Clicked-row table context actions mounted by the Rune sidebar.
 use crate::*;
-use my_dbms_ffi::{ProfileEngine, TableBrowsePreferenceRecord};
+use my_dbms_ffi::{PinnedTableRecord, ProfileEngine, TableBrowsePreferenceRecord};
 use rune::{PopupItem, PopupMenu, Tx};
 
 const QUERY_TOP_100_ID: &str = "query-top-100-rows";
@@ -295,34 +295,49 @@ fn toggle_pin(state: &mut State, target: &Target) {
         };
         let pins = engine.pinned_tables(target.profile_id.clone(), target.database.clone());
         handle.update(move |state, _| {
-            if !target_current(state, &target, generation) {
-                return;
-            }
-            match result {
-                Ok(()) => {
-                    state.status = if is_pinned {
-                        "Table unpinned".into()
-                    } else {
-                        "Table pinned".into()
-                    };
-                    state.error = None;
-                }
-                Err(_) => {
-                    state.status = "Could not update pinned tables".into();
-                    state.error = Some("The pinned table preference could not be updated.".into());
-                }
-            }
-            if let Ok(pins) = pins {
-                let pinned_names: std::collections::HashSet<String> =
-                    pins.iter().map(|pin| pin.table_name.clone()).collect();
-                state.tables = table_sidebar_navigation::order_tables_with_pins(
-                    std::mem::take(&mut state.tables),
-                    &pinned_names,
-                );
-                state.pinned_tables = pins;
-            }
+            apply_pin_result(state, &target, generation, is_pinned, result, pins);
         });
     });
+}
+
+/// Applies the pin worker's outcome to the sidebar. Only the flow that still
+/// owns the same context and generation may install it; stale completions are
+/// dropped whole. Returns whether the result was accepted.
+pub(super) fn apply_pin_result<E>(
+    state: &mut State,
+    target: &Target,
+    generation: u64,
+    was_pinned: bool,
+    result: Result<(), E>,
+    pins: Result<Vec<PinnedTableRecord>, E>,
+) -> bool {
+    if !target_current(state, target, generation) {
+        return false;
+    }
+    match result {
+        Ok(()) => {
+            state.status = if was_pinned {
+                "Table unpinned".into()
+            } else {
+                "Table pinned".into()
+            };
+            state.error = None;
+        }
+        Err(_) => {
+            state.status = "Could not update pinned tables".into();
+            state.error = Some("The pinned table preference could not be updated.".into());
+        }
+    }
+    if let Ok(pins) = pins {
+        let pinned_names: std::collections::HashSet<String> =
+            pins.iter().map(|pin| pin.table_name.clone()).collect();
+        state.tables = table_sidebar_navigation::order_tables_with_pins(
+            std::mem::take(&mut state.tables),
+            &pinned_names,
+        );
+        state.pinned_tables = pins;
+    }
+    true
 }
 
 fn forget_saved_filters(state: &mut State, target: Target) {

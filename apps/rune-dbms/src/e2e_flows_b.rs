@@ -1051,3 +1051,219 @@ fn e2e_grid_arrow_navigation_mounts_the_selected_row_past_the_window() {
         "selected row must be visible: {row:?}"
     );
 }
+
+#[test]
+fn e2e_full_table_export_preflight_progress_completion_and_cancel() {
+    let mut h = Harness::fixture();
+    h.rt.on_key = Some(copy_shortcut);
+    h.frame(0.0);
+    let previous_handle = h.activate_handle();
+
+    let offset = h.rt.state.browse.offset;
+    let filters = h.rt.state.browse.filters.clone();
+    let selection = h.rt.state.grid.selected_row_indices();
+    let grid_key = h.rt.state.grid_key.clone();
+    let page_generation = h.rt.state.page_generation;
+
+    fn open_full_table_export(h: &mut Harness) {
+        click_key(&mut h.rt, "browse-actions-trigger");
+        click_role_label(&mut h.rt, "menuitem", "Export full table…");
+        h.rt.frame(1.0 / 60.0);
+    }
+
+    open_full_table_export(&mut h);
+    assert!(h.rt.state.complete_table_export_ui.open);
+    assert!(active_key(&h.rt, "complete-table-export-modal"));
+    assert!(active_key(&h.rt, "complete-export-format-csv"));
+    assert!(mounted_text_contains(
+        &h.rt,
+        "Save every row from this table."
+    ));
+
+    // A preflight that cannot start keeps the modal open with an in-place retry.
+    h.restore_handle(None);
+    click_key(&mut h.rt, "complete-export-format-csv");
+    h.rt.frame(1.0 / 60.0);
+    assert_eq!(
+        h.rt.state.status,
+        "Unavailable: The app is not ready to export. Try again."
+    );
+    assert!(active_key(&h.rt, "complete-export-preflight-error"));
+    assert!(active_key(&h.rt, "complete-export-preflight-retry"));
+    click_key(&mut h.rt, "complete-table-export-close");
+    h.rt.frame(1.0 / 60.0);
+    assert!(!h.rt.state.complete_table_export_ui.open);
+    assert!(!active_key(&h.rt, "complete-table-export-modal"));
+
+    // The preflight itself is a mounted phase while the estimate is checked.
+    open_full_table_export(&mut h);
+    assert!(h.activate_handle().is_none());
+    click_key(&mut h.rt, "complete-export-format-jsonl");
+    h.rt.frame(1.0 / 60.0);
+    assert!(active_key(&h.rt, "complete-table-export-preflight"));
+    assert!(active_key(&h.rt, "complete-export-preflight-spinner"));
+    click_key(&mut h.rt, "complete-table-export-close");
+    h.rt.frame(1.0 / 60.0);
+    assert!(!h.rt.state.complete_table_export_ui.open);
+
+    // Preflight resolves to the native save dialog, then a large table asks
+    // for confirmation before the worker starts.
+    open_full_table_export(&mut h);
+    h.rt.state.complete_table_export_ui.test_preflight_estimate = Some(Some(15_000));
+    click_key(&mut h.rt, "complete-export-format-csv");
+    h.rt.frame(1.0 / 60.0);
+    assert_eq!(
+        h.rt.state.complete_table_export.format(),
+        complete_table_export_host::Format::Csv
+    );
+    assert!(matches!(
+        h.rt.state.complete_table_export.phase(),
+        complete_table_export_host::Phase::ChoosingDestination
+    ));
+    {
+        let (_, options) = h.rt.file_dialog().expect("save dialog is open");
+        assert_eq!(options.title, "Export full table");
+        assert_eq!(options.file_name.as_deref(), Some("fixture_events.csv"));
+    }
+    let destination =
+        std::env::temp_dir().join(format!("mydbms-e2e-full-table-{}.csv", std::process::id()));
+    h.rt.resolve_file_dialog(Some(destination.clone()))
+        .expect("save dialog resolves");
+    h.rt.frame(1.0 / 60.0);
+    assert!(matches!(
+        h.rt.state.complete_table_export.phase(),
+        complete_table_export_host::Phase::AwaitingLargeTableConfirmation { estimate: 15_000 }
+    ));
+    assert!(active_key(&h.rt, "complete-export-warning"));
+    assert!(mounted_text_contains(
+        &h.rt,
+        "This table has approximately 15,000 rows. Exporting may take a while."
+    ));
+    assert!(
+        !active_key(&h.rt, "complete-export-progress-text"),
+        "no worker runs before the large-table confirmation"
+    );
+    click_key(&mut h.rt, "complete-export-confirm");
+    h.rt.frame(1.0 / 60.0);
+    assert!(matches!(
+        h.rt.state.complete_table_export.phase(),
+        complete_table_export_host::Phase::Running { .. }
+    ));
+    let cancellation =
+        h.rt.state
+            .complete_table_export
+            .cancellation()
+            .expect("running export owns a cancel flag");
+    assert!(!cancellation.load(std::sync::atomic::Ordering::Acquire));
+    assert!(active_key(&h.rt, "complete-export-progress-text"));
+    assert!(active_key(&h.rt, "complete-export-cancel"));
+
+    h.complete_full_table_export(
+        &[complete_table_export::ExportProgress {
+            rows: 200,
+            pages: 2,
+            elapsed_ms: 5_000,
+        }],
+        None,
+    );
+    assert!(matches!(
+        h.rt.state.complete_table_export.phase(),
+        complete_table_export_host::Phase::Running {
+            rows: 200,
+            pages: 2,
+            elapsed_ms: 5_000,
+        }
+    ));
+    assert!(mounted_text_contains(
+        &h.rt,
+        "Exporting · 200 rows · 2 pages · 0:05"
+    ));
+
+    let file_name = destination
+        .file_name()
+        .expect("destination name")
+        .to_string_lossy()
+        .into_owned();
+    h.complete_full_table_export(&[], Some(Ok(200)));
+    assert_eq!(
+        h.rt.state.complete_table_export.phase(),
+        &complete_table_export_host::Phase::Complete { rows: 200 }
+    );
+    assert!(mounted_text_contains(
+        &h.rt,
+        &format!("Exported 200 rows to {file_name}.")
+    ));
+    assert!(active_key(&h.rt, "complete-export-again"));
+    assert!(h.rt.state.complete_table_export_ui.open);
+
+    // The export never moves the browse page, filters, selection or sort.
+    assert_eq!(h.rt.state.browse.offset, offset);
+    assert_eq!(h.rt.state.browse.filters, filters);
+    assert_eq!(h.rt.state.grid.selected_row_indices(), selection);
+    assert_eq!(h.rt.state.grid_key, grid_key);
+    assert_eq!(h.rt.state.page_generation, page_generation);
+    assert!(active_key(&h.rt, "browse-grid"));
+
+    // Cancel: a running export is stopped and its flag is signalled.
+    click_key(&mut h.rt, "complete-export-again");
+    h.rt.frame(1.0 / 60.0);
+    assert!(matches!(
+        h.rt.state.complete_table_export.phase(),
+        complete_table_export_host::Phase::Idle
+    ));
+    h.rt.state.complete_table_export_ui.test_preflight_estimate = Some(Some(0));
+    click_key(&mut h.rt, "complete-export-format-sql");
+    h.rt.frame(1.0 / 60.0);
+    let cancelled_destination = std::env::temp_dir().join(format!(
+        "mydbms-e2e-full-table-cancel-{}.sql",
+        std::process::id()
+    ));
+    h.rt.resolve_file_dialog(Some(cancelled_destination.clone()))
+        .expect("second save dialog resolves");
+    h.rt.frame(1.0 / 60.0);
+    assert!(matches!(
+        h.rt.state.complete_table_export.phase(),
+        complete_table_export_host::Phase::Running { .. }
+    ));
+    let second_token = h.rt.state.complete_table_export.token();
+    let cancellation =
+        h.rt.state
+            .complete_table_export
+            .cancellation()
+            .expect("second worker owns a cancel flag");
+    h.complete_full_table_export(
+        &[complete_table_export::ExportProgress {
+            rows: 40,
+            pages: 1,
+            elapsed_ms: 1_000,
+        }],
+        None,
+    );
+    assert!(mounted_text_contains(
+        &h.rt,
+        "Exporting · 40 rows · 1 pages · 0:01"
+    ));
+    click_key(&mut h.rt, "complete-export-cancel");
+    h.rt.frame(1.0 / 60.0);
+    assert!(!h.rt.state.complete_table_export_ui.open);
+    assert!(!active_key(&h.rt, "complete-table-export-modal"));
+    assert_eq!(
+        h.rt.state.complete_table_export.phase(),
+        &complete_table_export_host::Phase::Idle
+    );
+    assert!(
+        cancellation.load(std::sync::atomic::Ordering::Acquire),
+        "cancel must signal the running worker"
+    );
+    let tab_id = tabs_host::active_tab_id(&h.rt.state);
+    complete_table_export_dispatch::apply_finish(&mut h.rt.state, &tab_id, second_token, Ok(5));
+    assert_eq!(
+        h.rt.state.complete_table_export.phase(),
+        &complete_table_export_host::Phase::Idle,
+        "a late worker completion cannot revive the cancelled export"
+    );
+
+    let _ = std::fs::remove_file(&destination);
+    let _ = std::fs::remove_file(&cancelled_destination);
+    h.restore_handle(previous_handle);
+}

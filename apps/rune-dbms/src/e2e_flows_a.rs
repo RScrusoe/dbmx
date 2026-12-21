@@ -36,6 +36,42 @@ fn advance_auto_refresh(h: &mut Harness, now: Duration) -> bool {
     due
 }
 
+/// Secondary-press a mounted sidebar row, exactly as a right click arrives.
+fn right_click_table(h: &mut Harness, table: &str) {
+    let point = Harness::center(&h.find(table));
+    h.rt.pointer_move(point.0, point.1);
+    h.frame(1.0 / 60.0);
+    h.rt.secondary_down(point.0, point.1);
+    h.rt.secondary_up(point.0, point.1);
+    h.frame(1.0 / 60.0);
+}
+
+/// The UI fixture keeps profiles in `State` only; pin preferences reference a
+/// persisted profile, so write the visible one into the isolated engine first.
+fn persist_fixture_profile(h: &Harness) {
+    let profile = h.rt.state.profiles[0].clone();
+    h.rt.state
+        .engine
+        .as_ref()
+        .expect("fixture engine")
+        .save_profile(my_dbms_ffi::ConnectionProfileInput {
+            id: profile.id,
+            name: profile.name,
+            host: profile.host,
+            port: profile.port,
+            username: profile.username,
+            password: String::new(),
+            replace_saved_password: true,
+            access_mode: profile.access_mode,
+            tls_mode: profile.tls_mode,
+            default_database: profile.default_database,
+            folder: profile.folder,
+            engine: profile.engine,
+            d1_account_id: profile.d1_account_id,
+        })
+        .expect("fixture profile persisted");
+}
+
 #[test]
 fn e2e_connect_profile_to_browse_via_clicks() {
     let mut h = Harness::empty();
@@ -651,6 +687,173 @@ fn e2e_cell_double_click_edit_confirm_writeback() {
     assert!(!h.has("cell-editor-text"), "editor closed after writeback");
     assert!(h.has("browse-grid"));
     h.assert_first_cell(&column_key, "invoice.updated");
+}
+
+#[test]
+fn e2e_table_sidebar_context_menu_group_pin_query_and_copy() {
+    let mut h = Harness::fixture();
+    let catalog = [
+        "orders",
+        "events",
+        "book_author",
+        "book_publisher",
+        "book_review",
+    ];
+    h.install_table_catalog(&catalog);
+    h.frame(0.0);
+    h.settle(2);
+    let clipboard = h.use_memory_clipboard();
+    let original_tab = tabs_host::active_tab_id(&h.rt.state);
+    assert!(
+        h.find("orders").rect[1] < h.find("events").rect[1],
+        "the catalog order is the presentation before any pin"
+    );
+
+    // Group: the menu action folds shared prefixes into one header.
+    assert!(!h.has("table-group-book_"));
+    right_click_table(&mut h, "events");
+    let menu = h.rt.popup_menu().expect("table context menu").clone();
+    for id in [
+        "copy-table-name",
+        "toggle-pin-table",
+        "toggle-table-grouping",
+        "query-top-100-rows",
+        "view-triggers",
+    ] {
+        assert!(menu.find(id).is_some(), "missing context action {id}");
+    }
+    for (id, title) in [
+        ("toggle-table-grouping", "Group/Ungroup Table Names"),
+        ("toggle-pin-table", "Pin/Unpin table"),
+        ("query-top-100-rows", "Query Top 100 Rows"),
+        ("copy-table-name", "Copy Table Name"),
+    ] {
+        assert_eq!(
+            menu.find(id).map(|item| item.title()),
+            Some(title),
+            "mounted title for {id}"
+        );
+    }
+    h.rt.resolve_popup(Some("toggle-table-grouping"))
+        .expect("grouping action");
+    h.frame(1.0 / 60.0);
+    h.settle(2);
+    assert!(table_sidebar_host::grouping_enabled(&h.rt.state));
+    assert_eq!(h.rt.state.status, "Table names grouped by prefix");
+    assert!(h.has("table-group-book_"));
+    assert!(
+        h.elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some("book  3")),
+        "the group header counts its members"
+    );
+
+    // Pin: the worker persists the preference, then its queued UI update is
+    // injected at the same completion boundary.
+    persist_fixture_profile(&h);
+    let previous_handle = h.activate_handle();
+    right_click_table(&mut h, "events");
+    h.rt.resolve_popup(Some("toggle-pin-table"))
+        .expect("pin action");
+    h.frame(1.0 / 60.0);
+    h.settle_until("the pin worker to persist the preference", |h| {
+        h.rt.state.engine.as_ref().is_some_and(|engine| {
+            engine
+                .pinned_tables("fixture-profile".into(), "fixture_database".into())
+                .map(|pins| !pins.is_empty())
+                .unwrap_or(false)
+        })
+    });
+    let pins =
+        h.rt.state
+            .engine
+            .as_ref()
+            .expect("fixture engine")
+            .pinned_tables("fixture-profile".into(), "fixture_database".into())
+            .expect("pinned tables read");
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins[0].table_name, "events");
+    let target = table_sidebar_host::target(&h.rt.state, "events").expect("events target");
+    let generation = h.rt.state.table_sidebar.generation;
+    assert!(table_sidebar_host::apply_pin_result(
+        &mut h.rt.state,
+        &target,
+        generation,
+        false,
+        Ok::<_, String>(()),
+        Ok::<_, String>(pins),
+    ));
+    h.restore_handle(previous_handle);
+    h.invalidate();
+    h.settle(2);
+    assert_eq!(h.rt.state.status, "Table pinned");
+    assert_eq!(
+        h.rt.state.tables.first().map(String::as_str),
+        Some("events"),
+        "a pin ranks its table first"
+    );
+    assert!(h.has("table-section-pinned"));
+    assert!(
+        h.elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some("PINNED  1")),
+        "the pinned section header counts its rows"
+    );
+    h.settle_until("the pinned section to settle above the catalog", |h| {
+        h.find("events").rect[1] < h.find("orders").rect[1]
+    });
+    assert!(
+        h.find("events").rect[1] < h.find("orders").rect[1],
+        "the pinned row moved above the rest of the catalog"
+    );
+
+    // Query top 100: a new SQL tab holds the exact statement, unrun.
+    let tabs_before = h.rt.state.tabs.as_ref().expect("tabs").tabs().len();
+    right_click_table(&mut h, "events");
+    h.rt.resolve_popup(Some("query-top-100-rows"))
+        .expect("query action");
+    h.frame(1.0 / 60.0);
+    h.settle(2);
+    assert_eq!(h.rt.state.route, Route::Sql);
+    assert_eq!(
+        h.rt.state.tabs.as_ref().expect("tabs").tabs().len(),
+        tabs_before + 1
+    );
+    let active = h.rt.state.tabs.as_ref().expect("tabs").active();
+    assert_ne!(active.id, original_tab);
+    assert_eq!(active.route, "sql");
+    assert_eq!(
+        h.rt.state.query_model.editor.text,
+        "SELECT * FROM `fixture_database`.`events` LIMIT 100"
+    );
+    assert!(h.rt.state.query_model.last_run_sql.is_empty());
+    assert!(h.rt.state.query_model.active_token.is_none());
+    assert_eq!(h.rt.state.query_model.result_rows, 0);
+    assert_eq!(
+        h.rt.state.query_model.message,
+        "Write a query and press Command-Return"
+    );
+    assert_eq!(h.rt.state.query_grid.row_count(), 0);
+    assert!(
+        h.has("sql-editor"),
+        "the prefilled console mounts its editor"
+    );
+
+    // Copy table name: back on the browse tab the sidebar still targets the
+    // clicked table, and the copied bytes are the canonical name.
+    h.click_key(&format!("context-tab-{original_tab}"));
+    h.frame(1.0 / 60.0);
+    h.settle(2);
+    h.install_table_catalog(&catalog);
+    h.frame(0.0);
+    right_click_table(&mut h, "events");
+    h.rt.resolve_popup(Some("copy-table-name"))
+        .expect("copy action");
+    h.frame(1.0 / 60.0);
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some("events")
+    );
 }
 
 #[test]

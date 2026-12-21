@@ -156,6 +156,14 @@ impl HostState {
     pub fn error(&self) -> Option<&'static str> {
         self.error
     }
+    #[cfg(test)]
+    pub fn token(&self) -> Token {
+        self.current_token()
+    }
+    #[cfg(test)]
+    pub fn cancellation(&self) -> Option<Arc<AtomicBool>> {
+        self.cancel.clone()
+    }
     pub fn set_format(&mut self, format: Format) {
         self.format = format;
     }
@@ -183,14 +191,14 @@ impl HostState {
         self.pending_destination = None;
         self.destination = None;
     }
-    fn token(&self) -> Token {
+    fn current_token(&self) -> Token {
         Token {
             session: self.session,
             generation: self.generation,
         }
     }
     pub fn current(&self, token: Token) -> bool {
-        token == self.token()
+        token == self.current_token()
     }
 
     /// Begins native destination selection. The returned token is captured by
@@ -211,7 +219,7 @@ impl HostState {
     fn choose_destination(&mut self) -> Token {
         self.generation = self.generation.wrapping_add(1);
         self.phase = Phase::ChoosingDestination;
-        self.token()
+        self.current_token()
     }
     pub fn destination_selected(
         &mut self,
@@ -242,7 +250,7 @@ impl HostState {
         let path = self.pending_destination.take()?;
         self.destination = Some(path.clone());
         self.phase = Phase::ChoosingDestination;
-        Some((self.token(), path))
+        Some((self.current_token(), path))
     }
     #[cfg(test)]
     pub fn dismiss(&mut self) {
@@ -644,7 +652,7 @@ fn host_complete_title(state: &HostState) -> String {
 /// Wire to the shell's native `tx.save_file` callback. The callback must pass
 /// the token to `destination_answer`; it never receives database identifiers.
 pub fn save_dialog_options(state: &HostState) -> Option<(Token, rune::FileDialogOptions)> {
-    let token = state.token();
+    let token = state.current_token();
     if state.phase != Phase::ChoosingDestination {
         return None;
     }
@@ -775,7 +783,7 @@ mod tests {
         assert_eq!(state.confirm_large_table().unwrap().0, token);
         state.phase = Phase::AwaitingLargeTableConfirmation { estimate: 15_001 };
         state.pending_destination = Some(PathBuf::from("/tmp/orders.csv"));
-        let dismissal_token = state.token();
+        let dismissal_token = state.current_token();
         state.dismiss();
         assert!(!state.current(dismissal_token));
         assert_eq!(state.phase(), &Phase::Idle);

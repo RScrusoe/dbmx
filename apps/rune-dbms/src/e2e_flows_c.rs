@@ -3,7 +3,7 @@
 //! mounted Rune tree through Runtime pointer/key events and checks both state
 //! invariants and the keys/roles that are actually on screen.
 
-use super::e2e_harness::Harness;
+use super::e2e_harness::{page, Harness};
 use super::*;
 use my_dbms_ffi::ExplorerError;
 use query::query_view::QueryConsoleHost;
@@ -823,4 +823,213 @@ fn e2e_command_palette_toggle_inspector_and_add_filter() {
         runtime.state.page_generation, generation,
         "palette actions must not refetch the page"
     );
+}
+
+#[test]
+fn e2e_browse_tab_retention_across_two_tables() {
+    let mut h = Harness::empty();
+    let previous_handle = h.activate_handle();
+    h.click_key("connection-profile-fixture-profile-01");
+    let catalog_generation = h.rt.state.database_catalog_generation;
+    complete_database_catalog_load(
+        &mut h.rt.state,
+        "fixture-profile-01",
+        catalog_generation,
+        Ok(vec!["fixture_database".into()]),
+        Vec::new(),
+    );
+    h.invalidate();
+    h.frame(0.0);
+    h.settle(4);
+    h.click_key("database-row-0");
+    h.install_table_catalog(&["orders", "events"]);
+    h.frame(0.0);
+    h.settle(2);
+
+    // Orders: a filtered, sorted second page with one selected, inspected row.
+    h.click_key("orders");
+    assert_eq!(h.rt.state.table.as_deref(), Some("orders"));
+    h.complete_page(page(
+        &["invoice.created", "payment.authorized"],
+        0,
+        25,
+        true,
+    ));
+
+    h.click_key("filter-editor-add");
+    let filter_id = h.rt.state.filter_editor.rows.last().expect("filter row").id;
+    h.click_key(&format!("filter-value-{filter_id}"));
+    h.type_text("invoice.created");
+    h.click_key("filter-editor-apply");
+    h.complete_page(page(&["invoice.created"], 0, 25, true));
+
+    let header_key =
+        h.rt.state
+            .grid
+            .column_identity_at(0)
+            .expect("id header")
+            .to_owned();
+    let header = Harness::center(&h.find(&header_key));
+    h.rt.pointer_move(header.0, header.1);
+    h.rt.secondary_down(header.0, header.1);
+    h.rt.secondary_up(header.0, header.1);
+    h.frame(1.0 / 60.0);
+    let item = h
+        .elements()
+        .into_iter()
+        .find(|element| {
+            element.label.as_deref() == Some("Sort Database Ascending")
+                && element.role.starts_with("menuitem")
+        })
+        .expect("sort menu item mounted");
+    let point = Harness::center(&item);
+    h.click_point(point.0, point.1);
+    assert_eq!(
+        h.rt.state.browse.sort,
+        Some(TableSortInput {
+            column: "id".into(),
+            direction: TableSortDirection::Ascending,
+        })
+    );
+    h.complete_page(page(&["invoice.created"], 0, 25, true));
+
+    h.rt.state.grid_has_more = true;
+    h.frame(0.0);
+    h.click_key("browse-page-next");
+    assert_eq!(h.rt.state.browse.offset, 25);
+    h.complete_page(page(
+        &["invoice.created", "payment.authorized"],
+        25,
+        25,
+        false,
+    ));
+
+    let event_column =
+        h.rt.state
+            .grid
+            .column_identity_at(1)
+            .expect("event column")
+            .to_owned();
+    let cell = h.cell_rect(&event_column);
+    h.click_point(cell[0] + 20.0, cell[1] + cell[3] / 2.0);
+    h.settle(4);
+    let inspected =
+        h.rt.state
+            .inspector
+            .as_ref()
+            .expect("row inspector opened")
+            .clone();
+    assert_eq!(inspected.row_index, 0);
+    let selected =
+        h.rt.state
+            .grid
+            .table_state()
+            .cursor()
+            .map(str::to_owned)
+            .expect("selected row identity");
+    let filters = h.rt.state.browse.filters.clone();
+    let sort = h.rt.state.browse.sort.clone();
+    let orders_tab = tabs_host::active_tab_id(&h.rt.state);
+    let orders_generation = h.rt.state.page_generation;
+
+    // A second tab browsing events leaves orders retained, not live.
+    h.click_key("add-context-tab");
+    let events_tab = tabs_host::active_tab_id(&h.rt.state);
+    assert_ne!(events_tab, orders_tab);
+    h.click_key("connection-profile-fixture-profile-01");
+    let catalog_generation = h.rt.state.database_catalog_generation;
+    complete_database_catalog_load(
+        &mut h.rt.state,
+        "fixture-profile-01",
+        catalog_generation,
+        Ok(vec!["fixture_database".into()]),
+        Vec::new(),
+    );
+    h.invalidate();
+    h.frame(0.0);
+    h.settle(4);
+    h.click_key("database-row-0");
+    h.install_table_catalog(&["orders", "events"]);
+    h.frame(0.0);
+    h.settle(2);
+    h.click_key("events");
+    h.complete_page(page(&["customer.updated", "invoice.sent"], 0, 25, false));
+    assert_eq!(h.rt.state.grid.row_count(), 2);
+
+    // Back on orders: every control is restored before the page reply.
+    h.click_key(&format!("context-tab-{orders_tab}"));
+    assert_eq!(tabs_host::active_tab_id(&h.rt.state), orders_tab);
+    assert_eq!(h.rt.state.table.as_deref(), Some("orders"));
+    assert!(
+        h.rt.state.inspector.is_none(),
+        "the tab switch clears row detail until the retained page returns"
+    );
+    assert_eq!(h.rt.state.browse.offset, 25);
+    assert_eq!(h.rt.state.browse.filters, filters);
+    assert_eq!(h.rt.state.browse.sort, sort);
+    assert_eq!(
+        h.rt.state.browse.selected_row.as_deref(),
+        Some(selected.as_str())
+    );
+    assert!(h.rt.state.loading, "the revisit requests its retained page");
+    assert!(h.rt.state.page_generation > orders_generation);
+
+    // The reply carries the same inputs and restores the same rows and UI.
+    h.complete_page(page(
+        &["invoice.created", "payment.authorized"],
+        25,
+        25,
+        false,
+    ));
+    assert_eq!(h.rt.state.grid.row_count(), 2);
+    assert_eq!(h.rt.state.grid.selected_row_indices(), vec![0]);
+    let displayed =
+        h.rt.state
+            .displayed_browse_request
+            .as_ref()
+            .expect("completed request recorded");
+    assert_eq!(displayed.input.offset, 25);
+    assert_eq!(displayed.input.filters, filters);
+    assert_eq!(displayed.input.sort, sort);
+    assert_eq!(h.rt.state.browse.offset, 25);
+    assert_eq!(h.rt.state.filter_editor.applied, filters);
+    let filter_row =
+        h.rt.state
+            .filter_editor
+            .rows
+            .iter()
+            .find(|row| row.column == "event")
+            .expect("restored filter row");
+    assert_eq!(filter_row.displayed_value(), "invoice.created");
+    assert_eq!(h.rt.state.filter_value.text, "invoice.created");
+    h.assert_mounted(&format!("filter-value-{}", filter_row.id), "textbox");
+    assert_eq!(h.rt.state.grid.database_sort_keys().len(), 1);
+    assert_eq!(h.rt.state.grid.database_sort_keys()[0].0, "id");
+    assert!(matches!(
+        h.rt.state.grid.database_sort_keys()[0].1,
+        SortDir::Ascending
+    ));
+    let restored =
+        h.rt.state
+            .inspector
+            .as_ref()
+            .expect("the inspector is restored with its row");
+    assert_eq!(restored.row_identity, inspected.row_identity);
+    assert_eq!(restored.row_index, 0);
+    assert!(h.has("row-inspector"));
+
+    // The events tab still owns its destination and page on the way back.
+    h.click_key(&format!("context-tab-{events_tab}"));
+    assert_eq!(tabs_host::active_tab_id(&h.rt.state), events_tab);
+    assert_eq!(h.rt.state.table.as_deref(), Some("events"));
+    assert_eq!(h.rt.state.browse.offset, 0);
+    assert!(h.rt.state.browse.filters.is_empty());
+    h.complete_page(page(&["customer.updated", "invoice.sent"], 0, 25, false));
+    assert_eq!(h.rt.state.grid.row_count(), 2);
+    assert_eq!(
+        h.rt.state.grid.display_cell_value(0, 1),
+        Some("customer.updated")
+    );
+
+    h.restore_handle(previous_handle);
 }

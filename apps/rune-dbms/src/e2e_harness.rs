@@ -71,6 +71,55 @@ impl Harness {
         }
     }
 
+    /// Frame until `predicate` holds, so a worker's side effect (a persisted
+    /// preference, a queued completion) is observed instead of raced. A short
+    /// sleep gives the worker thread wall-clock time between frames.
+    pub(crate) fn settle_until(&mut self, what: &str, predicate: impl Fn(&Harness) -> bool) {
+        for _ in 0..600 {
+            self.frame(1.0 / 60.0);
+            if predicate(self) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    /// Inject the export worker's progress and, when given, its final outcome
+    /// into the running full-table export through the same dispatch fencing the
+    /// worker callbacks use. Returns the request token so late callbacks can be
+    /// proven fenced. Passing `None` stops at the progress frame so the caller
+    /// can assert the mounted progress text before it settles.
+    pub(crate) fn complete_full_table_export(
+        &mut self,
+        progress: &[complete_table_export::ExportProgress],
+        result: Option<Result<usize, complete_table_export::CompleteTableExportError>>,
+    ) -> complete_table_export_host::Token {
+        let token = self.rt.state.complete_table_export.token();
+        let tab_id = tabs_host::active_tab_id(&self.rt.state);
+        for update in progress {
+            complete_table_export_dispatch::apply_progress(
+                &mut self.rt.state,
+                &tab_id,
+                token,
+                *update,
+            );
+        }
+        self.invalidate();
+        self.settle(4);
+        if let Some(result) = result {
+            complete_table_export_dispatch::apply_finish(
+                &mut self.rt.state,
+                &tab_id,
+                token,
+                result,
+            );
+            self.invalidate();
+            self.settle(4);
+        }
+        token
+    }
+
     pub(crate) fn elements(&self) -> Vec<ElementInfo> {
         self.rt
             .elements()
