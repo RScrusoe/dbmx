@@ -274,6 +274,10 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
                     tab_id: context_id.clone(),
                     point: [point.x, point.y],
                 });
+            })
+            .on_middle_press({
+                let id = item.id.clone();
+                move |host: &mut H, _: &mut Tx| host.tabs_view_close(&id)
             });
         if drop_target_id.as_deref() == Some(item.id.as_str()) {
             tab = tab.border(1.5, accent.color);

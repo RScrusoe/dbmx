@@ -523,6 +523,8 @@ struct State {
     complete_table_export_ui: complete_table_export_dispatch::UiState,
     row_count: row_count_host::HostState,
     browse_refresh: browse_refresh_host::HostState,
+    /// Footer overflow menu open (compact window only).
+    browse_footer_overflow_open: bool,
     /// Generation of the in-flight auto-refresh page request, so only that
     /// request's failure can raise a supplementary toast. Stale completions
     /// clear it even when they are fenced out by a context change.
@@ -2763,8 +2765,10 @@ fn choose_table(s: &mut State, name: String, refresh: bool) {
     s.auto_refresh_pending = None;
     s.table_sidebar_highlight = None;
     // Picking a table ends the sidebar search: its query would otherwise keep
-    // hiding the table the user just opened.
+    // hiding the table the user just opened, and the search field must not keep
+    // owning the keyboard after the table is open.
     s.table_search.replace_text(String::new());
+    s.table_search.focused = false;
     overview::invalidate_overview(s);
     reset_row_detail_state(s);
     if let Some(model) = s.cell_editor.as_mut() {
@@ -5339,6 +5343,11 @@ fn footer_action(el: El, disabled: bool) -> El {
 
 fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> El {
     let k = app_kit(s, cx.system_dark());
+    // Below 1000 px the footer keeps its frequent controls in the row and
+    // folds page size, auto-refresh, refresh and Diagnostics into one menu.
+    let compact_footer = cx
+        .layout_with("start-shell", |rect| rect[2])
+        .is_some_and(|width| width < 1000.0);
     let mut content = col()
         .gap(0.0)
         .padding(10.0)
@@ -5970,9 +5979,11 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     ),
             );
         }
-        let scratchpad_toggle = Button::new("Scratchpad")
-            .variant(ButtonVariant::Ghost)
+        let scratchpad_toggle = IconButton::new(&rune_theme_opencode::icons::FILE_DOCUMENT)
+            .variant(IconButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Small)
+            .expanded(s.scratchpad_open)
+            .label("Scratchpad")
             .help("Toggle investigation scratchpad (⇧⌘Y)")
             .on_press(|state: &mut State| state.scratchpad_open = !state.scratchpad_open)
             .build(&k)
@@ -6240,6 +6251,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             } else {
                 None
             },
+            hide_diagnostics: compact_footer,
         };
         let status_bar_view = status_bar::view(&bar, s, &k);
         let background_export_indicator = if s.complete_table_export_ui.background {
@@ -6378,6 +6390,96 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .on_close(|state: &mut State| state.browse_actions_menu = false)
             .build(&k, overlays);
         let refresh_or_stop = if s.loading { page_stop } else { page_refresh };
+        let overflow_menu = if compact_footer {
+            let diagnostics_label = status_bar::Host::diagnostics_label(s).unwrap_or("Diagnostics");
+            let trigger = IconButton::new(&rune_theme_opencode::icons::OUTLINE_DOTS)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Small)
+                .expanded(s.browse_footer_overflow_open)
+                .label("More footer actions")
+                .help("Page size, auto-refresh, refresh, and diagnostics")
+                .on_press(|state: &mut State| {
+                    state.browse_footer_overflow_open = !state.browse_footer_overflow_open
+                })
+                .build(&k)
+                .key("browse-footer-overflow");
+            let mut menu = Menu::new("browse-footer-overflow-menu")
+                .trigger(trigger)
+                .open(s.browse_footer_overflow_open)
+                .min_width(240.0)
+                .placement(Placement::TopStart);
+            for size in page_sizes {
+                menu = menu.item(
+                    MenuItem::new(format!("Rows per page: {size}"))
+                        .checked(s.browse.page_size_value().to_string() == size)
+                        .on_select_tx(move |state: &mut State, tx: &mut Tx| {
+                            state.browse_footer_overflow_open = false;
+                            select_page_size(state, size, tx);
+                        }),
+                );
+            }
+            menu = menu.separator();
+            for (interval, label) in [
+                (None, "Auto-refresh off"),
+                (
+                    Some(auto_refresh::AutoRefreshInterval::FiveSeconds),
+                    "Auto-refresh: 5 seconds",
+                ),
+                (
+                    Some(auto_refresh::AutoRefreshInterval::TenSeconds),
+                    "Auto-refresh: 10 seconds",
+                ),
+                (
+                    Some(auto_refresh::AutoRefreshInterval::ThirtySeconds),
+                    "Auto-refresh: 30 seconds",
+                ),
+            ] {
+                menu = menu.item(
+                    MenuItem::new(label)
+                        .checked(s.browse_refresh.interval() == interval)
+                        .on_select(move |state: &mut State| {
+                            state.browse_footer_overflow_open = false;
+                            state.browse_refresh.set_interval(interval);
+                        }),
+                );
+            }
+            if s.browse_refresh.is_on() {
+                menu = menu.item(MenuItem::new("Stop auto-refresh").on_select(
+                    |state: &mut State| {
+                        state.browse_footer_overflow_open = false;
+                        state.browse_refresh.set_interval_off();
+                    },
+                ));
+            }
+            let overflow = menu
+                .separator()
+                .item(
+                    MenuItem::new(if s.loading {
+                        "Stop loading"
+                    } else {
+                        "Refresh page"
+                    })
+                    .on_select(|state: &mut State| {
+                        state.browse_footer_overflow_open = false;
+                        if state.loading {
+                            stop_page_load(state);
+                        } else if let Some(table) = state.table.clone() {
+                            choose_table(state, table, true);
+                        }
+                    }),
+                )
+                .item(
+                    MenuItem::new(diagnostics_label).on_select(|state: &mut State| {
+                        state.browse_footer_overflow_open = false;
+                        open_diagnostics(state);
+                    }),
+                )
+                .on_close(|state: &mut State| state.browse_footer_overflow_open = false)
+                .build(&k, overlays);
+            Some(overflow)
+        } else {
+            None
+        };
         // Status is pinned on the left so it is never squeezed; the action
         // cluster follows and the row scrolls horizontally when it overflows.
         // The background-export indicator joins the same row right after the
@@ -6401,13 +6503,22 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .child(rule())
             .child(export_menu)
             .child(rule())
-            .child(size_select)
-            .child(refresh_or_stop)
-            .child(auto_controls)
-            .child(rule())
-            .child(selection_segment)
+            // The pager and scratchpad are the controls a user reaches for most
+            // often, so they come before the low-frequency controls and stay
+            // inside the viewport at the minimum size.
             .child(paging_cluster)
             .child(scratchpad_toggle);
+        if compact_footer {
+            if let Some(menu) = overflow_menu {
+                footer = footer.child(menu);
+            }
+        } else {
+            footer = footer
+                .child(size_select)
+                .child(refresh_or_stop)
+                .child(auto_controls);
+        }
+        footer = footer.child(rule()).child(selection_segment);
         content = content.child(footer);
     } else if s.table.is_some() {
         content = content.child(browse_state_view::view(s, &k));
@@ -8874,14 +8985,19 @@ mod tests {
                 heading[1] + heading[3] <= filter[1] + 1.0,
                 "table heading sits above the filter editor: {heading:?} / {filter:?}"
             );
-            for key in [
+            let mut footer_controls = vec![
                 "browse-find-toggle",
                 "browse-grid-find",
                 "browse-find-previous",
                 "browse-find-next",
                 "browse-find-clear",
-                "browse-page-refresh",
-            ] {
+            ];
+            if width >= 1000 {
+                footer_controls.push("browse-page-refresh");
+            } else {
+                footer_controls.push("browse-footer-overflow");
+            }
+            for key in footer_controls {
                 let control = rect(key);
                 assert!(
                     control[1] >= footer[1] && control[1] + control[3] <= footer[1] + footer[3],
@@ -8890,15 +9006,20 @@ mod tests {
             }
             assert!(filter[1] >= heading[1] + heading[3]);
             assert!(grid[1] >= filter[1] + filter[3]);
-            for key in [
+            let mut shell_keys = vec![
                 "browse-grid-hscroll",
                 "browse-find-toggle",
                 "browse-grid-find",
                 "browse-actions-trigger",
-                "browse-page-refresh",
                 "table-context-count",
                 "table-search",
-            ] {
+            ];
+            shell_keys.push(if width >= 1000 {
+                "browse-page-refresh"
+            } else {
+                "browse-footer-overflow"
+            });
+            for key in shell_keys {
                 let e = elements
                     .iter()
                     .find(|e| e.key.as_deref() == Some(key))
@@ -8912,6 +9033,7 @@ mod tests {
                         | "browse-find-clear"
                         | "browse-page-refresh"
                         | "browse-actions-trigger"
+                        | "browse-footer-overflow"
                 );
                 assert!(
                     e.rect[0] >= 0.0
@@ -12349,7 +12471,7 @@ mod tests {
         browse_refresh_host::poll_at(&mut state, browse_refresh_host::monotonic_now());
         state.browse_refresh.set_interval_next();
         assert!(state.browse_refresh.is_on());
-        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         assert!(runtime
             .elements()
@@ -12498,7 +12620,7 @@ mod tests {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
         state.loading = true;
-        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         let stop = runtime
             .elements()
@@ -15123,6 +15245,59 @@ mod tests {
     }
 
     #[test]
+    fn middle_click_closes_the_pressed_tab_and_keeps_the_other() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        tabs_host::add(&mut runtime.state);
+        runtime.frame(0.1);
+        let ids: Vec<String> = runtime
+            .state
+            .tabs
+            .as_ref()
+            .unwrap()
+            .tabs()
+            .iter()
+            .map(|tab| tab.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        let target = runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.key.as_deref() == Some(format!("context-tab-{}", ids[1]).as_str())
+            })
+            .unwrap_or_else(|| {
+                let keys: Vec<String> = runtime
+                    .elements()
+                    .into_iter()
+                    .filter_map(|element| element.key)
+                    .filter(|key| key.starts_with("context-tab"))
+                    .collect();
+                panic!("second tab mounted; keys: {keys:?}")
+            })
+            .rect;
+        let (x, y) = (target[0] + target[2] / 2.0, target[1] + target[3] / 2.0);
+        runtime.button_down(x, y, rune::PointerButton::Middle);
+        runtime.button_up(x, y, rune::PointerButton::Middle);
+        runtime.frame(0.2);
+        let remaining: Vec<String> = runtime
+            .state
+            .tabs
+            .as_ref()
+            .unwrap()
+            .tabs()
+            .iter()
+            .map(|tab| tab.id.clone())
+            .collect();
+        assert_eq!(remaining, vec![ids[0].clone()]);
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some(format!("context-tab-{}", ids[0]).as_str())
+        }));
+    }
+
+    #[test]
     fn mounted_tabs_retain_independent_sql_results_selection_find_width_and_status() {
         let mut state = State::default();
         fixture_sql_scene(&mut state);
@@ -17582,7 +17757,7 @@ mod tests {
     }
 
     #[test]
-    fn browse_paging_cluster_is_compact_and_trails_the_action_row() {
+    fn browse_paging_cluster_is_compact_and_precedes_low_frequency_controls() {
         let mut runtime = Runtime::new(
             browse_controls_one_filter(),
             view,
@@ -17605,13 +17780,13 @@ mod tests {
         let page_size = element("page-size-trigger");
 
         assert!(
-            cluster.rect[0] > page_size.rect[0],
-            "paging leaves the action row"
+            cluster.rect[0] < page_size.rect[0],
+            "the pager leads the low-frequency page-size control"
         );
         assert!(first.rect[0] < previous.rect[0] && previous.rect[0] < next.rect[0]);
         assert!(
             scratchpad.rect[0] > next.rect[0],
-            "the scratchpad affordance belongs at the right edge: {:?}",
+            "the scratchpad affordance follows the pager: {:?}",
             scratchpad.rect
         );
         for item in [first, previous, next] {
@@ -17707,6 +17882,132 @@ mod tests {
     }
 
     #[test]
+    fn browse_footer_keeps_pager_and_scratchpad_inside_the_minimum_viewport() {
+        let mut runtime = Runtime::new(
+            browse_controls_one_filter(),
+            view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let rect = |key: &str| {
+            elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect
+        };
+        let footer = rect("browse-status-footer");
+        for key in ["browse-page-last", "toggle-scratchpad"] {
+            let control = rect(key);
+            assert!(
+                control[0] >= footer[0] - 0.5
+                    && control[0] + control[2] <= footer[0] + footer[2] + 0.5,
+                "{key} must be on screen without scrolling: {control:?} / {footer:?}"
+            );
+            assert!(
+                control[1] >= footer[1] - 0.5
+                    && control[1] + control[3] <= footer[1] + footer[3] + 0.5,
+                "{key} must share the footer row: {control:?} / {footer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_footer_overflow_reaches_page_size_auto_refresh_and_diagnostics() {
+        let mut runtime = Runtime::new(
+            browse_controls_one_filter(),
+            view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let keys: Vec<String> = runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.key)
+            .collect();
+        for folded in [
+            "page-size-trigger",
+            "browse-auto-refresh",
+            "status-bar-diagnostics",
+        ] {
+            assert!(
+                !keys.iter().any(|key| key == folded),
+                "{folded} belongs to the overflow menu at 900 px"
+            );
+        }
+        let footer = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("browse-status-footer"))
+            .unwrap()
+            .rect;
+        let trigger = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("browse-footer-overflow"))
+            .expect("overflow trigger")
+            .rect;
+        assert!(
+            trigger[0] >= footer[0] && trigger[0] + trigger[2] <= footer[0] + footer[2] + 0.5,
+            "overflow trigger must stay on screen: {trigger:?} / {footer:?}"
+        );
+        let point = (trigger[0] + trigger[2] / 2.0, trigger[1] + trigger[3] / 2.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        runtime.frame(1.0 / 60.0);
+        let elements = runtime.elements();
+        for label in [
+            "Rows per page: 50",
+            "Auto-refresh: 10 seconds",
+            "Diagnostics",
+        ] {
+            assert!(
+                elements
+                    .iter()
+                    .any(|element| element.text.as_deref() == Some(label)),
+                "overflow menu offers {label}"
+            );
+        }
+        let item = elements
+            .iter()
+            .find(|element| element.text.as_deref() == Some("Rows per page: 50"))
+            .unwrap()
+            .rect;
+        let point = (item[0] + item[2] / 2.0, item[1] + item[3] / 2.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.browse.page_size_value(), 50);
+        assert!(!runtime.state.browse_footer_overflow_open);
+
+        runtime.state.loading = true;
+        runtime.invalidate();
+        runtime.frame(1.0 / 60.0);
+        let trigger = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("browse-footer-overflow"))
+            .expect("overflow trigger while loading")
+            .rect;
+        let point = (trigger[0] + trigger[2] / 2.0, trigger[1] + trigger[3] / 2.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("Stop loading")),
+            "a running page load stays stoppable from the overflow"
+        );
+    }
+
+    #[test]
     fn mounted_filter_value_field_is_wide_and_sidebar_starts_at_360() {
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
             let mut runtime = Runtime::new(
@@ -17778,16 +18079,20 @@ mod tests {
                     .find(|element| element.key.as_deref() == Some("browse-status-footer"))
                     .expect("mounted footer")
                     .rect;
-                let keys = [
+                let mut keys = vec![
                     "browse-actions-trigger",
                     "toggle-scratchpad",
-                    "browse-auto-refresh",
-                    "page-size-trigger",
                     "browse-page-previous",
                     "browse-page-next",
                     "status-bar-count",
                     "status-bar-exact-count",
                 ];
+                if width >= 1000 {
+                    keys.push("browse-auto-refresh");
+                    keys.push("page-size-trigger");
+                } else {
+                    keys.push("browse-footer-overflow");
+                }
                 assert!(footer[0] >= 260.0, "footer overlaps sidebar: {footer:?}");
                 assert!(footer[3] <= 36.0, "footer must remain one row: {footer:?}");
                 for key in keys {

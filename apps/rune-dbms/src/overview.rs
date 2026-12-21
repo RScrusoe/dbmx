@@ -352,20 +352,37 @@ fn cached_foreign_keys(s: &State) -> Vec<(String, String, String)> {
 /// The one access-mode pill. `key` lets each surface stay addressable while the
 /// tone always comes from [`crate::theme::access_mode_tone`].
 pub(crate) fn access_mode_badge(mode: ProfileAccessMode, k: &rune_kit::Kit, key: &str) -> El {
+    access_mode_pill(mode, k, key, false)
+}
+
+/// The dot-only pill for the compact breadcrumb: the mode stays visible and
+/// named in its help text without spending the label's width.
+pub(crate) fn access_mode_badge_compact(
+    mode: ProfileAccessMode,
+    k: &rune_kit::Kit,
+    key: &str,
+) -> El {
+    access_mode_pill(mode, k, key, true)
+}
+
+fn access_mode_pill(mode: ProfileAccessMode, k: &rune_kit::Kit, key: &str, compact: bool) -> El {
     let label = match mode {
         ProfileAccessMode::ReadOnly => "Read-only",
         ProfileAccessMode::ReadWrite => "Read-write",
     };
     let tint = crate::theme::access_mode_tone(mode, k);
-    row()
+    let mut pill = row()
         .center_y()
-        .gap(5.0)
-        .padding(5.0)
+        .gap(if compact { 0.0 } else { 5.0 })
+        .padding(if compact { 4.0 } else { 5.0 })
         .radius(6.0)
         .fill(k.alpha(tint, 0.14))
-        .child(text("●").font(k.ty.small).color(tint))
-        .child(text(label).font(k.ty.small).color(tint))
-        .key(key)
+        .help(label)
+        .child(text("●").font(k.ty.small).color(tint));
+    if !compact {
+        pill = pill.child(text(label).font(k.ty.small).color(tint));
+    }
+    pill.key(key)
 }
 
 pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {

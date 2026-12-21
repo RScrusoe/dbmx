@@ -100,9 +100,9 @@
 |button|Close|true|false
 |group||true|false
 |group||true|false
-|group||false|false
-|group||false|false
 |group||true|false
+|group||false|false
+|group||false|false
 |group||true|false
 |group||true|false
 |text||true|false
@@ -331,6 +331,7 @@ icon|icon||true|false
 icon|icon||true|false
 icon|icon||true|false
 icon|icon||true|false
+icon|icon||true|false
 indicator|group||true|false
 inner|group||true|false
 inner|group||true|false
@@ -341,7 +342,6 @@ input|textbox|Filter row fields|true|false
 input|textbox|Filter tables|true|false
 key0|group||true|false
 kit-root|group||true|false
-label|text||true|false
 label|text||true|false
 label|text||true|false
 label|text||true|false

@@ -803,6 +803,32 @@ fn query_fixtures_are_consistent_and_completion_focus_uses_real_caret() {
             "popup {:?} must follow caret {caret:?}",
             popup.rect
         );
+        let completion_rows: Vec<_> = elements
+            .iter()
+            .filter(|element| {
+                element.key.as_deref().is_some_and(|key| {
+                    key.strip_prefix("query-completion-").is_some_and(|index| {
+                        !index.is_empty() && index.chars().all(|ch| ch.is_ascii_digit())
+                    })
+                })
+            })
+            .collect();
+        assert_eq!(
+            completion_rows.len(),
+            3,
+            "every suggestion mounts a row at {size:?}"
+        );
+        for row in completion_rows {
+            assert!(
+                row.rect[0] >= popup.rect[0] - 0.5
+                    && row.rect[0] + row.rect[2] <= popup.rect[0] + popup.rect[2] + 0.5
+                    && row.rect[1] >= popup.rect[1] - 0.5
+                    && row.rect[1] + row.rect[3] <= popup.rect[1] + popup.rect[3] + 0.5,
+                "completion row {:?} is clipped by popup {:?} at {size:?}",
+                row.rect,
+                popup.rect
+            );
+        }
     }
 }
 

@@ -2,10 +2,6 @@
 use crate::popup_guard::GuardedModal;
 use crate::*;
 
-/// The connection name keeps a readable line in the breadcrumb while leaving
-/// room for the access-mode badge and the database controls at 900 px.
-const BREADCRUMB_CONNECTION_WIDTH: f32 = 80.0;
-
 fn open_database_chooser(s: &mut State, tx: &mut rune::Tx) {
     crate::popup_guard::opened(tx);
     s.database_select_open = true;
@@ -29,16 +25,45 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
             connections::columns_for_pane_width(rect[2])
         })
         .unwrap_or(3);
-    let sidebar_max = cx
-        .layout_with("start-shell", |rect| sidebar_max_width(rect[2]))
-        .unwrap_or(520.0);
+    let window_width = cx.layout_with("start-shell", |rect| rect[2]);
+    let sidebar_max = window_width.map(sidebar_max_width).unwrap_or(520.0);
+    // The breadcrumb competes with the route tabs; below 1000 px the connection
+    // identity collapses into one menu so the table heading stays on screen.
+    let compact_context = window_width.is_some_and(|width| width < 1000.0);
     let chevron = || text("›").font(k.ty.small).color(k.c.text_muted);
     let mut context_controls = row()
         .key("start-context-controls")
         .h_full()
         .center_y()
-        .gap(crate::theme::size::gap_xs)
-        .child(icon(&rune_theme_opencode::icons::SERVER, 15.0).color(k.c.icon_muted));
+        .gap(crate::theme::size::gap_xs);
+    if compact_context {
+        let trigger = IconButton::new(&rune_theme_opencode::icons::SERVER)
+            .label("Connection menu")
+            .help("Connection, access mode, and edit")
+            .variant(IconButtonVariant::Ghost)
+            .build(k)
+            .key("connection-context-trigger");
+        context_controls = context_controls.child(
+            Menu::new("connection-context-menu")
+                .trigger(trigger)
+                .min_width(220.0)
+                .item(
+                    MenuItem::new(
+                        s.profiles
+                            .iter()
+                            .find(|p| Some(&p.id) == s.profile.as_ref())
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "No connection".into()),
+                    )
+                    .disabled(true),
+                )
+                .item(MenuItem::new("Edit connection…").on_select(open_edit_profile))
+                .build(k, &mut overlays),
+        );
+    } else {
+        context_controls = context_controls
+            .child(icon(&rune_theme_opencode::icons::SERVER, 15.0).color(k.c.icon_muted));
+    }
     if let Some(profile) = s
         .profiles
         .iter()
@@ -50,34 +75,36 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
             s.database.as_deref().unwrap_or("—"),
             s.table.as_deref().unwrap_or("—"),
         );
-        context_controls = context_controls
-            .child(
-                row()
-                    .center_y()
-                    .gap(crate::theme::size::gap_xs)
-                    .child(
-                        text(profile.name.clone())
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .truncate_fade()
-                            .max_w(BREADCRUMB_CONNECTION_WIDTH),
-                    )
-                    .child(
-                        IconButton::new(&rune_theme_opencode::icons::EDIT)
-                            .label("Edit connection")
-                            .variant(IconButtonVariant::Ghost)
-                            .on_press(open_edit_profile)
-                            .build(k)
-                            .key("connection-edit"),
-                    ),
-            )
-            .child(chevron());
+        if !compact_context {
+            context_controls = context_controls
+                .child(
+                    row()
+                        .center_y()
+                        .gap(crate::theme::size::gap_xs)
+                        .child(
+                            text(profile.name.clone())
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .truncate_fade()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            IconButton::new(&rune_theme_opencode::icons::EDIT)
+                                .label("Edit connection")
+                                .variant(IconButtonVariant::Ghost)
+                                .on_press(open_edit_profile)
+                                .build(k)
+                                .key("connection-edit"),
+                        ),
+                )
+                .child(chevron());
+        }
         if access_mode_is_on_route(s.route) {
-            context_controls = context_controls.child(overview::access_mode_badge(
-                profile.access_mode,
-                k,
-                "access-mode-badge",
-            ));
+            context_controls = context_controls.child(if compact_context {
+                overview::access_mode_badge_compact(profile.access_mode, k, "access-mode-badge")
+            } else {
+                overview::access_mode_badge(profile.access_mode, k, "access-mode-badge")
+            });
         }
         let database_label = s.database.clone().unwrap_or_else(|| {
             if s.loading {
@@ -96,16 +123,18 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .help("Change database")
                 .on_press_tx(open_database_chooser)
                 .label_with(move |font, ink| {
+                    let mut label = text(database_label.clone())
+                        .font(font)
+                        .color(ink)
+                        .truncate_fade()
+                        .min_w(0.0);
+                    if compact_context {
+                        label = label.max_w(96.0);
+                    }
                     row()
                         .center_y()
                         .gap(crate::theme::size::gap_xs)
-                        .child(
-                            text(database_label.clone())
-                                .font(font)
-                                .color(ink)
-                                .truncate_fade()
-                                .min_w(0.0),
-                        )
+                        .child(label)
                         .child(icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0).color(ink))
                 })
                 .build(k)
@@ -744,6 +773,7 @@ fn table_sidebar_row_with_label(s: &State, name: &str, display: &str, k: &rune_k
                 tabs_host::open_table_in_new_tab(s, activate_target.clone());
             } else {
                 choose_table(s, activate_target.clone(), false);
+                tx.focus("browse-grid", false);
             }
         })
         .on_double_click(move |s: &mut State, _tx| {
@@ -2426,6 +2456,51 @@ mod table_sidebar_tests {
     }
 
     #[test]
+    fn table_heading_stays_inside_the_breadcrumb_at_minimum_window() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut rt = Runtime::new(state, crate::view, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let rect = |key: &str| {
+            elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect
+        };
+        let heading = rect("browse-table-heading");
+        let viewport = rect("start-context-controls-scroll");
+        assert!(
+            heading[0] >= viewport[0] && heading[0] + heading[2] <= viewport[0] + viewport[2] + 0.5,
+            "table heading must stay inside the breadcrumb viewport: {heading:?} / {viewport:?}"
+        );
+        let badge = rect("access-mode-badge");
+        assert!(
+            badge[2] < 30.0,
+            "the compact breadcrumb keeps only the access dot: {badge:?}"
+        );
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut wide = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        wide.frame(0.0);
+        let elements = wide.elements();
+        let connection = elements
+            .iter()
+            .find(|element| {
+                element.text.as_deref() == Some("Fixture connection")
+                    && element.path.contains("start-context-controls")
+            })
+            .expect("connection name at full width");
+        assert!(
+            connection.rect[2] > 80.0,
+            "the old fixed 80 px cap is gone: {:?}",
+            connection.rect
+        );
+    }
+
+    #[test]
     fn faded_breadcrumb_stays_bounded_and_keeps_full_text_at_both_sizes() {
         let long_name = "tenant_with_an_extremely_long_name_that_must_truncate_safely";
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
@@ -2459,18 +2534,40 @@ mod table_sidebar_tests {
                 "faded table heading escaped max width: {:?}",
                 heading.rect
             );
-            let connection = elements
-                .iter()
-                .find(|e| {
-                    e.text.as_deref() == Some(long_name)
-                        && e.path.contains("start-context-controls")
-                })
-                .expect("faded breadcrumb keeps the full connection name");
-            assert!(
-                connection.rect[2] <= 150.0 + 0.1,
-                "faded connection name escaped max width: {:?}",
-                connection.rect
-            );
+            let connection = elements.iter().find(|e| {
+                e.text.as_deref() == Some(long_name)
+                    && e.key.is_none()
+                    && e.path.contains("start-context-controls")
+            });
+            if size.0 >= 1000.0 {
+                let connection =
+                    connection.expect("faded breadcrumb keeps the full connection name");
+                let viewport = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("start-context-controls-scroll"))
+                    .unwrap()
+                    .rect;
+                assert!(
+                    connection.rect[2] > 80.0,
+                    "the connection name uses the available space: {:?}",
+                    connection.rect
+                );
+                assert!(
+                    connection.rect[0] >= viewport[0]
+                        && connection.rect[0] + connection.rect[2]
+                            <= viewport[0] + viewport[2] + 0.1,
+                    "connection name stays inside the breadcrumb viewport: {:?} / {viewport:?}",
+                    connection.rect
+                );
+            } else {
+                assert!(
+                    connection.is_none_or(|e| e.visible[2] <= 0.0),
+                    "the compact breadcrumb moves the connection identity into its menu: {connection:?}"
+                );
+                assert!(elements
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("connection-context-trigger")));
+            }
         }
     }
 

@@ -537,6 +537,7 @@ fn handle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             };
             if names.iter().any(|item| item == &name) {
                 choose_table(state, name, false);
+                tx.focus("browse-grid", false);
                 true
             } else {
                 state.table_sidebar_highlight = None;

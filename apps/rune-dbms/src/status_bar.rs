@@ -55,6 +55,8 @@ pub struct StatusBarSnapshot {
     pub state: BarState,
     /// Transient success confirmation, e.g. "current-view SQL copied".
     pub notice: Option<String>,
+    /// The footer's overflow menu already offers Diagnostics.
+    pub hide_diagnostics: bool,
 }
 
 /// Grouped integer with separators, without the app's Rust version-sensitive
@@ -194,16 +196,18 @@ pub fn view<H: Host>(bar: &StatusBarSnapshot, host: &H, kit: &Kit) -> El {
                 .key("status-bar-exact-count"),
         );
     }
-    if let Some(label) = host.diagnostics_label() {
-        content = content.child(
-            Button::new(label)
-                .variant(ButtonVariant::Ghost)
-                .control_size(rune_kit::ControlSize::Mini)
-                .help("Open the session diagnostics window (⌘⇧D).")
-                .on_press(|host: &mut H| host.show_diagnostics())
-                .build(kit)
-                .key("status-bar-diagnostics"),
-        );
+    if !bar.hide_diagnostics {
+        if let Some(label) = host.diagnostics_label() {
+            content = content.child(
+                Button::new(label)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(rune_kit::ControlSize::Mini)
+                    .help("Open the session diagnostics window (⌘⇧D).")
+                    .on_press(|host: &mut H| host.show_diagnostics())
+                    .build(kit)
+                    .key("status-bar-diagnostics"),
+            );
+        }
     }
     content
 }

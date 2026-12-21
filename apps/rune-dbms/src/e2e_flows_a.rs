@@ -95,6 +95,40 @@ fn e2e_connect_profile_to_browse_via_clicks() {
 }
 
 #[test]
+fn e2e_choosing_table_from_search_focuses_the_grid() {
+    let mut h = Harness::fixture();
+    h.rt.on_key = Some(copy_shortcut);
+    h.chord(
+        Key::Command('l'),
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        },
+    );
+    assert!(h.rt.state.table_search.focused);
+    h.type_text("fixture_events");
+    h.key(Key::Down);
+    h.key(Key::Enter);
+    assert_eq!(h.rt.state.table.as_deref(), Some("fixture_events"));
+    assert!(
+        !h.rt.state.table_search.focused,
+        "choosing a table releases the sidebar search"
+    );
+    assert!(
+        h.find("browse-grid").focused,
+        "the grid owns the keyboard after choosing"
+    );
+    let before = h.rt.state.grid.selected_row_indices();
+    h.key(Key::Down);
+    assert_ne!(
+        before,
+        h.rt.state.grid.selected_row_indices(),
+        "Down moves the grid selection"
+    );
+}
+
+#[test]
 fn e2e_choose_database_and_table_by_pointer() {
     let mut state = State::default();
     fixture_grid_scene(&mut state);

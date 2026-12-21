@@ -919,14 +919,23 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
     let status = status_view(host, cx, kit);
     let result_sql = result_sql_view(host, kit);
 
+    // A completion row is 22 pt plus the 2 pt gap; 4 pt padding on each side.
+    let completion_height = (model.completion.items.len().min(7) as f32 * 24.0 + 8.0).min(180.0);
+    // Clamp the popup to the console/window, not to the editor's own scroll
+    // viewport: the editor pane is deliberately short, while the popup may
+    // overlay the results area below it.
+    let completion_viewport = cx
+        .window_layout("start-main-pane")
+        .or_else(|| cx.window_layout("query-console"))
+        .or_else(|| cx.window_layout("sql-editor-scroll"));
     let completion_position = match (
         cx.caret("sql-editor"),
         cx.window_layout("query-editor-frame"),
-        cx.window_layout("sql-editor-scroll"),
+        completion_viewport,
     ) {
-        (Some(caret), Some(frame), Some(viewport)) if model.completion.visible => {
-            Some(completion_placement(caret, frame, viewport, 320.0, 180.0))
-        }
+        (Some(caret), Some(frame), Some(viewport)) if model.completion.visible => Some(
+            completion_placement(caret, frame, viewport, 320.0, completion_height),
+        ),
         (None, Some(frame), Some(viewport)) if model.completion.visible => Some(
             // An unfocused editor has no drawn caret to read. Preserve a visible
             // completion state at the viewport's leading edge without estimating text metrics.
@@ -935,7 +944,7 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
                 frame,
                 viewport,
                 320.0,
-                180.0,
+                completion_height,
             ),
         ),
         _ => None,
@@ -1613,7 +1622,9 @@ struct CompletionPlacement {
 }
 
 /// Convert Rune's shaped caret (window coordinates) into the editor frame's
-/// local coordinates, then keep the popup inside the visible editor viewport.
+/// local coordinates, then keep the popup inside the visible viewport. The
+/// frame is only the coordinate origin: the popup may extend past it over the
+/// results below, so the viewport (console or window), not the frame, bounds it.
 fn completion_placement(
     caret: [f32; 4],
     frame: [f32; 4],
@@ -1621,10 +1632,10 @@ fn completion_placement(
     desired_width: f32,
     desired_height: f32,
 ) -> CompletionPlacement {
-    let left = viewport[0].max(frame[0]);
-    let top = viewport[1].max(frame[1]);
-    let right = (viewport[0] + viewport[2]).min(frame[0] + frame[2]);
-    let bottom = (viewport[1] + viewport[3]).min(frame[1] + frame[3]);
+    let left = viewport[0];
+    let top = viewport[1];
+    let right = viewport[0] + viewport[2];
+    let bottom = viewport[1] + viewport[3];
     let width = desired_width.max(0.0).min((right - left).max(0.0));
     let height_limit = desired_height.max(0.0).min((bottom - top).max(0.0));
     let below = (bottom - (caret[1] + caret[3]).max(top)).max(0.0);

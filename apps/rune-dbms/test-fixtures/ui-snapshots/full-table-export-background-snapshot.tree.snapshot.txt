@@ -72,19 +72,19 @@
 |group||true|false
 |group||true|false
 |group||true|false
-|group||true|false
 |group||false|false
 |group||false|false
+|group||false|false
 |group||true|false
 |group||false|false
 |group||true|false
 |group||true|false
-|text||false|false
-|text||false|false
-|text||false|false
-|text||false|false
 |text||true|false
-|group||true|false
+|text||true|false
+|text||true|false
+|text||true|false
+|text||true|false
+|group||false|false
 |text||true|false
 |group||true|false
 |group||true|false
@@ -190,25 +190,25 @@ app-mounted-overlays|group||true|false
 autofit-flush|none||false|false
 browse-actions-menu-trigger|group||true|false
 browse-actions-trigger|button|Copy / export|true|false
-browse-auto-refresh|button|Auto: Off|true|false
-browse-auto-refresh-menu-trigger|group||true|false
+browse-auto-refresh|button|Auto: Off|false|false
+browse-auto-refresh-menu-trigger|group||false|false
 browse-filter-editor|group||true|false
 browse-find-toggle|button|Find in page|true|false
 browse-grid|grid|Database table rows|true|false
 browse-grid-hscroll|none||true|false
 browse-grid-inspector|group||true|false
 browse-main-column|group||true|false
-browse-page-cluster|group||false|false
-browse-page-first|button|First page|false|false
-browse-page-last|button|Last page|false|false
-browse-page-next|button|Next page|false|false
-browse-page-previous|button|Previous page|false|false
-browse-page-refresh|button|Refresh page|true|false
+browse-page-cluster|group||true|false
+browse-page-first|button|First page|true|false
+browse-page-last|button|Last page|true|false
+browse-page-next|button|Next page|true|false
+browse-page-previous|button|Previous page|true|false
+browse-page-refresh|button|Refresh page|false|false
 browse-status-footer|group||true|false
 browse-table-heading|heading||true|false
 chevron|icon||true|false
 chevron|icon||true|false
-chevron|icon||true|false
+chevron|icon||false|false
 complete-export-background-cancel|button|Cancel|true|false
 complete-export-background-indicator|group||true|false
 complete-export-show-progress|button|Show progress|true|false
@@ -309,6 +309,7 @@ header|row||true|false
 icon|icon||true|false
 icon|icon||true|false
 icon|icon||true|false
+icon|icon||false|false
 icon|icon||true|false
 icon|icon||true|false
 icon|icon||true|false
@@ -325,12 +326,11 @@ kit-root|group||true|false
 label|text||true|false
 label|text||true|false
 label|text||true|false
-label|text||true|false
-label|text||true|false
-label|text||true|false
-label|text||true|false
-label|text||true|false
 label|text||false|false
+label|text||true|false
+label|text||true|false
+label|text||true|false
+label|text||true|false
 label|text||true|false
 label|text||true|false
 label|text||true|false
@@ -382,7 +382,7 @@ title|text||true|false
 title|text||true|false
 title|text||true|false
 title|text||true|false
-toggle-scratchpad|button|Scratchpad|false|false
+toggle-scratchpad|button|Scratchpad|true|false
 value|text||true|false
 value|text||true|false
 value|group||true|false
