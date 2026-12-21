@@ -1090,6 +1090,12 @@ fn table_sidebar_list(s: &State, k: &rune_kit::Kit) -> El {
         stick_bottom: false,
     })
     .scroll_fade(rune::ScrollFade::strength(16.0))
+    // The list is a virtualised control that owns its keyboard: it is one Tab
+    // stop, and its rows stay out of the Tab order because selecting one by
+    // arrow must never open it (the focus group would press each row it
+    // reaches). Search, list and Settings are the sidebar's three stops.
+    .focusable(true)
+    .on_key(table_sidebar_navigation::on_key)
 }
 
 fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
@@ -1217,12 +1223,21 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
         ));
     }
     sidebar.child(table_sidebar_list(s, k)).child(
-        SidebarRow::new("Settings")
-            .icon(&rune_theme_opencode::icons::SETTINGS_GEAR)
-            .select_only()
-            .on_select(|s: &mut State, tx| show_settings(s, tx))
-            .build(k)
-            .key("route-settings"),
+        // A one-item focus group, like the lists around it: Tab reaches the
+        // row without the system's Full Keyboard Access, and Return presses it.
+        col()
+            .key("table-sidebar-actions")
+            .role("list")
+            .label("Table sidebar actions")
+            .w_full()
+            .focus_group()
+            .child(
+                SidebarRow::new("Settings")
+                    .icon(&rune_theme_opencode::icons::SETTINGS_GEAR)
+                    .on_select(|s: &mut State, tx| show_settings(s, tx))
+                    .build(k)
+                    .key("route-settings"),
+            ),
     )
 }
 
@@ -2220,6 +2235,86 @@ mod table_sidebar_tests {
             runtime.state.table_search.text, "",
             "choosing a table clears the sidebar search"
         );
+    }
+
+    fn focused_key(runtime: &Runtime<State>) -> Option<String> {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .and_then(|element| element.key)
+    }
+
+    #[test]
+    fn mounted_sidebar_list_is_one_tab_stop_with_home_end_paging_menu_and_settings() {
+        let clipboard = rune::clipboard::memory();
+        let mut runtime = mounted(sidebar_state());
+        runtime.use_clipboard(&clipboard);
+        click(&mut runtime, "table-search");
+
+        key(&mut runtime, Key::Tab);
+        assert_eq!(
+            focused_key(&runtime).as_deref(),
+            Some("table-sidebar-list"),
+            "Tab reaches the virtualised table list as one stop"
+        );
+
+        runtime.state.table_sidebar_highlight = None;
+        key(&mut runtime, Key::Down);
+        assert_eq!(
+            runtime.state.table_sidebar_highlight.as_deref(),
+            Some("customers")
+        );
+        key(&mut runtime, Key::End);
+        assert_eq!(
+            runtime.state.table_sidebar_highlight.as_deref(),
+            Some(RAW_TABLE_NAME),
+            "End goes to the last visible table"
+        );
+        key(&mut runtime, Key::PageUp);
+        assert_eq!(
+            runtime.state.table_sidebar_highlight.as_deref(),
+            Some("customers"),
+            "Page Up moves a screen toward the top"
+        );
+        key(&mut runtime, Key::PageDown);
+        assert_eq!(
+            runtime.state.table_sidebar_highlight.as_deref(),
+            Some(RAW_TABLE_NAME)
+        );
+        key(&mut runtime, Key::Home);
+        assert_eq!(
+            runtime.state.table_sidebar_highlight.as_deref(),
+            Some("customers"),
+            "Home goes to the first visible table"
+        );
+
+        runtime.key(KeyEvent {
+            key: Key::ContextMenu,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        let menu = runtime
+            .popup_menu()
+            .expect("the Menu key opens the row menu");
+        assert!(
+            menu.find("toggle-pin-table").is_some(),
+            "the highlighted row's actions are in the menu"
+        );
+        runtime
+            .resolve_popup(Some("copy-table-name"))
+            .expect("menu answer");
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("customers"),
+            "the menu acts on the highlighted row"
+        );
+
+        key(&mut runtime, Key::Tab);
+        assert_eq!(focused_key(&runtime).as_deref(), Some("route-settings"));
+        key(&mut runtime, Key::Enter);
+        assert_eq!(runtime.state.route, crate::Route::Settings);
     }
 
     #[test]

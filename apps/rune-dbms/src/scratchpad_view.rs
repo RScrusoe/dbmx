@@ -88,10 +88,14 @@ pub fn view<H: ScratchpadHost>(host: &H, _: &mut Cx<H>, kit: &Kit, _: &mut Vec<E
     } else {
         let mut list = col()
             .key("scratchpad-list")
+            .role("list")
+            .label("Captured cells")
             .w_full()
             .max_h(360.0)
             .gap(4.0)
             .padding(6.0)
+            // One roving Tab stop for every entry; arrows move within it.
+            .focus_group()
             .scroll(ScrollSpec {
                 stick_bottom: false,
             });
@@ -231,7 +235,9 @@ fn entry_row<H: ScratchpadHost>(entry: &ScratchpadEntry, selected: bool, kit: &K
         .help("Copy raw value")
         .on_press_tx(move |_: &mut H, tx: &mut Tx| tx.copy(copy_value.clone()))
         .build(kit)
-        .key(format!("scratchpad-copy-{}", id_key(id)));
+        .key(format!("scratchpad-copy-{}", id_key(id)))
+        // Pointer-only: Cmd-C on the entry row copies the same value.
+        .focusable(false);
     let remove = IconButton::new(&rune_theme_opencode::icons::TRASH)
         .variant(IconButtonVariant::GhostMuted)
         .label("Remove entry")
@@ -243,7 +249,9 @@ fn entry_row<H: ScratchpadHost>(entry: &ScratchpadEntry, selected: bool, kit: &K
             }
         })
         .build(kit)
-        .key(format!("scratchpad-remove-{}", id_key(id)));
+        .key(format!("scratchpad-remove-{}", id_key(id)))
+        // Pointer-only: Delete on the entry row removes the same entry.
+        .focusable(false);
     let selected_fill = if selected {
         crate::theme::selection(kit)
     } else {
@@ -297,6 +305,7 @@ fn entry_row<H: ScratchpadHost>(entry: &ScratchpadEntry, selected: bool, kit: &K
         .role("button")
         .label(format!("{}.{}", entry.table_name, entry.column_name))
         .focusable(true)
+        .focus_selected(selected)
         .on_press(move |host: &mut H| {
             host.scratchpad_panel_state_mut().selected_entry_id = Some(id);
             if let Some(entry) = host
@@ -328,11 +337,20 @@ fn entry_key<H: ScratchpadHost>(host: &mut H, event: &KeyEvent, tx: &mut Tx) -> 
         Key::Down => {
             let next = index.map_or(0, |index| (index + 1).min(entries.len() - 1));
             host.scratchpad_panel_state_mut().selected_entry_id = Some(entries[next].id);
+            // The list is one roving group: keep its focus on the selection.
+            tx.focus(
+                format!("scratchpad-entry-{}", id_key(entries[next].id)),
+                false,
+            );
             true
         }
         Key::Up => {
             let previous = index.map_or(entries.len() - 1, |index| index.saturating_sub(1));
             host.scratchpad_panel_state_mut().selected_entry_id = Some(entries[previous].id);
+            tx.focus(
+                format!("scratchpad-entry-{}", id_key(entries[previous].id)),
+                false,
+            );
             true
         }
         Key::Enter => {
@@ -640,6 +658,63 @@ mod tests {
         });
         runtime.frame(1.0 / 60.0);
         assert_eq!(runtime.state.ui.selected_entry_id, Some(second.id));
+    }
+
+    #[test]
+    fn mounted_entries_are_one_roving_tab_stop() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let mut host = Host::default();
+        for value in ["one", "two", "three"] {
+            host.pad.add(entry(Some(value)));
+        }
+        host.ui.selected_entry_id = Some(host.pad.entries()[1].id);
+        let mut runtime = Runtime::new(host, mounted, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.set_full_keyboard_access(false);
+        runtime.frame(0.0);
+
+        let mut stops: Vec<String> = Vec::new();
+        for _ in 0..6 {
+            runtime.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+            let Some(focused) = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.focused)
+                .and_then(|element| element.key)
+            else {
+                continue;
+            };
+            if !focused.starts_with("scratchpad-entry-") {
+                continue;
+            }
+            if stops.contains(&focused) {
+                break;
+            }
+            stops.push(focused);
+        }
+        assert_eq!(
+            stops.len(),
+            1,
+            "every entry and its actions are one Tab stop: {stops:?}"
+        );
+
+        runtime.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        let focused = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .and_then(|element| element.key)
+            .expect("Down moves the roving focus");
+        assert!(focused.starts_with("scratchpad-entry-"));
+        assert_ne!(focused, stops[0], "Down lands on the next entry");
     }
 
     #[test]

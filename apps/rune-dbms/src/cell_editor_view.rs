@@ -602,6 +602,11 @@ fn cell_editor_input_key<H: CellEditorHost>(
     event: &rune::KeyEvent,
     tx: &mut rune::Tx,
 ) -> bool {
+    // A focused text field takes its own keys, so the primary chord is handled
+    // here as well as on the dialog body (for non-field controls).
+    if cell_editor_primary_chord(host, event, tx) {
+        return true;
+    }
     if event.is_command('f') {
         focus_find(host.cell_editor_mut());
         return true;
@@ -1172,6 +1177,72 @@ fn insert_newline(model: &mut CellEditorModel) {
     model.draft_changed();
 }
 
+fn request_cell_preview<H: CellEditorHost>(host: &mut H) {
+    let request = {
+        let model = host.cell_editor_mut();
+        match model.begin_preview() {
+            Ok(request) => {
+                model.error = None;
+                model.message = "Preparing SQL preview…".into();
+                Some(request)
+            }
+            Err(error) => {
+                set_error(model, error);
+                None
+            }
+        }
+    };
+    if let Some(request) = request {
+        host.dispatch_cell_preview(request);
+    }
+}
+
+fn request_cell_save<H: CellEditorHost>(host: &mut H) {
+    let request = {
+        let model = host.cell_editor_mut();
+        match model.begin_confirm() {
+            Ok(request) => {
+                model.message = "Saving cell…".into();
+                model.error = None;
+                Some(request)
+            }
+            Err(error) => {
+                set_error(model, error);
+                None
+            }
+        }
+    };
+    if let Some(request) = request {
+        host.dispatch_cell_update(request);
+    }
+}
+
+/// Cmd-Return presses the editor's primary action: Save while a write
+/// confirmation is shown, otherwise Preview update.
+fn cell_editor_primary_chord<H: CellEditorHost>(
+    host: &mut H,
+    event: &rune::KeyEvent,
+    _: &mut rune::Tx,
+) -> bool {
+    let chord = event.mods.cmd
+        && !event.mods.shift
+        && !event.mods.alt
+        && !event.mods.ctrl
+        && matches!(&event.key, rune::Key::Enter);
+    if !chord {
+        return false;
+    }
+    if host.cell_editor().confirmation.is_some() {
+        request_cell_save(host);
+        true
+    } else if host.cell_editor().editable() && host.cell_editor().conflict.is_none() {
+        request_cell_preview(host);
+        true
+    } else {
+        false
+    }
+}
+
 pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
     let value_viewport_height = cx
         .layout_size("cell-editor-value-scroll")
@@ -1205,49 +1276,23 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
     let preview = Button::new("Preview update")
         .variant(ButtonVariant::Submit)
         .disabled(!can_preview)
-        .on_press(|host: &mut H| {
-            let request = {
-                let model = host.cell_editor_mut();
-                match model.begin_preview() {
-                    Ok(request) => {
-                        model.error = None;
-                        model.message = "Preparing SQL preview…".into();
-                        Some(request)
-                    }
-                    Err(error) => {
-                        set_error(model, error);
-                        None
-                    }
-                }
-            };
-            if let Some(request) = request {
-                host.dispatch_cell_preview(request);
-            }
-        })
+        .on_press(request_cell_preview::<H>)
         .build(kit);
+    let preview = if can_preview && !has_confirmation {
+        preview.default_button()
+    } else {
+        preview
+    };
     let confirm = Button::new("Save")
         .variant(ButtonVariant::Submit)
         .disabled(!has_confirmation)
-        .on_press(|host: &mut H| {
-            let request = {
-                let model = host.cell_editor_mut();
-                match model.begin_confirm() {
-                    Ok(request) => {
-                        model.message = "Saving cell…".into();
-                        model.error = None;
-                        Some(request)
-                    }
-                    Err(error) => {
-                        set_error(model, error);
-                        None
-                    }
-                }
-            };
-            if let Some(request) = request {
-                host.dispatch_cell_update(request);
-            }
-        })
+        .on_press(request_cell_save::<H>)
         .build(kit);
+    let confirm = if has_confirmation {
+        confirm.default_button()
+    } else {
+        confirm
+    };
     let null_toggle = Button::new(if model.is_null {
         "Use text value"
     } else {
@@ -1393,6 +1438,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
 
     let mut body = col()
         .key("cell-editor")
+        .on_key(cell_editor_primary_chord::<H>)
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -3543,6 +3589,93 @@ mod tests {
                 .iter()
                 .any(|e| e.key.as_deref() == Some("cell-editor-text")));
         }
+    }
+
+    #[test]
+    fn mounted_cmd_enter_previews_then_saves_the_cell() {
+        use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+        struct ChordHost {
+            model: CellEditorModel,
+            previews: usize,
+            saves: usize,
+        }
+        impl CellEditorHost for ChordHost {
+            fn cell_editor(&self) -> &CellEditorModel {
+                &self.model
+            }
+            fn cell_editor_mut(&mut self) -> &mut CellEditorModel {
+                &mut self.model
+            }
+            fn dispatch_cell_read(&mut self, _: CellReadRequest) {}
+            fn dispatch_cell_preview(&mut self, request: CellPreviewRequest) {
+                self.previews += 1;
+                let result = CellEditorController::run_preview(&SuccessApi, request);
+                preview_completed(self, result);
+            }
+            fn dispatch_cell_update(&mut self, request: CellUpdateRequest) {
+                self.saves += 1;
+                let result = CellEditorController::run_confirmed_update(&SuccessApi, request);
+                update_completed(self, result);
+            }
+            fn close_cell_editor(&mut self) {}
+        }
+        fn chord_view(host: &ChordHost, cx: &mut Cx<ChordHost>) -> El {
+            view(host, cx, &Kit::neutral(true))
+        }
+
+        let model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text("draft".into()),
+            false,
+            false,
+        );
+        let mut runtime = Runtime::new(
+            ChordHost {
+                model,
+                previews: 0,
+                saves: 0,
+            },
+            chord_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("cell-editor-text"))
+            .expect("mounted cell value editor")
+            .rect;
+        let point = (rect[0] + 5.0, rect[1] + 5.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        for character in " changed".chars() {
+            runtime.key(KeyEvent {
+                key: Key::Text(character.to_string()),
+                mods: Mods::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+        }
+        let command_enter = |runtime: &mut Runtime<ChordHost>| {
+            runtime.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            });
+            runtime.frame(1.0 / 60.0);
+        };
+        command_enter(&mut runtime);
+        assert_eq!(runtime.state.previews, 1, "Cmd-Return previews the draft");
+        assert!(runtime.state.model.confirmation.is_some());
+        command_enter(&mut runtime);
+        assert_eq!(
+            runtime.state.saves, 1,
+            "Cmd-Return saves the confirmed update"
+        );
     }
 
     fn click_test_view(host: &ClickHost, cx: &mut Cx<ClickHost>) -> El {

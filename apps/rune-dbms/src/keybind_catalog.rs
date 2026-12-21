@@ -510,6 +510,14 @@ pub static CATALOG: &[Keybind] = &[
         probe: "is_command('f')",
     },
     Keybind {
+        action: "Find next / previous match",
+        chords: &[Chord::cmd("g"), Chord::cmd_shift("g")],
+        route: Route::Global,
+        detail: "Step matches in the browse or SQL results find bar; the SQL editor keeps TextEdit's own Cmd-G.",
+        source: "main.rs",
+        probe: "fn step_find",
+    },
+    Keybind {
         action: "Focus table search",
         chords: &[Chord::cmd("l")],
         route: Route::TableBrowse,
@@ -577,6 +585,41 @@ pub static CATALOG: &[Keybind] = &[
         detail: "Step through recently visited tables.",
         source: "navigation_host.rs",
         probe: "key == \"-\" || key == \"+\"",
+    },
+    Keybind {
+        action: "Row inspector: walk fields",
+        chords: &[
+            Chord::plain("up"),
+            Chord::plain("down"),
+            Chord::plain("home"),
+            Chord::plain("end"),
+            Chord::plain("pageup"),
+            Chord::plain("pagedown"),
+        ],
+        route: Route::TableBrowse,
+        detail: "Walk the fields of the open row detail as one roving group; Page Up/Down move a screen.",
+        source: "main.rs",
+        probe: "fn inspector_field_key",
+    },
+    Keybind {
+        action: "Row inspector: act on field",
+        chords: &[
+            Chord::plain("enter"),
+            Chord::plain("space"),
+            Chord::cmd("c"),
+        ],
+        route: Route::TableBrowse,
+        detail: "Enter copies the field (loading a truncated value), Space expands or collapses JSON, Cmd-C copies.",
+        source: "main.rs",
+        probe: "rune::Key::Text(typed) if typed == \" \"",
+    },
+    Keybind {
+        action: "Focus row inspector filter",
+        chords: &[Chord::cmd_shift("i")],
+        route: Route::TableBrowse,
+        detail: "Jump from the browse surface to the row detail's column filter.",
+        source: "main.rs",
+        probe: "tx.focus(\"row-inspector-filter\", false);",
     },
     Keybind {
         action: "Copy selected rows",
@@ -677,9 +720,16 @@ pub static CATALOG: &[Keybind] = &[
     },
     Keybind {
         action: "Move table selection",
-        chords: &[Chord::plain("up"), Chord::plain("down")],
+        chords: &[
+            Chord::plain("up"),
+            Chord::plain("down"),
+            Chord::plain("home"),
+            Chord::plain("end"),
+            Chord::plain("pageup"),
+            Chord::plain("pagedown"),
+        ],
         route: Route::TableBrowse,
-        detail: "Walk the table sidebar list.",
+        detail: "Walk the table sidebar list; Home and End jump to its ends and Page Up/Down move a screen.",
         source: "table_sidebar_navigation.rs",
         probe: "Key::Up | Key::Down",
     },
@@ -690,6 +740,20 @@ pub static CATALOG: &[Keybind] = &[
         detail: "Activate the selected sidebar table.",
         source: "table_sidebar_navigation.rs",
         probe: "Key::Enter",
+    },
+    Keybind {
+        action: "Table sidebar: row menu",
+        chords: &[
+            Chord::plain("menu"),
+            Chord {
+                shift: true,
+                ..Chord::plain("f10")
+            },
+        ],
+        route: Route::TableBrowse,
+        detail: "Open the highlighted table's menu (pin, export, rename, copy SQL) from the focused list.",
+        source: "table_sidebar_navigation.rs",
+        probe: "fn handle_list_key",
     },
     Keybind {
         action: "Toggle row inspector",
@@ -1321,6 +1385,8 @@ mod tests {
                 },
             ),
             ("query_view.rs", "focus_goto_line(host);", Chord::ctrl("g")),
+            ("main.rs", "fn step_find", Chord::cmd("g")),
+            ("main.rs", "fn step_find", Chord::cmd_shift("g")),
             (
                 "query_view.rs",
                 "run(host, StatementSelection::All);",

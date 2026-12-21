@@ -334,7 +334,10 @@ pub fn view<H: 'static>(
         .w_full()
         .gap(4.0)
         .role("listbox")
-        .label("Diagnostics event timeline");
+        .label("Diagnostics event timeline")
+        // One roving group: the timeline is one Tab stop, Up/Down walk events.
+        .focus_group()
+        .focus_follows();
     for event in rows.into_iter().rev().take(500) {
         let id = event.id;
         let duration_text = model.cached_duration(event);
@@ -349,7 +352,12 @@ pub fn view<H: 'static>(
             .role("option")
             .label(format!("Event {id}: {} {}", event.operation, event.outcome))
             .focusable(true)
+            .focus_selected(model.selected == Some(id))
             .focus_ring(2.0, -2.0, k.c.border_focus);
+        if let Some(select) = actions.select {
+            // Selection follows focus, so Up/Down both move and open the event.
+            item = item.on_press(move |host: &mut H| select(host, id));
+        }
         item = item.child(
             row()
                 .w_full()
@@ -397,9 +405,13 @@ pub fn view<H: 'static>(
         } else {
             let b = Button::new("Select event").variant(ButtonVariant::Ghost);
             if let Some(f) = actions.select {
-                b.on_press(move |s: &mut H| f(s, id)).build(k).self_start()
+                // Pointer-only: the event row itself is the keyboard stop.
+                b.on_press(move |s: &mut H| f(s, id))
+                    .build(k)
+                    .self_start()
+                    .focusable(false)
             } else {
-                b.disabled(true).build(k).self_start()
+                b.disabled(true).build(k).self_start().focusable(false)
             }
         };
         event_list = event_list.child(item.child(selector));
@@ -2247,6 +2259,78 @@ mod tests {
             .find(|e| e.key.as_deref() == Some("diagnostics-error-retry"))
             .expect("retry action");
         assert!(retry.focusable, "retry must be actionable");
+    }
+
+    #[test]
+    fn event_timeline_is_one_roving_tab_stop_and_arrows_select() {
+        use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+        fn render_with_select(model: &Model, cx: &mut rune::Cx<Model>) -> El {
+            let k = crate::settings_view::appearance::base_kit_for_cx(cx);
+            let editor = TextEdit::new("");
+            let actions = Actions::<Model> {
+                select: Some(|model: &mut Model, id| model.selected = Some(id)),
+                ..Default::default()
+            };
+            view::<Model>(
+                model,
+                &editor,
+                &k,
+                actions,
+                text(""),
+                &PlanLabState::default(),
+            )
+        }
+
+        let mut model = Model::default();
+        for index in 0..60 {
+            let mut event = test_event("run query", "SELECT 1");
+            event.id = index + 1;
+            model.events.push(event);
+        }
+        let mut rt = Runtime::new(model, render_with_select, (900.0, 620.0), Env::new(true, 1.0));
+        rt.set_full_keyboard_access(false);
+        rt.frame(0.0);
+
+        let mut stops: Vec<String> = Vec::new();
+        for _ in 0..8 {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            let Some(focused) = rt
+                .elements()
+                .into_iter()
+                .find(|element| element.focused)
+                .and_then(|element| element.key)
+            else {
+                continue;
+            };
+            if !focused.starts_with("diag-event-") || focused.contains("-triage") {
+                continue;
+            }
+            if stops.contains(&focused) {
+                break;
+            }
+            stops.push(focused);
+        }
+        assert_eq!(
+            stops.len(),
+            1,
+            "60 event rows and their actions are one Tab stop: {stops:?}"
+        );
+
+        let before = rt.state.selected;
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.selected.is_some() && rt.state.selected != before,
+            "Down moves the roving focus and selects the event it reaches"
+        );
     }
 
     #[test]

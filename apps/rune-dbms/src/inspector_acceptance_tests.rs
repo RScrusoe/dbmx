@@ -512,45 +512,48 @@ fn keyboard_focus_reveals_field_actions_and_keeps_their_labels() {
     fixture_inspector_scene(&mut state);
     let mut rt = rune::Runtime::new(state, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
     rt.frame(0.0);
-    let key = rt
+    let resting = rt
         .elements()
         .into_iter()
         .find_map(|e| e.key.filter(|k| k.starts_with("row-inspector-copy-")))
         .expect("copy action mounted");
     assert!(
-        element(&rt, &key).opacity >= 0.3,
-        "a resting action stays faintly visible so its focus ring is never hidden"
+        element(&rt, &resting).opacity >= 0.3,
+        "a resting action stays faintly visible so it is never hidden"
     );
-    let mut reached = false;
+    // The field row is the Tab stop; its pointer-only actions reveal with it.
+    let mut field_path = None;
     for _ in 0..400 {
         rt.key(rune::KeyEvent {
             key: rune::Key::Tab,
             mods: rune::Mods::default(),
         });
         rt.frame(1.0 / 60.0);
-        if rt
-            .elements()
-            .iter()
-            .any(|e| e.focused && e.key.as_deref() == Some(key.as_str()))
-        {
-            reached = true;
+        if let Some(field) = rt.elements().into_iter().find(|e| {
+            e.focused
+                && e.key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("row-inspector-field-"))
+        }) {
+            field_path = Some(field.path);
             break;
         }
     }
-    assert!(reached, "Tab must reach {key}");
-    let copy = element(&rt, &key);
-    assert!(
-        copy.focused,
-        "focus must land on {key}, got {:?}",
-        rt.elements()
-            .into_iter()
-            .filter(|e| e.focused)
-            .map(|e| e.key)
-            .collect::<Vec<_>>()
-    );
+    let field_path = field_path.expect("Tab must reach a field row");
+    let action = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            !e.exiting
+                && e.path.starts_with(&field_path)
+                && e.key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("row-inspector-copy-"))
+        })
+        .expect("the focused field's copy action is mounted");
     assert_eq!(
-        copy.opacity, 1.0,
-        "a focused action must not stay hover-only transparent"
+        action.opacity, 1.0,
+        "keyboard focus on the field reveals its actions"
     );
     let tree = rt.accessibility_json().to_string();
     assert!(

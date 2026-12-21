@@ -961,7 +961,9 @@ pub(super) fn close_confirmation_view(state: &State, kit: &Kit) -> El {
                         .variant(ButtonVariant::Neutral)
                         .on_press(cancel_close)
                         .build(kit)
-                        .key("tab-close-cancel"),
+                        .key("tab-close-cancel")
+                        // Destructive sheet: Return keeps the tab.
+                        .default_button(),
                 )
                 .child(
                     Button::new("Close Tab")
@@ -1756,6 +1758,44 @@ mod tests {
             .tabs()
             .iter()
             .all(|tab| tab.id != "rune-tab-1"));
+    }
+
+    #[test]
+    fn mounted_close_sheet_return_keeps_the_tab() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: Some("second-table".into()),
+        });
+        state.route = Route::Sql;
+        state.query_model.editor = rune::TextEdit::new("SELECT unrun_draft");
+        state.query_model.note_editor_changed();
+        close(&mut state, "rune-tab-1", &mut Tx::default());
+        assert!(state.pending_tab_close.is_some());
+        let before = state.tabs.as_ref().unwrap().tabs().len();
+        let mut runtime = rune::Runtime::new(
+            state,
+            |state: &State, _cx| {
+                if state.pending_tab_close.is_some() {
+                    close_confirmation_view(state, &rune_kit::Kit::neutral(true))
+                } else {
+                    rune::el()
+                }
+            },
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime.state.pending_tab_close.is_none(),
+            "Return takes Cancel on a destructive sheet"
+        );
+        assert_eq!(runtime.state.tabs.as_ref().unwrap().tabs().len(), before);
     }
 
     #[test]

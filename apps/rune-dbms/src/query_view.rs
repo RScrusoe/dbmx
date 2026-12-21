@@ -34,7 +34,8 @@ use crate::ai_context::{build_prompt, PromptContext};
 use crate::grid::{inspector::InspectorValueStyle, GridState, HeaderSortScope};
 use crate::query_history::{HistoryEntry, HistoryStatus, QueryHistory, SnippetDraft};
 use rune::{
-    col, el, row, text, Cx, El, Icon, Key, LiveRegion, ScrollSpec, TextEdit, TextStyle, Tx,
+    col, el, row, text, Cx, El, Icon, Key, KeyEvent, LiveRegion, ScrollSpec, TextEdit, TextStyle,
+    Tx,
 };
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement, Select,
@@ -244,6 +245,9 @@ pub struct QueryConsoleModel {
     pub snippet_draft: Option<SnippetDraft>,
     pub snippet_name: TextEdit,
     pub snippet_error: Option<String>,
+    /// The query-history row the roving group acts on. Clamped by the view when
+    /// the list shrinks.
+    pub history_highlight: usize,
     explain_cache: RefCell<ExplainCache>,
 }
 
@@ -281,6 +285,7 @@ impl Default for QueryConsoleModel {
             snippet_draft: None,
             snippet_name: TextEdit::default(),
             snippet_error: None,
+            history_highlight: 0,
             explain_cache: RefCell::new(ExplainCache::default()),
         }
     }
@@ -1369,6 +1374,71 @@ pub(crate) fn rerun_history_sql<H: QueryConsoleHost>(host: &mut H, sql: String) 
     run(host, StatementSelection::All);
 }
 
+/// Keys of one query-history row. Up, Down, Home and End record the roving
+/// index and let Rune's focus group move; the row's actions are its own keys
+/// (Enter insert, Cmd-Enter rerun, Cmd-C copy, Cmd-S save as snippet).
+fn history_row_key<H: QueryConsoleHost>(
+    host: &mut H,
+    index: usize,
+    count: usize,
+    sql: &str,
+    copy_text: &str,
+    event: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    if count == 0 {
+        return false;
+    }
+    if event.mods.cmd {
+        if event.mods.shift && event.is_command('s') && !event.mods.alt && !event.mods.ctrl {
+            begin_save_snippet(host, sql);
+            return true;
+        }
+        if !event.mods.shift && !event.mods.alt && !event.mods.ctrl {
+            if matches!(&event.key, Key::Enter) {
+                rerun_history_sql(host, sql.to_owned());
+                return true;
+            }
+            if event.is_command('c') {
+                tx.copy(copy_text.to_owned());
+                return true;
+            }
+        }
+        return false;
+    }
+    if event.mods.ctrl || event.mods.alt || event.mods.logo {
+        return false;
+    }
+    let last = count - 1;
+    match &event.key {
+        Key::Up | Key::Down | Key::Home | Key::End => {
+            let next = match &event.key {
+                Key::Home => 0,
+                Key::End => last,
+                Key::Up => index.saturating_sub(1),
+                _ => (index + 1).min(last),
+            };
+            host.query_model_mut().history_highlight = next;
+            false
+        }
+        Key::PageUp | Key::PageDown => {
+            let next = if matches!(&event.key, Key::PageUp) {
+                index.saturating_sub(10)
+            } else {
+                (index + 10).min(last)
+            };
+            host.query_model_mut().history_highlight = next;
+            tx.focus(format!("query-history-row-{next}"), false);
+            true
+        }
+        Key::Enter => {
+            insert_history_sql(host, sql.to_owned());
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Load a saved snippet into the console and run it through the exact same
 /// single-statement gate and controller/policy path as a manual Run. The SQL
 /// bytes are validated before anything reaches `dispatch_query`; a multi-line
@@ -1574,11 +1644,16 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
 
     let mut list = col()
         .key("query-history-list")
+        .role("list")
+        .label("Query history")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(4.0)
         .padding(2.0)
+        // One roving group: the list is one Tab stop and each row's actions
+        // are its own keys, not four more stops per entry.
+        .focus_group()
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -1606,6 +1681,11 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
         host.query_model().controller.state(),
         QueryConsoleState::Running { .. }
     );
+    let entry_count = entries.len();
+    let highlighted = host
+        .query_model()
+        .history_highlight
+        .min(entry_count.saturating_sub(1));
     for (index, entry) in entries.iter().enumerate() {
         let preview = entry.preview(72);
         let status_color = match entry.status {
@@ -1624,6 +1704,8 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
         let rerun_sql = entry.sql.clone();
         let copy_entry = (*entry).clone();
         let save_sql = entry.sql.clone();
+        let row_sql = entry.sql.clone();
+        let row_copy_text = entry.copy_text().to_owned();
         let mut details = col()
             .grow(1.0)
             .min_w(0.0)
@@ -1664,6 +1746,19 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                 .radius(6.0)
                 .fill(c.layer_01)
                 .border(1.0, c.border_muted)
+                .focusable(true)
+                .focus_selected(index == highlighted)
+                .on_key(move |host: &mut H, event: &KeyEvent, tx: &mut Tx| {
+                    history_row_key(
+                        host,
+                        index,
+                        entry_count,
+                        &row_sql,
+                        &row_copy_text,
+                        event,
+                        tx,
+                    )
+                })
                 .child(details)
                 .child(
                     Button::new("Insert")
@@ -1674,7 +1769,9 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                             insert_history_sql(host, insert_sql.to_string())
                         })
                         .build(kit)
-                        .key(format!("query-history-insert-{index}")),
+                        .key(format!("query-history-insert-{index}"))
+                        // Pointer-only: Enter on the row inserts.
+                        .focusable(false),
                 )
                 .child(
                     Button::new("Run again")
@@ -1685,7 +1782,8 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                             rerun_history_sql(host, rerun_sql.to_string())
                         })
                         .build(kit)
-                        .key(format!("query-history-rerun-{index}")),
+                        .key(format!("query-history-rerun-{index}"))
+                        .focusable(false),
                 )
                 .child(
                     Button::new("Copy")
@@ -1695,7 +1793,8 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                             tx.copy(copy_entry.copy_text().to_owned())
                         })
                         .build(kit)
-                        .key(format!("query-history-copy-{index}")),
+                        .key(format!("query-history-copy-{index}"))
+                        .focusable(false),
                 )
                 .child(
                     Button::new("Save as snippet…")
@@ -1703,7 +1802,8 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                         .help("Save this exact SQL as a named snippet")
                         .on_press(move |host: &mut H| begin_save_snippet(host, &save_sql))
                         .build(kit)
-                        .key(format!("query-history-save-{index}")),
+                        .key(format!("query-history-save-{index}"))
+                        .focusable(false),
                 ),
         );
     }
@@ -4543,6 +4643,84 @@ mod tests {
             preview[0] + preview[2] <= insert[0],
             "preview overlaps Insert: {preview:?} vs {insert:?}"
         );
+    }
+
+    #[test]
+    fn history_list_is_one_roving_tab_stop_and_rows_carry_the_actions() {
+        use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+        let mut host = history_host();
+        for index in 0..20 {
+            host.history.record(HistoryEntry {
+                sql: format!("SELECT {index};").into(),
+                started_at: Duration::from_millis(index),
+                elapsed_ms: 1,
+                row_count: 1,
+                status: HistoryStatus::Success,
+                database: "db_a".into(),
+                profile_id: "p1".into(),
+            });
+        }
+        host.set_query_history_open(true);
+        let mut runtime = Runtime::new(
+            host,
+            |host, _cx| history_view(host, &Kit::neutral(true)),
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.set_full_keyboard_access(false);
+        runtime.frame(0.0);
+
+        let mut stops: Vec<String> = Vec::new();
+        for _ in 0..12 {
+            if let Some(focused) = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.focused)
+                .and_then(|element| element.key)
+                .filter(|key| key.starts_with("query-history-row-"))
+            {
+                if stops.contains(&focused) {
+                    break;
+                }
+                stops.push(focused);
+            }
+            runtime.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            stops.len(),
+            1,
+            "20 rows with 4 actions each are one Tab stop: {stops:?}"
+        );
+
+        runtime.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.model.history_highlight, 1);
+        let focused = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .and_then(|element| element.key)
+            .expect("Down keeps a row focused");
+        assert_eq!(focused, "query-history-row-1");
+
+        runtime.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            runtime.state.model.editor.text, "SELECT 18;",
+            "Enter inserts the focused row's SQL"
+        );
+        assert!(!runtime.state.history_open);
     }
 
     #[test]

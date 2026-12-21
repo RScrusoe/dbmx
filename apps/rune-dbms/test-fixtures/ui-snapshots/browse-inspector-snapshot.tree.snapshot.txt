@@ -95,6 +95,8 @@
 |group||false|false
 |group||true|false
 |text||true|false
+|text||true|false
+|text||true|false
 |group||false|false
 |group||false|false
 |button|Copy JSON|true|false
@@ -334,7 +336,6 @@ icon|icon||true|false
 icon|icon||true|false
 icon|icon||true|false
 icon|icon||true|false
-indicator|group||true|false
 inner|group||true|false
 inner|group||true|false
 inner|group||true|false
@@ -344,8 +345,6 @@ input|textbox|Filter row fields|true|false
 input|textbox|Filter tables|true|false
 key0|group||true|false
 kit-root|group||true|false
-label|text||true|false
-label|text||true|false
 label|text||true|false
 label|text||true|false
 label|text||true|false
@@ -385,13 +384,13 @@ row-inspector-copy-0-2|button|Copy value|true|false
 row-inspector-copy-0-3|button|Copy value|true|false
 row-inspector-copy-0-4|button|Copy value|true|false
 row-inspector-divider|group||true|false
-row-inspector-field-0|group||true|false
-row-inspector-field-1|group||true|false
-row-inspector-field-2|group||true|false
-row-inspector-field-3|group||true|false
-row-inspector-field-4|group||true|false
+row-inspector-field-0|listitem||true|false
+row-inspector-field-1|listitem||true|false
+row-inspector-field-2|listitem||true|false
+row-inspector-field-3|listitem||true|false
+row-inspector-field-4|listitem||true|false
 row-inspector-fields|group||true|false
-row-inspector-fields-scroll-|group||true|false
+row-inspector-fields-scroll-|list|Row fields|true|false
 row-inspector-fields-scroll--scroll-area|group||true|false
 row-inspector-filter|textbox||true|false
 row-inspector-footer|group||true|false
@@ -440,6 +439,7 @@ table-context-status-row|group||true|false
 table-reconnect|button|Reconnect|true|false
 table-search|textbox||true|false
 table-section-all|group||true|false
+table-sidebar-actions|list|Table sidebar actions|true|false
 table-sidebar-list|group||true|false
 thumb|group||false|false
 thumb-slot|group||false|false

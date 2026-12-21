@@ -159,6 +159,7 @@ table-context-status-row|group||true|false
 table-reconnect|button|Reconnect|true|false
 table-search|textbox||true|false
 table-section-all|group||true|false
+table-sidebar-actions|list|Table sidebar actions|true|false
 table-sidebar-list|group||true|false
 title|text||true|false
 value|text||true|false

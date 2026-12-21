@@ -9,7 +9,7 @@ use super::query_view::{caret_utf16, QueryConsoleHost};
 use super::{explain_target, PrepareExplain, QueryConsoleController, StatementSelection};
 use crate::explain_learning::{evidence_for, node_insight, summarize, InsightTone};
 use my_dbms_ffi::{ExplainPlan, ExplainPlanNode};
-use rune::{col, el, row, text, El, ScrollSpec, TextStyle};
+use rune::{col, el, row, text, El, ScrollSpec, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, Kit};
 
 const INDENT_PX: f32 = 16.0;
@@ -265,6 +265,8 @@ fn render_plan<H: QueryConsoleHost>(
 
     let mut body = col()
         .key("explain-plan-tree")
+        .role("tree")
+        .label("Query plan")
         .w_full()
         .h(0.0)
         .grow(1.0)
@@ -272,6 +274,9 @@ fn render_plan<H: QueryConsoleHost>(
         .max_h(140.0)
         .gap(1.0)
         .padding(10.0)
+        // One roving group: the plan is one Tab stop and Up/Down walk its
+        // nodes, instead of a Tab stop per expander button.
+        .focus_group()
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
@@ -304,6 +309,7 @@ fn append_node<H: QueryConsoleHost>(
     kit: &Kit,
 ) -> El {
     let t = &kit.c;
+    let node_id = node.id;
     let has_children = !node.children.is_empty();
     let expanded = controller.explain_expanded(node.id);
     let chevron = if !has_children {
@@ -323,18 +329,25 @@ fn append_node<H: QueryConsoleHost>(
     line = if has_children {
         let id = node.id;
         line.child(
-            Button::new(chevron)
-                .variant(ButtonVariant::Ghost)
+            // Pointer affordance only: the node row itself is the keyboard
+            // stop and Enter or Space toggles it.
+            row()
+                .key(format!("explain-toggle-{}", node.id))
+                .cursor(rune::Cursor::Pointer)
                 .help(if expanded {
                     "Collapse this step"
                 } else {
                     "Expand this step"
                 })
+                .focusable(false)
                 .on_press(move |host: &mut H| {
                     host.query_model_mut().controller.toggle_explain_node(id)
                 })
-                .build(kit)
-                .key(format!("explain-toggle-{}", node.id)),
+                .child(
+                    text(chevron)
+                        .font(TextStyle::new(11.0, 450.0))
+                        .color(t.text_muted),
+                ),
         )
     } else {
         line.child(
@@ -395,6 +408,25 @@ fn append_node<H: QueryConsoleHost>(
             );
         }
     }
+    line = line
+        .key(format!("explain-node-{node_id}"))
+        .role("treeitem")
+        .focusable(true)
+        .focus_fill(kit.alpha(t.bg_accent, 0.12))
+        .on_key(move |host: &mut H, event: &rune::KeyEvent, _: &mut Tx| {
+            if !has_children {
+                return false;
+            }
+            let activate = matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(key) if key == " ");
+            if !activate {
+                return false;
+            }
+            host.query_model_mut()
+                .controller
+                .toggle_explain_node(node_id);
+            true
+        });
     out = out.child(line);
 
     if let Some(insight) = node_insight(node, analyze) {
@@ -624,6 +656,85 @@ mod tests {
         assert!(
             !rt.state.model.controller.explain_expanded(1),
             "the plan toggle callback still mutates the controller"
+        );
+    }
+
+    #[test]
+    fn plan_tree_is_one_tab_stop_and_enter_toggles_the_focused_node() {
+        use rune::{Cx, Env, Key, KeyEvent, Mods, Runtime};
+        fn render(host: &PlanHost, cx: &mut Cx<PlanHost>) -> El {
+            let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+            plan_view::<PlanHost>(host, &kit)
+        }
+        let mut host = PlanHost::default();
+        let plan = ExplainPlan {
+            root: Some(node(1, vec![node(2, vec![node(3, vec![])])])),
+            node_count: 3,
+            truncated: false,
+            analyze: false,
+        };
+        let context = crate::query::QueryContext {
+            profile_id: "p".into(),
+            database: "d".into(),
+            access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+        };
+        let generation =
+            match host
+                .model
+                .controller
+                .prepare_explain(&context, "SELECT 1".into(), false)
+            {
+                crate::query::PrepareExplain::Dispatch(request) => request.generation,
+                other => panic!("unexpected: {other:?}"),
+            };
+        assert!(host
+            .model
+            .controller
+            .accept_explain_result(generation, Ok(plan)));
+
+        let mut rt = Runtime::new(host, render, (900.0, 700.0), Env::new(true, 1.0));
+        rt.set_full_keyboard_access(false);
+        rt.frame(0.0);
+        let mut stops: Vec<String> = Vec::new();
+        for _ in 0..8 {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            let Some(focused) = rt
+                .elements()
+                .into_iter()
+                .find(|element| element.focused)
+                .and_then(|element| element.key)
+            else {
+                continue;
+            };
+            if !focused.starts_with("explain-node-") {
+                continue;
+            }
+            if stops.contains(&focused) {
+                break;
+            }
+            stops.push(focused);
+        }
+        assert_eq!(stops.len(), 1, "the plan tree is one Tab stop: {stops:?}");
+
+        let id: u64 = stops[0]
+            .strip_prefix("explain-node-")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let before = rt.state.model.controller.explain_expanded(id);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_ne!(
+            rt.state.model.controller.explain_expanded(id),
+            before,
+            "Enter toggles the focused plan node"
         );
     }
 

@@ -482,7 +482,9 @@ pub fn view(state: &State, kit: &rune_kit::Kit) -> El {
                     .variant(ButtonVariant::Neutral)
                     .on_press(cancel)
                     .build(kit)
-                    .key("row-delete-cancel"),
+                    .key("row-delete-cancel")
+                    // Destructive sheet: Return backs out, never deletes.
+                    .default_button(),
             )
             .child(
                 Button::new(if confirmation.row_count == 1 {
@@ -812,6 +814,32 @@ mod tests {
         assert!(state.row_delete_confirmation.is_none());
         assert!(state.row_delete_preview.is_none());
         assert!(state.row_delete_pending_delete.is_none());
+    }
+
+    #[test]
+    fn mounted_delete_sheet_return_defaults_to_cancel() {
+        let mut state = fixture();
+        state.row_delete_confirmation = Some(confirmation(&mut state, 41));
+        fn sheet_view(state: &State, _cx: &mut Cx<State>) -> El {
+            if state.row_delete_confirmation.is_some() {
+                view(state, &rune_kit::Kit::neutral(true))
+            } else {
+                rune::el()
+            }
+        }
+        let mut runtime =
+            rune::Runtime::new(state, sheet_view, (900.0, 620.0), rune::Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime.state.row_delete_confirmation.is_none(),
+            "Return takes Cancel on a destructive sheet"
+        );
+        assert!(runtime.state.row_delete_pending_delete.is_none());
     }
 
     #[test]

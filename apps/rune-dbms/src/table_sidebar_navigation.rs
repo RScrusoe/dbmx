@@ -494,11 +494,73 @@ pub(super) fn visible_names(state: &State) -> Vec<String> {
     names
 }
 
+/// Rows a Page Up/Down moves the sidebar highlight, matching one screen of the
+/// default catalog viewport.
+const PAGE_ROWS: usize = 10;
+
 pub(super) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if !matches!(tx.focused(), Some("table-sidebar-list")) {
         return false;
     }
-    handle_key(state, event, tx)
+    handle_key(state, event, tx) || handle_list_key(state, event, tx)
+}
+
+/// Keys only the focused list owns. The search field keeps Home/End for its
+/// caret and the Menu key for its own text menu, so these never run there.
+fn handle_list_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.route != crate::Route::Browse || state.profile_editor.is_some() {
+        return false;
+    }
+    if crate::keybind_catalog::is_context_menu_key(event) {
+        let names = visible_names(state);
+        let target_name = state
+            .table_sidebar_highlight
+            .as_ref()
+            .filter(|name| names.contains(name))
+            .cloned()
+            .or_else(|| state.table.clone().filter(|name| names.contains(name)));
+        let Some(target_name) = target_name else {
+            return false;
+        };
+        let Some(target) = crate::table_sidebar_host::target(state, &target_name) else {
+            return false;
+        };
+        // Anchored to the row itself, so the menu opens under the table it acts
+        // on even though no row element is focused.
+        tx.popup_menu(
+            crate::table_sidebar_host::menu(),
+            target_name,
+            move |state: &mut State, picked, tx| {
+                crate::table_sidebar_host::dispatch(state, target.clone(), picked, tx);
+            },
+        );
+        return true;
+    }
+    if event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.shift {
+        return false;
+    }
+    let names = visible_names(state);
+    if names.is_empty() {
+        return false;
+    }
+    let current = state
+        .table_sidebar_highlight
+        .as_ref()
+        .and_then(|name| names.iter().position(|item| item == name));
+    let index = match event.key {
+        Key::Home => 0,
+        Key::End => names.len() - 1,
+        Key::PageUp => current
+            .map(|index| index.saturating_sub(PAGE_ROWS))
+            .unwrap_or(names.len() - 1),
+        Key::PageDown => current
+            .map(|index| (index + PAGE_ROWS).min(names.len() - 1))
+            .unwrap_or(0),
+        _ => return false,
+    };
+    state.table_sidebar_highlight = Some(names[index].clone());
+    tx.scroll_into_view_in("table-sidebar-list", names[index].as_str());
+    true
 }
 
 pub(super) fn on_search_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {

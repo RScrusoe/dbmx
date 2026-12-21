@@ -872,6 +872,13 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
         .build(kit)
         // Contrast's sheen has no kit colour hook; transparent stops leave the fill flat.
         .gradient(Color::TRANSPARENT, Color::TRANSPARENT);
+    // Return saves only while Save can actually run: a disabled default would
+    // swallow Return with a validation error instead.
+    let save_button = if enabled && save_blocked.is_none() {
+        save_button.default_button()
+    } else {
+        save_button
+    };
     // A disabled Save says why: the tooltip names the first missing field.
     let save_button = Tooltip::new("profile-save-tooltip")
         .trigger(save_button.on_hover_change(|s: &mut S, inside, _| {
@@ -2064,6 +2071,26 @@ mod tests {
             runtime.state.editor.validation_error.as_deref(),
             Some("Enter a profile name.")
         );
+    }
+
+    #[test]
+    fn mounted_connection_dialog_return_from_a_radio_presses_save_default() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let form = ProfileForm {
+            name: "Local".into(),
+            host: "db.example.test".into(),
+            ..ProfileForm::default()
+        };
+        let mut runtime = mounted(ProfileEditorState::new(form));
+        click_role_label(&mut runtime, "radio", "Read only");
+        runtime.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.effects.len(), 1);
+        assert_eq!(runtime.state.effects[0].0, ProfileEditorAction::Save);
     }
 
     #[test]

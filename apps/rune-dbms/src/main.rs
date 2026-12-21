@@ -120,8 +120,7 @@ use rune::{
 };
 use rune_kit::{
     Badge, Button, ButtonVariant, Checkbox, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
-    Placement, SegmentedControl, Select, SelectAppearance, Sidebar, SidebarRow, SortDir,
-    TableState, TextInput,
+    Placement, Select, SelectAppearance, Sidebar, SidebarRow, SortDir, TableState, TextInput,
 };
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -165,6 +164,27 @@ struct DisplayedBrowseRequest {
 struct InspectorPresentation {
     row_identity: Option<String>,
     raw_columns: std::collections::HashSet<String>,
+    /// The field the roving group acts on, as a cell index, and the row that
+    /// index belongs to. A new row starts at its first field.
+    field: usize,
+    field_row: Option<String>,
+}
+
+impl InspectorPresentation {
+    /// The roving field for `row_identity`, resetting to the first field when
+    /// the inspector moved to another row.
+    fn field_for(&self, row_identity: &str) -> usize {
+        if self.field_row.as_deref() == Some(row_identity) {
+            self.field
+        } else {
+            0
+        }
+    }
+
+    fn set_field(&mut self, row_identity: &str, field: usize) {
+        self.field_row = Some(row_identity.to_owned());
+        self.field = field;
+    }
 }
 
 /// Last-known health of the active connection. Kept separate from the generic
@@ -4095,6 +4115,41 @@ fn apply_query_find(s: &mut State, query: String) {
     s.query_grid.set_find_query(query);
 }
 
+/// Cmd-G / Shift-Cmd-G step the open find bar of the browse or SQL results
+/// grid. The SQL editor keeps TextEdit's own Cmd-G, so the chord never fires
+/// while it owns focus.
+fn step_find(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if !event.mods.cmd || event.mods.alt || event.mods.ctrl || !event.is_command('g') {
+        return false;
+    }
+    let (visible, find_focused) = match state.route {
+        Route::Browse => (state.grid_find_visible, state.grid_find_text.focused),
+        Route::Sql if !state.query_model.editor.focused => {
+            (state.query_find_visible, state.query_find_text.focused)
+        }
+        _ => return false,
+    };
+    if !visible {
+        return false;
+    }
+    // Another field in the bar keeps its own Cmd-G.
+    if text_input_owns_focus(state, tx) && !find_focused {
+        return false;
+    }
+    let grid = if state.route == Route::Browse {
+        &mut state.grid
+    } else {
+        &mut state.query_grid
+    };
+    if event.mods.shift {
+        grid.find_previous();
+    } else {
+        grid.find_next();
+    }
+    grid.reveal_current_find(tx);
+    true
+}
+
 fn route_escape_with_focus(state: &mut State, tx: &mut Tx) -> bool {
     let focused = tx.focused().map(str::to_owned);
     let focused_key = focused.as_deref();
@@ -4229,7 +4284,12 @@ fn filter_picker_open(s: &State) -> bool {
 /// root element calls this from its own `on_key`. The global `on_key` calls it
 /// too for keys that arrive with no focused element. Every text field, search
 /// box, modal and the palette keep their own arrows.
-fn route_inspector_arrows(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+fn route_inspector_arrows(
+    s: &mut State,
+    event: &rune::KeyEvent,
+    focused: Option<&str>,
+    tx: &mut Tx,
+) -> bool {
     use escape_routing::arrow_key_owner;
 
     if s.route != Route::Browse {
@@ -4243,10 +4303,18 @@ fn route_inspector_arrows(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) ->
         rune::Key::Down => 1,
         _ => return false,
     };
+    // Only the panel and the grid claim the walk. Elsewhere (the sidebar, the
+    // tab strip, the filter bar) Up/Down belong to that surface, not to a
+    // panel that merely happens to be open.
+    let in_panel = focused.is_some_and(|key| key.starts_with("row-inspector"));
+    let in_grid = focused == Some("browse-grid");
+    if !in_panel && !in_grid {
+        return false;
+    }
     if any_overlay_open(s) || text_input_owns_focus(s, tx) {
         return false;
     }
-    let owner = arrow_key_owner(&escape_state(s, tx.focused()));
+    let owner = arrow_key_owner(&escape_state(s, focused));
     if owner.is_palette_owner() || !owner.is_panel_owner() {
         return false;
     }
@@ -4279,7 +4347,25 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     let modal_open = any_overlay_open(s);
-    if route_inspector_arrows(s, event, tx) {
+    let focused = tx.focused().map(str::to_owned);
+    if route_inspector_arrows(s, event, focused.as_deref(), tx) {
+        return true;
+    }
+    if step_find(s, event, tx) {
+        return true;
+    }
+    // Shift-Cmd-I jumps from anywhere on the browse surface to the panel's
+    // filter, the quickest way to narrow a wide row.
+    if !modal_open
+        && s.route == Route::Browse
+        && s.inspector.is_some()
+        && event.mods.cmd
+        && event.mods.shift
+        && !event.mods.alt
+        && !event.mods.ctrl
+        && event.is_command('i')
+    {
+        tx.focus("row-inspector-filter", false);
         return true;
     }
     let can_open_sheet = !text_input_owns_focus(s, tx) && !modal_open;
@@ -5467,7 +5553,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .on_key(|state: &mut State, event: &rune::KeyEvent, tx: &mut Tx| {
-            route_inspector_arrows(state, event, tx)
+            let focused = tx.focused().map(str::to_owned);
+            route_inspector_arrows(state, event, focused.as_deref(), tx)
         })
         .on_window_focus(|state: &mut State, focused, _| {
             browse_refresh_host::set_window_visible(state, focused);
@@ -7785,6 +7872,169 @@ fn inspector_shows_raw(state: &State, column_name: &str) -> bool {
         && presentation.raw_columns.contains(column_name)
 }
 
+/// Fields a Page Up/Down moves the roving inspector cursor.
+const INSPECTOR_PAGE_FIELDS: usize = 10;
+
+/// Cell indices the row filter shows, in display order.
+fn inspector_visible_columns(state: &State) -> Vec<usize> {
+    let Some(inspector) = state.inspector.as_ref() else {
+        return Vec::new();
+    };
+    let needle = state.inspector_filter.text.trim().to_lowercase();
+    inspector
+        .cells
+        .iter()
+        .enumerate()
+        .filter(|(_, cell)| grid::inspector::matches_filter(cell, &needle))
+        .map(|(column, _)| column)
+        .collect()
+}
+
+/// Keys of one roving inspector field. Up, Down, Home and End record the move
+/// and let Rune's focus group make it; the rest are the field's own actions.
+fn inspector_field_key(
+    state: &mut State,
+    column: usize,
+    event: &rune::KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    let Some(row_index) = state
+        .inspector
+        .as_ref()
+        .map(|inspector| inspector.row_index)
+    else {
+        return false;
+    };
+    let row_identity = state
+        .inspector
+        .as_ref()
+        .map(|inspector| inspector.row_identity.clone())
+        .unwrap_or_default();
+    let visible = inspector_visible_columns(state);
+    let Some(position) = visible.iter().position(|index| *index == column) else {
+        return false;
+    };
+    let mods = event.mods;
+    if mods.cmd && !mods.shift && !mods.alt && !mods.ctrl && event.is_command('c') {
+        // A real text selection in the value keeps the system copy.
+        if tx.text_selection().is_some() {
+            return false;
+        }
+        copy_inspector_field(state, row_index, column, tx);
+        return true;
+    }
+    if mods.cmd || mods.ctrl || mods.alt || mods.logo {
+        return false;
+    }
+    match &event.key {
+        rune::Key::Up | rune::Key::Down => {
+            let next = if matches!(event.key, rune::Key::Up) {
+                position.saturating_sub(1)
+            } else {
+                (position + 1).min(visible.len() - 1)
+            };
+            state
+                .inspector_presentation
+                .set_field(&row_identity, visible[next]);
+            false
+        }
+        rune::Key::Home | rune::Key::End => {
+            let next = if matches!(event.key, rune::Key::Home) {
+                0
+            } else {
+                visible.len() - 1
+            };
+            state
+                .inspector_presentation
+                .set_field(&row_identity, visible[next]);
+            false
+        }
+        rune::Key::PageUp | rune::Key::PageDown => {
+            let next = if matches!(event.key, rune::Key::PageUp) {
+                position.saturating_sub(INSPECTOR_PAGE_FIELDS)
+            } else {
+                (position + INSPECTOR_PAGE_FIELDS).min(visible.len() - 1)
+            };
+            state
+                .inspector_presentation
+                .set_field(&row_identity, visible[next]);
+            tx.focus(format!("row-inspector-field-{}", visible[next]), false);
+            true
+        }
+        rune::Key::Enter => {
+            copy_inspector_field(state, row_index, column, tx);
+            true
+        }
+        rune::Key::Text(typed) if typed == " " => {
+            let Some(cell) = state
+                .inspector
+                .as_ref()
+                .and_then(|inspector| inspector.cells.get(column))
+            else {
+                return false;
+            };
+            if cell.cached_json_tree.is_none() {
+                return true;
+            }
+            let column_name = cell.column_name.clone();
+            inspector_toggle_tree(state, column_name);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The Raw | JSON switch. Its segments are pointer-only: Space on the roving
+/// field toggles the same presentation, so a JSON column adds no Tab stop.
+fn inspector_format_toggle(
+    shows_raw: bool,
+    column_name: String,
+    row_index: usize,
+    column: usize,
+    kit: &rune_kit::Kit,
+) -> El {
+    let segment = |index: usize, label: &'static str, on: bool| {
+        let column_name = column_name.clone();
+        let mut segment = row()
+            .key(format!("segment{index}"))
+            .role("radio")
+            .label(label)
+            .position_in_set(index + 1, 2)
+            .focusable(false)
+            .grow(1.0)
+            .shrink()
+            .h(24.0)
+            .px(10.0)
+            .center()
+            .radius(5.0)
+            .child(text(label).font(kit.ty.small).color(if on {
+                kit.c.text_base
+            } else {
+                kit.c.text_muted
+            }))
+            .on_press_tx(move |state: &mut State, _tx: &mut Tx| {
+                let want_raw = index == 0;
+                if inspector_shows_raw(state, &column_name) != want_raw {
+                    inspector_toggle_tree(state, column_name.clone());
+                }
+            });
+        if on {
+            segment = segment.fill(kit.c.bg_base);
+        }
+        segment
+    };
+    row()
+        .key(format!("row-inspector-tree-toggle-{row_index}-{column}"))
+        .role("radiogroup")
+        .label("Value format")
+        .h(26.0)
+        .gap(1.0)
+        .radius(6.0)
+        .fill(kit.c.layer_01)
+        .child(segment(0, "Raw", shows_raw))
+        .child(segment(1, "JSON", !shows_raw))
+}
+
 /// Row-stepping glyphs; the theme ships only the down chevron.
 static CHEVRON_UP: rune::Icon = rune::Icon {
     name: "chevron-up",
@@ -7918,6 +8168,23 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             stick_bottom: false,
         })
         .scroll_edge_fade(16.0);
+    // One roving group: Tab visits the fields once, then Up/Down walk them.
+    // Every per-field control below is pointer-only and reached through the
+    // field's own keys, so a wide row never multiplies Tab stops.
+    let visible_columns: Vec<usize> = inspector
+        .cells
+        .iter()
+        .enumerate()
+        .filter(|(_, cell)| grid::inspector::matches_filter(cell, &needle))
+        .map(|(column, _)| column)
+        .collect();
+    let remembered = s.inspector_presentation.field_for(&inspector.row_identity);
+    let selected_field = if visible_columns.contains(&remembered) {
+        remembered
+    } else {
+        visible_columns.first().copied().unwrap_or(0)
+    };
+    fields = fields.role("list").label("Row fields").focus_group();
     let mut visible_count = 0usize;
     for (column, cell) in inspector.cells.iter().enumerate() {
         if !grid::inspector::matches_filter(cell, &needle) {
@@ -7962,6 +8229,8 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             })
             .build(kit)
             .key(format!("row-inspector-copy-{row_index}-{column}"))
+            // Pointer-only: the field's own Enter and Cmd-C do this by keyboard.
+            .focusable(false)
             .group_opacity(0.35, 1.0);
         let capture = IconButton::new(&rune_theme_opencode::icons::PLUS_SMALL)
             .variant(IconButtonVariant::Ghost)
@@ -7974,6 +8243,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             })
             .build(kit)
             .key(format!("row-inspector-capture-{row_index}-{column}"))
+            .focusable(false)
             .group_opacity(0.35, 1.0);
         use grid::inspector::InspectorValueStyle;
         let json_tree = cell.cached_json_tree.as_ref();
@@ -7984,19 +8254,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             _ => None,
         };
         let mode_control = json_tree.map(|_| {
-            let selected = if shows_raw { 0 } else { 1 };
-            let column_name = cell.column_name.clone();
-            SegmentedControl::new(&["Raw", "JSON"], Some(selected))
-                .label("Value format")
-                .fit()
-                .on_pick(move |state: &mut State, index: usize, _: &mut Tx| {
-                    let want_raw = index == 0;
-                    if inspector_shows_raw(state, &column_name) != want_raw {
-                        inspector_toggle_tree(state, column_name.clone());
-                    }
-                })
-                .build(kit)
-                .key(format!("row-inspector-tree-toggle-{row_index}-{column}"))
+            inspector_format_toggle(shows_raw, cell.column_name.clone(), row_index, column, kit)
         });
         let pk_chip = cell.is_primary_key.then(|| {
             Badge::new("PK")
@@ -8133,6 +8391,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
         let has_caption = cell.secondary_text.is_some() || cell.truncated;
         let mut field = col()
             .key(format!("row-inspector-field-{column}"))
+            .role("listitem")
             .w_full()
             .min_w(0.0)
             .gap(3.0)
@@ -8140,6 +8399,14 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             .py(7.0)
             .selection_group(true)
             .hover_group()
+            .focusable(true)
+            .focus_selected(column == selected_field)
+            .focus_fill(kit.alpha(kit.c.bg_accent, 0.12))
+            .on_key(
+                move |state: &mut State, event: &rune::KeyEvent, tx: &mut Tx| {
+                    inspector_field_key(state, column, event, tx)
+                },
+            )
             .child(header_row);
         if let Some(mode_row) = mode_row {
             field = field.child(mode_row);
@@ -11145,6 +11412,209 @@ mod tests {
         assert!(
             json_view[3] > 0.0 && json_view[3] <= 280.0,
             "formatted JSON must stay inside its bounded viewport: {json_view:?}"
+        );
+    }
+
+    #[test]
+    fn mounted_twenty_column_inspector_is_two_tab_stops_with_roving_field_keys() {
+        fn twenty_column_state() -> State {
+            let mut state = State::default();
+            let columns: Vec<TableColumnRecord> = (0..20)
+                .map(|index| TableColumnRecord {
+                    name: format!("column_{index:02}"),
+                    data_type: if index == 4 {
+                        "JSON".into()
+                    } else {
+                        "TEXT".into()
+                    },
+                    nullable: false,
+                    column_key: String::new(),
+                    is_auto_increment: false,
+                })
+                .collect();
+            let chunks: Vec<ColumnChunk> = (0..20)
+                .map(|index| ColumnChunk {
+                    kind: ColumnKind::Text,
+                    null_bitmap: Vec::new(),
+                    int64_values: Vec::new(),
+                    float64_values: Vec::new(),
+                    string_values: vec![if index == 4 {
+                        r#"{"b":2,"a":1}"#.into()
+                    } else {
+                        format!("value {index}")
+                    }],
+                    binary_values: Vec::new(),
+                    truncated_bitmap: Vec::new(),
+                })
+                .collect();
+            let page = TablePageRecord {
+                columns: Some(columns),
+                column_chunks: chunks,
+                offset: 0,
+                page_size: 25,
+                has_more: false,
+                connection_acquire_ms: 0,
+                metadata_ms: 0,
+                query_decode_ms: 0,
+                pool_reused: false,
+                row_count: 1,
+                column_count: 20,
+                schema_generation: 1,
+                effective_sort: None,
+            };
+            let prepared = grid::prepare_page_with_timestamps(
+                "browse:p:d:t",
+                &page,
+                None,
+                settings::TimestampDisplayMode::Raw,
+                0,
+            )
+            .expect("twenty-column fixture page");
+            state.grid.install_page(prepared);
+            state.database = Some("d".into());
+            state.has_page = true;
+            state.inspector = grid::inspector::inspect_row(&state.grid, 0);
+            state
+        }
+
+        fn inspector_only(state: &State, _: &mut Cx<State>) -> El {
+            row_inspector(
+                state,
+                state.inspector.as_ref().unwrap(),
+                &rune_theme_opencode::kit(true),
+            )
+        }
+
+        fn focused_key(runtime: &Runtime<State>) -> Option<String> {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.focused)
+                .and_then(|element| element.key)
+        }
+
+        let mut runtime = Runtime::new(
+            twenty_column_state(),
+            inspector_only,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.on_key = Some(copy_shortcut);
+        // The stock macOS keyboard setting: buttons are not Tab stops, fields and
+        // lists are. With Full Keyboard Access every button becomes one, as usual.
+        runtime.set_full_keyboard_access(false);
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        runtime.frame(0.0);
+
+        // Tab cycles filter -> the fields group -> filter: two stops, not 40-60.
+        let mut stops = Vec::new();
+        for _ in 0..6 {
+            runtime.key(KeyEvent {
+                key: Key::Tab,
+                mods: Default::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+            let focused = focused_key(&runtime).expect("Tab leaves focus somewhere");
+            if stops.contains(&focused) {
+                break;
+            }
+            stops.push(focused);
+        }
+        assert_eq!(
+            stops,
+            ["input".to_string(), "row-inspector-field-0".to_string()],
+            "the filter and the fields group are the panel's two Tab stops"
+        );
+
+        let press = |runtime: &mut Runtime<State>, key: Key| {
+            runtime.key(KeyEvent {
+                key,
+                mods: Default::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+        };
+
+        // The cycle above ended back on the filter; enter the fields group.
+        press(&mut runtime, Key::Tab);
+        assert_eq!(
+            focused_key(&runtime).as_deref(),
+            Some("row-inspector-field-0")
+        );
+        press(&mut runtime, Key::Down);
+        assert_eq!(
+            focused_key(&runtime).as_deref(),
+            Some("row-inspector-field-1")
+        );
+        press(&mut runtime, Key::End);
+        assert_eq!(
+            focused_key(&runtime).as_deref(),
+            Some("row-inspector-field-19")
+        );
+        press(&mut runtime, Key::Home);
+        assert_eq!(
+            focused_key(&runtime).as_deref(),
+            Some("row-inspector-field-0")
+        );
+        press(&mut runtime, Key::PageDown);
+        assert_eq!(
+            focused_key(&runtime).as_deref(),
+            Some("row-inspector-field-10")
+        );
+        press(&mut runtime, Key::Home);
+        for _ in 0..4 {
+            press(&mut runtime, Key::Down);
+        }
+        assert_eq!(
+            focused_key(&runtime).as_deref(),
+            Some("row-inspector-field-4")
+        );
+
+        // Space expands the JSON, Enter copies it, Cmd-C copies a plain field.
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("row-inspector-json-text-4")));
+        press(&mut runtime, Key::Text(" ".into()));
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("row-inspector-value-4")));
+        press(&mut runtime, Key::Enter);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(r#"{"b":2,"a":1}"#),
+            "Enter copies the canonical JSON"
+        );
+
+        press(&mut runtime, Key::Down);
+        runtime.key(KeyEvent {
+            key: Key::Command('c'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("value 5")
+        );
+
+        runtime.key(KeyEvent {
+            key: Key::Command('i'),
+            mods: rune::Mods {
+                cmd: true,
+                shift: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime.elements().iter().any(|element| {
+                element.focused && element.path.contains("row-inspector-filter")
+            }),
+            "Shift-Cmd-I jumps to the filter"
         );
     }
 
@@ -14490,12 +14960,35 @@ mod tests {
             mods: Default::default(),
         };
         let mut tx = Tx::default();
-        assert!(!route_inspector_arrows(&mut state, &down, &mut tx));
+        assert!(!route_inspector_arrows(
+            &mut state,
+            &down,
+            Some("browse-grid"),
+            &mut tx
+        ));
         assert_eq!(state.inspector.as_ref().unwrap().row_index, 0);
 
         state.route = Route::Browse;
-        assert!(route_inspector_arrows(&mut state, &down, &mut tx));
+        // An open panel no longer claims arrows from every surface: only the
+        // panel itself and the grid do.
+        for focused in [None, Some("table-search"), Some("context-tab-strip")] {
+            assert!(!route_inspector_arrows(&mut state, &down, focused, &mut tx));
+            assert_eq!(state.inspector.as_ref().unwrap().row_index, 0);
+        }
+        assert!(route_inspector_arrows(
+            &mut state,
+            &down,
+            Some("browse-grid"),
+            &mut tx
+        ));
         assert_eq!(state.inspector.as_ref().unwrap().row_index, 1);
+        assert!(route_inspector_arrows(
+            &mut state,
+            &down,
+            Some("row-inspector-field-0"),
+            &mut tx
+        ));
+        assert_eq!(state.inspector.as_ref().unwrap().row_index, 2);
     }
 
     #[test]
@@ -20495,6 +20988,14 @@ mod escape_routing_runtime_tests {
         let mut runtime = mounted(state);
         assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 2);
 
+        // Arrows walk rows only while the panel (or grid) owns focus; put a
+        // panel control there first. Nothing focused no longer claims them.
+        click(&mut runtime, "row-inspector-footer-walk-previous");
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 1);
+
+        press_key(&mut runtime, Key::Down);
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 2);
+        assert_eq!(runtime.state.grid.selected_row_indices(), [2]);
         press_key(&mut runtime, Key::Down);
         assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 3);
         assert_eq!(runtime.state.grid.selected_row_indices(), [3]);
@@ -20506,6 +21007,9 @@ mod escape_routing_runtime_tests {
             press_key(&mut runtime, Key::Up);
         }
         assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 0);
+        // The focused walk button disables at the first row; focus the live
+        // "next" one before the clamp run.
+        click(&mut runtime, "row-inspector-walk-next");
         for _ in 0..20 {
             press_key(&mut runtime, Key::Down);
         }
@@ -20632,6 +21136,71 @@ mod escape_routing_runtime_tests {
             initial,
             "a filter change starts a fresh viewport at the top"
         );
+    }
+
+    fn press_command(runtime: &mut Runtime<State>, key: Key, shift: bool) {
+        runtime.key(KeyEvent {
+            key,
+            mods: rune::Mods {
+                cmd: true,
+                shift,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn mounted_browse_find_steps_with_cmd_g_and_shift_cmd_g() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.grid_find_visible = true;
+        state.grid_find_text = TextEdit::new("invoice");
+        state.grid_find_text.focused = true;
+        state.grid.set_find_query("invoice".into());
+        let mut runtime = mounted(state);
+        let count = runtime.state.grid.find_count();
+        assert!(count > 2, "the fixture has several invoice cells");
+        assert_eq!(runtime.state.grid.find_count_text(), format!("1 / {count}"));
+
+        press_command(&mut runtime, Key::Command('g'), false);
+        assert_eq!(runtime.state.grid.find_count_text(), format!("2 / {count}"));
+        press_command(&mut runtime, Key::Command('g'), false);
+        assert_eq!(runtime.state.grid.find_count_text(), format!("3 / {count}"));
+        press_command(&mut runtime, Key::Command('g'), true);
+        assert_eq!(runtime.state.grid.find_count_text(), format!("2 / {count}"));
+    }
+
+    #[test]
+    fn mounted_query_find_steps_with_cmd_g_but_not_from_the_sql_editor() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let page = e2e_harness::page(&["alpha", "beta"], 0, 25, false);
+        state
+            .query_grid
+            .install_page(grid::prepare_page("query-find", &page, None).expect("query find page"));
+        state.query_grid.set_find_query("a".into());
+        state.query_find_visible = true;
+        state.query_find_text = TextEdit::new("a");
+        state.query_find_text.focused = true;
+        state.query_model.editor.focused = false;
+        let mut runtime = mounted(state);
+        assert_eq!(runtime.state.query_grid.find_count(), 2);
+
+        press_command(&mut runtime, Key::Command('g'), false);
+        assert_eq!(runtime.state.query_grid.find_count_text(), "2 / 2");
+        press_command(&mut runtime, Key::Command('g'), true);
+        assert_eq!(runtime.state.query_grid.find_count_text(), "1 / 2");
+
+        // The SQL editor owns Cmd-G while it is focused.
+        runtime.update(|state, _| {
+            state.query_find_text.focused = false;
+            state.query_model.editor.focused = true;
+        });
+        runtime.frame(1.0 / 60.0);
+        let before = runtime.state.query_grid.find_count_text();
+        press_command(&mut runtime, Key::Command('g'), false);
+        assert_eq!(runtime.state.query_grid.find_count_text(), before);
     }
 
     #[test]

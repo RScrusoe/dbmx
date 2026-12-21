@@ -475,10 +475,17 @@ pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>
                         },
                     );
                     formats.push(if let Some(f) = actions.export {
-                        button
+                        let built = button
                             .on_press_tx(move |h: &mut H, tx: &mut Tx| f(h, tx, format))
                             .build(kit)
-                            .key(format!("complete-export-format-{}", format.extension()))
+                            .key(format!("complete-export-format-{}", format.extension()));
+                        // CSV is the one Submit-styled format: it is the sheet's
+                        // primary action, so Return starts it.
+                        if format == Format::Csv {
+                            built.default_button()
+                        } else {
+                            built
+                        }
                     } else {
                         button.disabled(true).build(kit)
                     });
@@ -519,6 +526,7 @@ pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>
                             .on_press_tx(f)
                             .build(kit)
                             .key("complete-export-confirm")
+                            .default_button()
                     } else {
                         confirm.disabled(true).build(kit)
                     })
@@ -639,7 +647,36 @@ pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>
             );
         }
     }
-    body.key("complete-table-export-section").role("group")
+    body.key("complete-table-export-section")
+        .role("group")
+        // Cmd-Return is the primary action wherever this sheet sits.
+        .on_key(move |host: &mut H, event: &rune::KeyEvent, tx: &mut Tx| {
+            if !(event.mods.cmd
+                && !event.mods.shift
+                && !event.mods.alt
+                && !event.mods.ctrl
+                && matches!(&event.key, rune::Key::Enter))
+            {
+                return false;
+            }
+            if matches!(&host.complete_table_export().phase, Phase::Idle) {
+                if let Some(f) = actions.export {
+                    f(host, tx, Format::Csv);
+                    return true;
+                }
+                return false;
+            }
+            if matches!(
+                &host.complete_table_export().phase,
+                Phase::AwaitingLargeTableConfirmation { .. }
+            ) {
+                if let Some(f) = actions.confirm {
+                    f(host, tx);
+                    return true;
+                }
+            }
+            false
+        })
 }
 
 fn host_complete_title(state: &HostState) -> String {
@@ -1122,6 +1159,49 @@ mod tests {
             assert!(cancellation.load(Ordering::Acquire));
             assert_eq!(progress_rt.state.state.phase(), &Phase::Idle);
         }
+    }
+
+    #[test]
+    fn mounted_export_cmd_return_takes_the_primary_action() {
+        fn focus_key(rt: &mut Runtime<RuntimeHost>, key: &str) {
+            rt.update(|_, tx| tx.focus(key.to_owned(), false));
+            rt.frame(1.0 / 60.0);
+        }
+        let cmd_enter = |rt: &mut Runtime<RuntimeHost>| {
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: rune::Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            });
+            rt.frame(1.0 / 60.0);
+        };
+
+        // Idle: the chord starts the CSV export, the sheet's primary action.
+        let mut rt = Runtime::new(
+            runtime_host(None),
+            runtime_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(1.0 / 60.0);
+        focus_key(&mut rt, "complete-export-format-csv");
+        cmd_enter(&mut rt);
+        assert_eq!(rt.state.state.phase(), &Phase::ChoosingDestination);
+        assert!(rt.state.selected.is_some());
+
+        // Large-table confirmation: the chord confirms and starts the worker.
+        let mut rt = Runtime::new(
+            render_confirmation_host(),
+            runtime_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(1.0 / 60.0);
+        focus_key(&mut rt, "complete-export-confirm");
+        cmd_enter(&mut rt);
+        assert!(matches!(rt.state.state.phase(), Phase::Running { .. }));
     }
 
     #[test]
