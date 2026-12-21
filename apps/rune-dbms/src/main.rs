@@ -538,6 +538,9 @@ struct State {
     cell_editor_resize_start: Option<(f32, f32)>,
     /// Bounded, process-lifetime toast stack. Supplementary to the footer status.
     toasts: toast_host::Host,
+    /// Monotonic instant the window was hidden, while it stays hidden:
+    /// background polls and toast deadlines pause until it shows again.
+    window_hidden_since: Option<Duration>,
     /// Monotonic write counter per durable browse preference. Process-lifetime
     /// only; fences read-modify-write saves against a concurrent forget.
     browse_preference_revisions: HashMap<(String, String, String), u64>,
@@ -5227,8 +5230,26 @@ fn app_kit(s: &State, system_dark: bool) -> rune_kit::Kit {
     })
 }
 
+/// `App::on_visibility`: while the window is hidden nothing can be seen, so
+/// background polls and toast deadlines stop; showing resumes them without
+/// replaying the hidden time as a burst of ticks.
+fn window_visibility(state: &mut State, visible: bool, tx: &mut Tx) {
+    if visible {
+        let hidden = state.window_hidden_since.take();
+        browse_refresh_host::set_window_visible(state, true);
+        state
+            .toasts
+            .resume_after_hidden(hidden, browse_refresh_host::monotonic_now());
+        browse_refresh_host::schedule_wake(state, tx);
+    } else if state.window_hidden_since.is_none() {
+        state.window_hidden_since = Some(browse_refresh_host::monotonic_now());
+        browse_refresh_host::set_window_visible(state, false);
+    }
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let kit = app_kit(s, cx.system_dark());
+    cx.help_look(theme::help_look(&kit));
     let mut tab_overlays = Vec::new();
     let base = if s.route == Route::Diagnostics {
         col()
@@ -5466,7 +5487,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .variant(IconButtonVariant::Ghost)
             .expanded(s.query_find_visible)
             .label("Find in results")
-            .help("Find in results (⌘F)")
+            .help("Find in results")
             .on_press_tx(|state: &mut State, tx: &mut Tx| {
                 if state.query_find_visible {
                     close_query_find(state, Some(tx));
@@ -5475,6 +5496,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 }
             })
             .build(&k)
+            .help_keys(keybind_catalog::Chord::cmd("f").keycaps())
             .key("query-find-toggle");
         let find_status = if s.query_grid.find_count() == 0 {
             s.query_grid.find_count_text()
@@ -5529,6 +5551,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .child(
                     grid::horizontal_scroll(
                         "query-grid",
+                        s,
                         grid::build_with_header_menu_layer(
                             s,
                             &k,
@@ -5649,11 +5672,12 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     .child(
                         Button::new("Scratchpad")
                             .variant(ButtonVariant::Neutral)
-                            .help("Toggle investigation scratchpad (⇧⌘Y)")
+                            .help("Toggle investigation scratchpad")
                             .on_press(|state: &mut State| {
                                 state.scratchpad_open = !state.scratchpad_open
                             })
                             .build(&k)
+                            .help_keys(keybind_catalog::Chord::cmd_shift("y").keycaps())
                             .key("query-toggle-scratchpad"),
                     )
                     .child(query_find_toggle),
@@ -5828,19 +5852,21 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .variant(ButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Small)
             .label_with(|font, ink| text("‹").font(font).color(ink))
-            .help("Previous page (⌘←)")
+            .help("Previous page")
             .disabled(s.browse.offset == 0 || s.loading)
             .on_press(previous_page)
             .build(&k)
+            .help_keys(keybind_catalog::Chord::cmd("left").keycaps())
             .key("browse-page-previous");
         let next = Button::new("Next page")
             .variant(ButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Small)
             .label_with(|font, ink| text("›").font(font).color(ink))
-            .help("Next page (⌘→)")
+            .help("Next page")
             .disabled(!s.has_page || s.loading || !s.grid_has_more)
             .on_press(next_page)
             .build(&k)
+            .help_keys(keybind_catalog::Chord::cmd("right").keycaps())
             .key("browse-page-next");
         let bar_total = match row_count_host::Host::row_count_host(s).state() {
             row_count_host::RowCountState::Available(count) => Some(count),
@@ -5850,10 +5876,11 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .variant(ButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Small)
             .label_with(|font, ink| text("⇥").font(font).color(ink))
-            .help("Last page (⇧⌘→)")
+            .help("Last page")
             .disabled(s.loading || bar_total.is_none())
             .on_press(last_page)
             .build(&k)
+            .help_keys(keybind_catalog::Chord::cmd_shift("right").keycaps())
             .key("browse-page-last");
         let paging_cluster = row()
             .key("browse-page-cluster")
@@ -5926,7 +5953,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .variant(IconButtonVariant::Ghost)
             .expanded(s.grid_find_visible)
             .label("Find in page")
-            .help("Find in page (⌘F)")
+            .help("Find in page")
             .on_press_tx(|state: &mut State, tx: &mut Tx| {
                 if state.grid_find_visible {
                     state.grid_find_visible = false;
@@ -5940,6 +5967,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 }
             })
             .build(&k)
+            .help_keys(keybind_catalog::Chord::cmd("f").keycaps())
             .key("browse-find-toggle");
         let find_controls = if s.grid_find_visible {
             row()
@@ -6002,13 +6030,15 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .control_size(rune_kit::ControlSize::Small)
             .expanded(s.scratchpad_open)
             .label("Scratchpad")
-            .help("Toggle investigation scratchpad (⇧⌘Y)")
+            .help("Toggle investigation scratchpad")
             .on_press(|state: &mut State| state.scratchpad_open = !state.scratchpad_open)
             .build(&k)
+            .help_keys(keybind_catalog::Chord::cmd_shift("y").keycaps())
             .key("toggle-scratchpad");
         let show_empty_state = s.grid.row_count() == 0 && !s.loading && s.error.is_none();
         let browse_grid = grid::horizontal_scroll(
             "browse-grid",
+            s,
             grid::build_with_header_menu_layer(
                 s,
                 &k,
@@ -8149,7 +8179,8 @@ fn main() {
         poll: Some(shell_poll),
         ..AppSpec::new("MyDBMS · Rune", (1280.0, 800.0), initial_state, view)
     })
-    .titlebar(Titlebar::new(crate::theme::TITLEBAR_CENTER_Y * 2.0));
+    .titlebar(Titlebar::new(crate::theme::TITLEBAR_CENTER_Y * 2.0))
+    .on_visibility(window_visibility);
     ACTIVE_HANDLE.with(|h| {
         if let Ok(mut h) = h.lock() {
             *h = Some(app.handle())
@@ -8335,7 +8366,8 @@ fn shell_poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
 
     let monotonic = browse_refresh_host::monotonic_now();
-    let toasts = state.toasts.poll(monotonic, tx);
+    // Hidden toasts keep their remaining time; showing shifts their deadlines.
+    let toasts = state.window_hidden_since.is_none() && state.toasts.poll(monotonic, tx);
     let mut timing_changed = false;
     if state.loading {
         if let Some(started) = state.table_load_started_at {
@@ -12996,6 +13028,57 @@ mod tests {
             .wake_deadline()
             .expect("shell poll arms the next monotonic refresh deadline");
         assert!(wake > 4.9 && wake <= 5.0, "unexpected wake delay: {wake}");
+    }
+
+    #[test]
+    fn hidden_window_stops_polls_and_resumes_with_exactly_one_refresh() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let start = browse_refresh_host::monotonic_now();
+        // Arm a 5 s cadence and let one poll arm its first due time.
+        assert!(!browse_refresh_host::poll_at(&mut state, start));
+        state.browse_refresh.set_interval_next();
+        assert!(!browse_refresh_host::poll_at(&mut state, start));
+
+        let mut tx = Tx::default();
+        window_visibility(&mut state, false, &mut tx);
+        assert!(state.window_hidden_since.is_some());
+        let much_later = start + Duration::from_secs(30);
+        assert!(
+            !browse_refresh_host::poll_at(&mut state, much_later),
+            "no page request while hidden"
+        );
+
+        window_visibility(&mut state, true, &mut tx);
+        assert_eq!(state.window_hidden_since, None);
+        assert!(
+            browse_refresh_host::poll_at(&mut state, much_later),
+            "exactly one refresh resumes"
+        );
+        assert!(
+            !browse_refresh_host::poll_at(&mut state, much_later + Duration::from_secs(1)),
+            "no burst of catch-up ticks"
+        );
+    }
+
+    #[test]
+    fn toasts_keep_their_remaining_time_across_a_hidden_window() {
+        let mut host = toast_host::Host::default();
+        let now = Duration::from_secs(100);
+        host.push("notice", None, now);
+        let deadline = host.records[0].deadline;
+        host.resume_after_hidden(Some(now), now + Duration::from_secs(30));
+        assert_eq!(
+            host.records[0].deadline,
+            deadline + Duration::from_secs(30),
+            "a 30 s hidden window gives the toast its 30 s back"
+        );
+        host.resume_after_hidden(None, now + Duration::from_secs(60));
+        assert_eq!(
+            host.records[0].deadline,
+            deadline + Duration::from_secs(30),
+            "a visible window shifts nothing"
+        );
     }
 
     #[test]
@@ -17883,6 +17966,48 @@ mod tests {
             );
             assert!(item.rect[2] <= 40.0, "{:?} must stay compact", item.key);
         }
+    }
+
+    #[test]
+    fn shortcut_tooltips_keep_their_words_and_draw_the_chord_as_keycaps() {
+        let mut runtime = Runtime::new(
+            browse_controls_one_filter(),
+            view,
+            (1280.0, 800.0),
+            Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        let toggle = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("toggle-scratchpad"))
+            .expect("scratchpad toggle mounted");
+        // The words stay the same; the chord comes from help_keys instead of
+        // being hand-formatted into the label.
+        let help = toggle.help.clone().expect("tooltip text");
+        assert!(
+            help.starts_with("Toggle investigation scratchpad"),
+            "{help:?}"
+        );
+        assert!(!help.contains('('), "no hand-formatted chord: {help:?}");
+        let kit = app_kit(&browse_controls_one_filter(), false);
+        assert_ne!(
+            theme::help_look(&kit),
+            rune::HelpLook::system(false),
+            "the app's own tooltip look replaces the system one"
+        );
+
+        let point = (
+            toggle.rect[0] + toggle.rect[2] / 2.0,
+            toggle.rect[1] + toggle.rect[3] / 2.0,
+        );
+        runtime.pointer_move(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        runtime.frame(runtime.help_delay + 0.1);
+        let (tip, _) = runtime
+            .help_tooltip()
+            .expect("the tooltip shows after the delay");
+        assert_eq!(tip, "Toggle investigation scratchpad ⇧ ⌘ Y");
     }
 
     #[test]

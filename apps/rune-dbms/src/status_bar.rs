@@ -202,9 +202,10 @@ pub fn view<H: Host>(bar: &StatusBarSnapshot, host: &H, kit: &Kit) -> El {
                 Button::new(label)
                     .variant(ButtonVariant::Ghost)
                     .control_size(rune_kit::ControlSize::Mini)
-                    .help("Open the session diagnostics window (⌘⇧D).")
+                    .help("Open the session diagnostics window.")
                     .on_press(|host: &mut H| host.show_diagnostics())
                     .build(kit)
+                    .help_keys(crate::keybind_catalog::Chord::cmd_shift("d").keycaps())
                     .key("status-bar-diagnostics"),
             );
         }

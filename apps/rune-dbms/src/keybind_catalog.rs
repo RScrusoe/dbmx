@@ -74,6 +74,24 @@ impl Chord {
         rendered.push_str(&display_key(self.key));
         rendered
     }
+
+    /// The chord as one keycap per key, in the order macOS menus show them
+    /// (⌃⌥⇧⌘), for `El::help_keys`.
+    pub fn keycaps(self) -> Vec<String> {
+        let mut caps = Vec::with_capacity(5);
+        for (held, glyph) in [
+            (self.ctrl, "⌃"),
+            (self.alt, "⌥"),
+            (self.shift, "⇧"),
+            (self.cmd, "⌘"),
+        ] {
+            if held {
+                caps.push(glyph.to_owned());
+            }
+        }
+        caps.push(display_key(self.key));
+        caps
+    }
 }
 
 fn display_key(key: &str) -> String {
@@ -929,5 +947,21 @@ mod tests {
         assert_eq!(Chord::plain("enter").display(), "↵");
         assert_eq!(Chord::plain("escape").display(), "Esc");
         assert_eq!(Chord::plain("?").display(), "?");
+    }
+
+    #[test]
+    fn chord_keycaps_split_modifiers_in_menu_order() {
+        assert_eq!(Chord::cmd("f").keycaps(), ["⌘", "F"]);
+        assert_eq!(Chord::cmd_shift("y").keycaps(), ["⇧", "⌘", "Y"]);
+        assert_eq!(
+            Chord {
+                ctrl: true,
+                alt: true,
+                ..Chord::cmd("k")
+            }
+            .keycaps(),
+            ["⌃", "⌥", "⌘", "K"]
+        );
+        assert_eq!(Chord::plain("escape").keycaps(), ["Esc"]);
     }
 }

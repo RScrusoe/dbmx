@@ -204,6 +204,11 @@ pub(super) fn set_window_visible(state: &mut State, visible: bool) {
 }
 
 pub(super) fn poll_at(state: &mut State, now: Duration) -> bool {
+    // A hidden window does no work and gets no catch-up ticks: the next poll
+    // after it shows sees one due cadence at most.
+    if state.window_hidden_since.is_some() {
+        return false;
+    }
     reconcile_count_context(state);
     let selected = HostState::selected(state);
     let valid_unapplied_filter = state
@@ -230,6 +235,9 @@ pub(super) fn poll(state: &mut State, _now: f64) -> bool {
 }
 
 pub(super) fn schedule_wake(state: &State, tx: &mut Tx) {
+    if state.window_hidden_since.is_some() {
+        return;
+    }
     if let Some(delay) = state.browse_refresh.next_wake_after(monotonic_now()) {
         tx.wake_after(delay);
     }

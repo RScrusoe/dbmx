@@ -165,6 +165,22 @@ pub fn scrim(dark: bool) -> Color {
     color(if dark { ABYSS } else { ABYSS_LIGHT }).alpha(0.55)
 }
 
+/// The app-wide `El::help` tooltip: the kit's floating surface and overlay
+/// shadow, soft edges, and keycaps for shortcut chords, in place of AppKit's.
+pub fn help_look(kit: &rune_kit::Kit) -> rune::HelpLook {
+    rune::HelpLook::system(kit.dark)
+        .fill(kit.c.surface_float)
+        .ink(kit.c.text_base)
+        .ring(1.0, kit.c.border_base)
+        .radius(kit.radius.sm)
+        .padding(8.0, 5.0)
+        .font(kit.ty.caption())
+        .shadows(kit.elevation.overlay.iter().copied())
+        .fade(0.12, 0.08, 0.96)
+        .keycaps(kit.c.layer_02, kit.c.text_muted, kit.ty.small_medium, false)
+        .keycap_shape(16.0, 5.0, kit.radius.xs, 3.0, 6.0)
+}
+
 /// The text selection highlight: the kit's accent at a stronger opacity than
 /// upstream's 0.3 default, so selected text stays readable on the grid and in
 /// the editors.

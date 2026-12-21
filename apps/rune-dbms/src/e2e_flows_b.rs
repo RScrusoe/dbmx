@@ -3,7 +3,7 @@
 //! paths. Every step drives the mounted Rune tree with Runtime pointer/key
 //! events and checks both `State` invariants and the mounted element tree.
 
-use super::e2e_harness::Harness;
+use super::e2e_harness::{page, Harness};
 use super::*;
 use my_dbms_ffi::{ExplainPlan, ExplainPlanNode};
 use rune::{Env, Key, KeyEvent, Runtime};
@@ -1018,4 +1018,36 @@ fn e2e_scratchpad_capture_select_copy_remove_clear_and_close() {
     let inspector = rt.state.inspector.as_ref().expect("inspector stays open");
     assert_eq!(inspector.row_index, 11);
     assert_eq!(inspector.row_identity, inspector_identity);
+}
+
+#[test]
+fn e2e_grid_arrow_navigation_mounts_the_selected_row_past_the_window() {
+    let mut h = Harness::fixture();
+    h.rt.on_key = Some(copy_shortcut);
+    let events: Vec<String> = (0..200).map(|i| format!("event.{i}")).collect();
+    let refs: Vec<&str> = events.iter().map(String::as_str).collect();
+    h.complete_page(page(&refs, 0, 200, false));
+    h.click_key("browse-grid");
+    h.settle(4);
+    for _ in 0..60 {
+        h.key(Key::Down);
+    }
+    h.settle(8);
+    let selected = h.rt.state.grid.selected_row_indices();
+    assert_eq!(selected.len(), 1);
+    let id =
+        h.rt.state
+            .grid
+            .visible_row_identity_at(selected[0])
+            .map(str::to_owned)
+            .expect("selected identity");
+    let row = h
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(id.as_str()))
+        .unwrap_or_else(|| panic!("selected row {id} is not mounted"));
+    assert!(
+        row.visible[3] > 0.0,
+        "selected row must be visible: {row:?}"
+    );
 }

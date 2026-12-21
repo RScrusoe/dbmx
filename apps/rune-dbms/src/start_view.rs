@@ -1047,7 +1047,16 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
         ));
     }
     sidebar
-        .child(list.build(k).key("table-sidebar-list").grow(1.0).min_h(0.0))
+        .child(
+            list.build(k)
+                .key("table-sidebar-list")
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_fade(rune::ScrollFade::strength(16.0)),
+        )
         .child(
             SidebarRow::new("Settings")
                 .icon(&rune_theme_opencode::icons::SETTINGS_GEAR)
@@ -2335,6 +2344,36 @@ mod table_sidebar_tests {
             .find(|element| element.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing {key}"))
             .rect
+    }
+
+    /// The widest scroll fade painted this frame, in points.
+    fn max_fade(runtime: &Runtime<State>) -> f32 {
+        runtime
+            .instances
+            .iter()
+            .map(|instance| {
+                let (widths, _) = rune::render::unpack_fade(instance.fade);
+                widths.into_iter().fold(0.0, f32::max)
+            })
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn catalog_list_fades_only_while_it_overflows() {
+        let short = mounted(catalog_state(&["customers", "orders"]));
+        assert_eq!(
+            max_fade(&short),
+            0.0,
+            "a catalog that fits keeps hard edges"
+        );
+
+        let names: Vec<String> = (0..200).map(|index| format!("table_{index:03}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let long = mounted(catalog_state(&refs));
+        assert!(
+            max_fade(&long) > 0.0,
+            "an overflowing catalog fades its clipped edge"
+        );
     }
 
     #[test]

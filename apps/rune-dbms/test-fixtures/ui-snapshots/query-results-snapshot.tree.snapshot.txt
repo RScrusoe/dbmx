@@ -67,6 +67,7 @@ database-select-trigger|button|fixture_database|true|false
 explain-plan-empty|group||false|false
 fixture_events|listitem|fixture_events|true|false
 grid-cell-0-0|text||true|false
+grid:synthetic-query|none||true|false
 header|row||true|false
 icon|icon||true|false
 icon|icon||true|false

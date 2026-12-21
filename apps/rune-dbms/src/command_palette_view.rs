@@ -153,7 +153,8 @@ pub fn view<H: CommandPaletteHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
             .gap(0.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
-            });
+            })
+            .scroll_fade(rune::ScrollFade::strength(16.0));
         for item_row in rows {
             body = body.child(item_row);
         }

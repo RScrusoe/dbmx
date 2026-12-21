@@ -1499,7 +1499,8 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
         .padding(2.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        });
+        })
+        .scroll_fade(rune::ScrollFade::strength(16.0));
     if entries.is_empty() {
         list = list.child(
             col()

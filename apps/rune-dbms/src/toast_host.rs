@@ -163,6 +163,18 @@ impl Host {
         self.reconcile_focus();
     }
 
+    /// The window was hidden at `hidden` and shows again at `now`: every toast
+    /// keeps the time it had left, as if the hidden stretch never passed.
+    pub(super) fn resume_after_hidden(&mut self, hidden: Option<Duration>, now: Duration) {
+        let Some(since) = hidden else {
+            return;
+        };
+        let elapsed = now.saturating_sub(since);
+        for record in &mut self.records {
+            record.deadline += elapsed;
+        }
+    }
+
     /// Dismiss expired toasts and arm the next wake. A focused toast pauses its
     /// own auto-dismiss. Returns true on any change.
     pub(super) fn poll(&mut self, now: Duration, tx: &mut Tx) -> bool {

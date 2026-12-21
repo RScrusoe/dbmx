@@ -2354,12 +2354,21 @@ fn header_column_at(grid: &GridState, x: f32) -> Option<usize> {
 /// Scrolls a built grid sideways while `key` (focus target, `role("grid")`) stays on the
 /// table itself. The header and body live in one table subtree, so they move together, and
 /// table-local pointer x already includes the offset.
-pub fn horizontal_scroll(key: &'static str, table: El) -> El {
+pub fn horizontal_scroll(key: &'static str, state: &impl GridStateAccess, table: El) -> El {
     rune::col()
         .key(format!("{key}-hscroll"))
         .role("none")
         .scroll_x()
-        .child(table.key(key).h_full())
+        .scroll_edge_fade(12.0)
+        // The table reveals keyboard-selected rows in the scope its TableState
+        // names. `key` renames the table root, so that scope stays an ancestor.
+        .child(
+            rune::col()
+                .key(format!("grid:{}", state.grid_state().table_key()))
+                .role("none")
+                .h_full()
+                .child(table.key(key).h_full()),
+        )
 }
 
 fn cell_column_for_row(grid: &GridState, row: usize) -> Option<usize> {
@@ -4838,7 +4847,7 @@ mod tests {
                     .min_h(0.0)
                     .child(el().w(180.0).h_full().child(text("Tables")))
                     .child(
-                        horizontal_scroll("browse-grid", activation_view(state, cx))
+                        horizontal_scroll("browse-grid", state, activation_view(state, cx))
                             .grow(1.0)
                             .min_w(0.0)
                             .h_full(),
