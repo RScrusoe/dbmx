@@ -4054,7 +4054,7 @@ fn close_query_find(s: &mut State, tx: Option<&mut Tx>) {
     s.query_grid.set_find_query(String::new());
     s.query_find_generation = s.query_generation;
     if let Some(tx) = tx {
-        tx.blur();
+        tx.focus("query-grid", false);
     }
 }
 
@@ -4084,7 +4084,12 @@ fn route_escape_with_focus(state: &mut State, tx: &mut Tx) -> bool {
             Some("browse-grid-find" | "query-grid-find")
         )
     {
-        tx.blur();
+        let grid = if focused.as_deref() == Some("query-grid-find") {
+            "query-grid"
+        } else {
+            "browse-grid"
+        };
+        tx.focus(grid, false);
     }
     handled
 }
@@ -4279,6 +4284,21 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         if route_escape_with_focus(s, tx) {
             return true;
         }
+        if query_cancel_ready(s, tx) {
+            query::query_view::stop_running_query(s);
+            return true;
+        }
+    }
+    // The Cancel button advertises ⌘. for every control that can hold focus,
+    // not only the SQL editor.
+    if event.mods.cmd
+        && !event.mods.alt
+        && !event.mods.shift
+        && matches!(event.key, rune::Key::Command('.'))
+        && query_cancel_ready(s, tx)
+    {
+        query::query_view::stop_running_query(s);
+        return true;
     }
     if s.route == Route::Browse && !modal_open && !text_input_owns_focus(s, tx) {
         let grid_focused = matches!(tx.focused(), None | Some("browse-grid"));
@@ -4552,6 +4572,21 @@ fn escape_state(state: &State, focused: Option<&str>) -> escape_routing::State {
         table_search_focused: state.table_search.focused
             || matches!(focused, Some("table-search" | "table-sidebar-list")),
     }
+}
+
+/// A running SQL query can be stopped from anywhere in the console, but only
+/// while no app layer above it owns the key.
+fn query_cancel_ready(state: &State, tx: &Tx) -> bool {
+    state.route == Route::Sql
+        && matches!(
+            state.query_model.controller.state(),
+            query::QueryConsoleState::Running { .. }
+        )
+        && !any_overlay_open(state)
+        && !state.overview.data_quality.open
+        && !state.compare_open
+        && state.diagnostics.confirmation.is_none()
+        && escape_state(state, tx.focused()).topmost_layer().is_none()
 }
 
 fn route_escape(state: &mut State, focused: Option<&str>) -> bool {
@@ -5509,6 +5544,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             })
             .on_key(escape_text_input)
             .build(&k)
+            .focus_return("query-grid")
             .key("query-grid-find");
         let query_find_previous = Button::new("Previous match")
             .variant(ButtonVariant::Neutral)
@@ -5625,6 +5661,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                             Some(query_header_timestamp_action),
                             Some(overlays),
                         ),
+                        true,
                     )
                     .grow(1.0)
                     .min_w(0.0)
@@ -6020,7 +6057,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     state.grid_find_text.replace_text(String::new());
                     state.grid_find_text.focused = false;
                     state.grid.set_find_query(String::new());
-                    tx.blur();
+                    tx.focus("browse-grid", false);
                 } else {
                     state.grid_find_visible = true;
                     state.grid_find_text.focused = true;
@@ -6112,6 +6149,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 Some(header_timestamp_action),
                 Some(overlays),
             ),
+            true,
         )
         .min_w(0.0)
         .min_h(0.0);
@@ -7789,8 +7827,8 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
         } else {
             kit.ty.body.mono()
         };
-        // Field actions stay hover-only: the value text is the content, the
-        // icons are tools. They keep their keys, so the keyboard still reaches them.
+        // Field actions rest faint so a focus ring is never hidden in a fully
+        // transparent subtree; hover or keyboard focus reveals them fully.
         let copy = IconButton::new(&rune_theme_opencode::icons::COPY)
             .variant(IconButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Small)
@@ -7801,7 +7839,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             })
             .build(kit)
             .key(format!("row-inspector-copy-{row_index}-{column}"))
-            .group_opacity(0.0, 1.0);
+            .group_opacity(0.35, 1.0);
         let capture = IconButton::new(&rune_theme_opencode::icons::PLUS_SMALL)
             .variant(IconButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Small)
@@ -7813,7 +7851,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             })
             .build(kit)
             .key(format!("row-inspector-capture-{row_index}-{column}"))
-            .group_opacity(0.0, 1.0);
+            .group_opacity(0.35, 1.0);
         use grid::inspector::InspectorValueStyle;
         let json_tree = cell.cached_json_tree.as_ref();
         let shows_raw = json_tree.is_some() && inspector_shows_raw(s, &cell.column_name);
@@ -19539,6 +19577,72 @@ mod escape_routing_runtime_tests {
         runtime.frame(1.0 / 60.0);
     }
 
+    fn running_query_scene() -> State {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let context = query::QueryContext {
+            profile_id: "fixture-profile".into(),
+            database: "fixture_database".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+        };
+        let outcome = state.query_model.controller.prepare_with_outcome(
+            &context,
+            "SELECT 1",
+            0,
+            query::StatementSelection::Current,
+            100,
+        );
+        assert!(matches!(outcome, query::RunOutcome::Dispatched(_)));
+        state
+    }
+
+    fn click_grid(runtime: &mut Runtime<State>, key: &str) {
+        click(runtime, key);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.focused && element.key.as_deref() == Some(key)),
+            "{key} must own the keyboard after a press"
+        );
+    }
+
+    #[test]
+    fn cancel_query_chords_work_from_the_results_grid() {
+        for event in [
+            KeyEvent {
+                key: Key::Command('.'),
+                mods: rune::Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            },
+            KeyEvent {
+                key: Key::Escape,
+                mods: Default::default(),
+            },
+        ] {
+            let mut runtime = mounted(running_query_scene());
+            click_grid(&mut runtime, "query-grid");
+
+            runtime.key(event);
+            runtime.frame(1.0 / 60.0);
+
+            assert!(
+                matches!(
+                    runtime.state.query_model.controller.state(),
+                    query::QueryConsoleState::Cancelled { .. }
+                ),
+                "the chord must leave Running"
+            );
+            assert!(runtime
+                .state
+                .query_model
+                .message
+                .starts_with("Stop requested"));
+        }
+    }
+
     #[test]
     fn mounted_escape_closes_only_the_top_scratchpad_layer() {
         let mut state = State::default();
@@ -19570,7 +19674,7 @@ mod escape_routing_runtime_tests {
     }
 
     #[test]
-    fn mounted_focused_search_escape_respects_swift_layer_priority() {
+    fn mounted_focused_search_escape_clears_the_field_before_any_panel() {
         let mut state = State::default();
         fixture_inspector_scene(&mut state);
         state.table_search.replace_text("invoice");
@@ -19580,11 +19684,35 @@ mod escape_routing_runtime_tests {
 
         press_escape(&mut runtime);
 
-        assert_eq!(runtime.state.table_search.text, "invoice");
-        assert!(runtime.state.inspector.is_none());
-        press_escape(&mut runtime);
         assert!(runtime.state.table_search.text.is_empty());
         assert_eq!(runtime.state.table_sidebar_highlight, None);
+        assert!(
+            runtime.state.inspector.is_some(),
+            "the search field's own clear never closes a panel behind it"
+        );
+
+        press_escape(&mut runtime);
+
+        assert_eq!(focused_keys(&runtime), vec!["browse-grid".to_string()]);
+        assert!(runtime.state.inspector.is_some());
+
+        // Same contract with the scratchpad open instead of the inspector.
+        let mut state = State::default();
+        fixture_inspector_scene(&mut state);
+        state.scratchpad_open = true;
+        state.table_search.replace_text("invoice");
+        let mut runtime = mounted(state);
+        click(&mut runtime, "table-search");
+
+        press_escape(&mut runtime);
+
+        assert!(runtime.state.table_search.text.is_empty());
+        assert!(runtime.state.scratchpad_open);
+
+        press_escape(&mut runtime);
+
+        assert_eq!(focused_keys(&runtime), vec!["browse-grid".to_string()]);
+        assert!(runtime.state.scratchpad_open);
     }
 
     #[test]
@@ -19695,6 +19823,15 @@ mod escape_routing_runtime_tests {
         assert_eq!(filter.value.as_deref(), Some(value.as_str()));
     }
 
+    fn focused_keys(runtime: &Runtime<State>) -> Vec<String> {
+        runtime
+            .elements()
+            .into_iter()
+            .filter(|element| element.focused)
+            .filter_map(|element| element.key)
+            .collect()
+    }
+
     #[test]
     fn escape_from_find_returns_focus_to_grid() {
         let mut state = State::default();
@@ -19707,13 +19844,59 @@ mod escape_routing_runtime_tests {
         press_escape(&mut runtime);
 
         assert!(!runtime.state.grid_find_visible);
-        let focused: Vec<String> = runtime
-            .elements()
-            .into_iter()
-            .filter(|element| element.focused)
-            .filter_map(|element| element.key)
-            .collect();
-        assert_eq!(focused, vec!["browse-grid".to_string()]);
+        assert_eq!(focused_keys(&runtime), vec!["browse-grid".to_string()]);
+
+        // The SQL results find restores the SQL results grid, never nothing.
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let mut runtime = mounted(state);
+        click(&mut runtime, "query-find-toggle");
+        click(&mut runtime, "query-grid-find");
+        assert!(runtime.state.query_find_text.focused);
+
+        press_escape(&mut runtime);
+
+        assert!(!runtime.state.query_find_visible);
+        assert_eq!(focused_keys(&runtime), vec!["query-grid".to_string()]);
+    }
+
+    #[test]
+    fn closing_find_with_its_toggle_returns_focus_to_the_grid() {
+        for (scene, toggle, find, grid) in [
+            (
+                fixture_grid_scene as fn(&mut State),
+                "browse-find-toggle",
+                "browse-grid-find",
+                "browse-grid",
+            ),
+            (
+                fixture_sql_scene as fn(&mut State),
+                "query-find-toggle",
+                "query-grid-find",
+                "query-grid",
+            ),
+        ] {
+            let mut state = State::default();
+            scene(&mut state);
+            let mut runtime = mounted(state);
+            click(&mut runtime, toggle);
+            click(&mut runtime, find);
+            assert!(
+                runtime
+                    .elements()
+                    .iter()
+                    .any(|element| element.focused && element.path.contains(find)),
+                "{find} must own the keyboard"
+            );
+
+            click(&mut runtime, toggle);
+
+            assert_eq!(
+                focused_keys(&runtime),
+                vec![grid.to_string()],
+                "{toggle} must hand focus back to {grid}"
+            );
+        }
     }
 
     #[test]
@@ -19724,20 +19907,75 @@ mod escape_routing_runtime_tests {
         let mut runtime = mounted(state);
         let id = runtime.state.filter_editor.rows[0].id;
         click(&mut runtime, &format!("filter-value-{id}"));
+        for (index, ch) in "invoice".chars().enumerate() {
+            runtime.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Default::default(),
+            });
+            runtime.frame((index + 1) as f64 / 60.0);
+        }
+        assert_eq!(
+            runtime.state.filter_editor.row(id).unwrap().value_edit.text,
+            "invoice"
+        );
 
         press_escape(&mut runtime);
 
         assert!(
-            runtime.state.filter_editor_expanded,
-            "the filter editor stays mounted; Escape only releases the field"
+            runtime
+                .state
+                .filter_editor
+                .row(id)
+                .unwrap()
+                .value_edit
+                .text
+                .is_empty(),
+            "the first Escape clears the value"
         );
-        let focused: Vec<String> = runtime
-            .elements()
-            .into_iter()
-            .filter(|element| element.focused)
-            .filter_map(|element| element.key)
-            .collect();
-        assert!(focused.is_empty(), "no element keeps focus: {focused:?}");
+        assert!(
+            runtime.state.filter_editor_expanded,
+            "the filter editor stays mounted"
+        );
+        assert!(
+            runtime.elements().iter().any(|element| element.focused),
+            "the field keeps focus until it is empty"
+        );
+
+        press_escape(&mut runtime);
+
+        assert_eq!(focused_keys(&runtime), vec!["browse-grid".to_string()]);
+        assert!(runtime.state.filter_editor_expanded);
+    }
+
+    #[test]
+    fn escape_from_goto_line_clears_then_returns_to_the_editor() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let mut runtime = mounted(state);
+        click(&mut runtime, "query-goto-line");
+        for (index, ch) in "12".chars().enumerate() {
+            runtime.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Default::default(),
+            });
+            runtime.frame((index + 1) as f64 / 60.0);
+        }
+        assert_eq!(runtime.state.query_model.goto_line.text, "12");
+
+        press_escape(&mut runtime);
+
+        assert!(runtime.state.query_model.goto_line.text.is_empty());
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.focused && element.path.contains("query-goto-line")),
+            "an emptied field keeps focus until the next Escape"
+        );
+
+        press_escape(&mut runtime);
+
+        assert_eq!(focused_keys(&runtime), vec!["sql-editor".to_string()]);
     }
 
     #[test]

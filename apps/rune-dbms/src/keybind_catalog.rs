@@ -8,6 +8,17 @@
 //! read from `CATALOG` directly, the drift test is the guard that keeps the two
 //! from diverging silently.
 
+/// The keyboard context-menu gesture: the Menu key, or Shift+F10.
+pub fn is_context_menu_key(event: &rune::KeyEvent) -> bool {
+    let m = event.mods;
+    let plain = !m.cmd && !m.ctrl && !m.alt && !m.logo;
+    match event.key {
+        rune::Key::ContextMenu => plain,
+        rune::Key::Function(10) => plain && m.shift,
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Chord {
     pub ctrl: bool,
@@ -106,6 +117,8 @@ fn display_key(key: &str) -> String {
         "right" => "→".into(),
         "left" => "←".into(),
         "-" => "−".into(),
+        "f10" => "F10".into(),
+        "menu" => "Menu".into(),
         single if single.len() == 1 && single.as_bytes()[0].is_ascii_alphabetic() => {
             (single.as_bytes()[0] as char)
                 .to_ascii_uppercase()
@@ -268,6 +281,22 @@ pub static CATALOG: &[Keybind] = &[
         detail: "Move to the next or previous tab.",
         source: "main.rs",
         probe: "tabs_host::switch_by_cycle",
+    },
+    Keybind {
+        action: "Open context menu",
+        chords: &[Chord::plain("menu"), Chord { shift: true, ..Chord::plain("f10") }],
+        route: Route::Global,
+        detail: "Open the focused grid cell, tab or connection card menu.",
+        source: "grid.rs",
+        probe: "fn grid_context_menu_key",
+    },
+    Keybind {
+        action: "Move tab",
+        chords: &[Chord::cmd_shift("["), Chord::cmd_shift("]")],
+        route: Route::Global,
+        detail: "Move the focused tab one position left or right.",
+        source: "tabs_view.rs",
+        probe: "fn tab_reorder_delta",
     },
     Keybind {
         action: "Toggle scratchpad",
@@ -578,9 +607,9 @@ pub static CATALOG: &[Keybind] = &[
         action: "Cancel running query",
         chords: &[Chord::plain("escape"), Chord::cmd(".")],
         route: Route::SqlConsole,
-        detail: "Stop the query when no popup owns Escape.",
-        source: "query_view.rs",
-        probe: "QueryConsoleState::Running",
+        detail: "Stop the query from anywhere in the console when no popup or panel owns the key.",
+        source: "main.rs",
+        probe: "fn query_cancel_ready",
     },
     Keybind {
         action: "Save snippet name",
@@ -774,6 +803,8 @@ mod tests {
             "toast_host.rs" => include_str!("toast_host.rs"),
             "cell_editor_view.rs" => include_str!("cell_editor_view.rs"),
             "filter_editor_view.rs" => include_str!("filter_editor_view.rs"),
+            "grid.rs" => include_str!("grid.rs"),
+            "tabs_view.rs" => include_str!("tabs_view.rs"),
             other => panic!("catalog references unknown source file: {other}"),
         }
     }
@@ -936,6 +967,33 @@ mod tests {
                 entry.action
             );
         }
+    }
+
+    #[test]
+    fn context_menu_gesture_is_the_menu_key_or_shift_f10() {
+        let event = |key, mods| rune::KeyEvent { key, mods };
+        assert!(is_context_menu_key(&event(
+            rune::Key::ContextMenu,
+            rune::Mods::default()
+        )));
+        assert!(is_context_menu_key(&event(
+            rune::Key::Function(10),
+            rune::Mods {
+                shift: true,
+                ..rune::Mods::default()
+            }
+        )));
+        assert!(!is_context_menu_key(&event(
+            rune::Key::Function(10),
+            rune::Mods::default()
+        )));
+        assert!(!is_context_menu_key(&event(
+            rune::Key::ContextMenu,
+            rune::Mods {
+                cmd: true,
+                ..rune::Mods::default()
+            }
+        )));
     }
 
     #[test]

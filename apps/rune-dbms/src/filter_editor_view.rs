@@ -256,8 +256,37 @@ fn value_shortcut<H: FilterEditorHost>(
 ) -> bool {
     let mods = event.mods;
     if event.key == Key::Escape && mods == Default::default() {
-        // Escape releases the field; the editor itself stays mounted.
-        tx.blur();
+        // One contract for every text field: Escape first clears what the
+        // field holds, then a second press releases focus to the grid. The
+        // editor itself stays mounted.
+        let filled = h.filter_editor().row(id).is_some_and(|row| {
+            let edit = if second_value {
+                &row.second_value_edit
+            } else {
+                &row.value_edit
+            };
+            !edit.text.is_empty()
+        });
+        if filled {
+            if let Some(row) = h.filter_editor_mut().row_mut(id) {
+                let edit = if second_value {
+                    &mut row.second_value_edit
+                } else {
+                    &mut row.value_edit
+                };
+                edit.replace_text(String::new());
+            }
+            return true;
+        }
+        if let Some(row) = h.filter_editor_mut().row_mut(id) {
+            let edit = if second_value {
+                &mut row.second_value_edit
+            } else {
+                &mut row.value_edit
+            };
+            edit.focused = false;
+        }
+        tx.focus("browse-grid", false);
         return true;
     }
     // The global Command-Backspace "clear all filters" chord cannot win while a

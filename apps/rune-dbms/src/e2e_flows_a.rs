@@ -877,3 +877,120 @@ fn clicking_behind_dialog_does_not_select_sidebar() {
     );
     harness.assert_mounted("profile-editor-panel", "group");
 }
+
+fn menu_items(h: &Harness) -> Vec<String> {
+    h.elements()
+        .into_iter()
+        .filter(|element| element.role == "menuitem")
+        .filter_map(|element| element.label)
+        .collect()
+}
+
+#[test]
+fn e2e_keyboard_context_menu_opens_the_grid_and_tab_menus() {
+    let mut h = Harness::fixture();
+    h.click_key("browse-grid");
+    h.settle(2);
+    assert!(h.find("browse-grid").focused, "the grid owns the keyboard");
+
+    h.chord(
+        Key::Function(10),
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    h.settle(2);
+    assert!(
+        !menu_items(&h).is_empty(),
+        "Shift+F10 mounts the grid cell menu"
+    );
+
+    h.key(Key::Escape);
+    h.settle(2);
+    h.chord(Key::ContextMenu, Mods::default());
+    h.settle(2);
+    assert!(
+        !menu_items(&h).is_empty(),
+        "the Menu key mounts the grid cell menu"
+    );
+
+    h.key(Key::Escape);
+    h.settle(2);
+    let tab_id = tabs_host::active_tab_id(&h.rt.state);
+    h.click_key(&format!("context-tab-{tab_id}"));
+    h.settle(2);
+    h.chord(Key::ContextMenu, Mods::default());
+    h.settle(2);
+    assert!(
+        menu_items(&h).iter().any(|item| item == "Move Right"),
+        "the Menu key mounts the focused tab's menu"
+    );
+}
+
+#[test]
+fn e2e_keyboard_context_menu_opens_the_connection_card_menu() {
+    let mut state = connections::fixture_state();
+    state.saved_session = None;
+    let mut h = Harness::new(state);
+    h.settle(2);
+    assert!(h.has("quick-connect-card-0"));
+    h.rt.update(|_, tx| tx.focus("quick-connect-card-0", true));
+    h.settle(2);
+
+    h.chord(
+        Key::Function(10),
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    h.settle(2);
+
+    assert!(
+        menu_items(&h).iter().any(|item| item == "Edit Connection"),
+        "Shift+F10 mounts the card's action menu: {:?}",
+        menu_items(&h)
+    );
+}
+
+#[test]
+fn e2e_tab_reorder_chords_move_the_focused_tab() {
+    let mut h = Harness::fixture();
+    h.click_key("add-context-tab");
+    h.settle(2);
+    let before: Vec<String> =
+        h.rt.state
+            .tabs
+            .as_ref()
+            .expect("tabs")
+            .tabs()
+            .iter()
+            .map(|tab| tab.id.clone())
+            .collect();
+    assert!(before.len() >= 2, "two tabs to swap");
+    h.click_key(&format!("context-tab-{}", before[0]));
+    h.settle(2);
+
+    h.chord(
+        Key::Command(']'),
+        Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    h.settle(2);
+
+    let after: Vec<String> =
+        h.rt.state
+            .tabs
+            .as_ref()
+            .expect("tabs")
+            .tabs()
+            .iter()
+            .map(|tab| tab.id.clone())
+            .collect();
+    assert_eq!(after[0], before[1], "Cmd-Shift-] moves the tab right");
+    assert_eq!(after[1], before[0]);
+}

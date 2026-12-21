@@ -159,9 +159,14 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
         .center_y()
         .px(10.0);
 
-    for item in items.iter().take(MAX_VISIBLE_TABS) {
+    for (tab_index, item) in items.iter().take(MAX_VISIBLE_TABS).enumerate() {
         let id = item.id.clone();
         let active = id == active_id;
+        let menu_anchor = tab_bounds
+            .get(tab_index)
+            .and_then(|rect| *rect)
+            .map(|rect| [rect[0] + 8.0, rect[1] + rect[3]])
+            .unwrap_or([0.0, 0.0]);
         // The connection's color owns the tab's accent when it has one; a tab
         // without a connection color keeps the shell's accent.
         let tag_color = item
@@ -202,6 +207,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
         };
 
         let tab_id = item.id.clone();
+        let key_tab_id = item.id.clone();
         let mut tab = col()
             .key(format!("context-tab-{}", item.id))
             .h(TAB_HEIGHT)
@@ -222,7 +228,9 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
             .role("tab")
             .focusable(true)
             .focus_selected(active)
-            .on_key(handle_key::<H>)
+            .on_key(move |host: &mut H, event, tx| {
+                handle_tab_key(host, &key_tab_id, menu_anchor, event, tx)
+            })
             .label(label.clone())
             .help(help)
             .on_press_tx({
@@ -416,6 +424,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
                 )
                 .item(
                     MenuItem::new("Move Left")
+                        .shortcut("⌘⇧[")
                         .disabled(index == 0)
                         .on_select_tx(move |host: &mut H, _| {
                             host.tabs_view_state_mut().context_menu = None;
@@ -424,6 +433,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
                 )
                 .item(
                     MenuItem::new("Move Right")
+                        .shortcut("⌘⇧]")
                         .disabled(index + 1 >= count)
                         .on_select_tx(move |host: &mut H, _| {
                             host.tabs_view_state_mut().context_menu = None;
@@ -460,7 +470,72 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
         .pb(crate::theme::size::titlebar_strip_bottom)
 }
 
-fn handle_key<H: TabsViewHost>(host: &mut H, event: &KeyEvent, _: &mut Tx) -> bool {
+/// Moves tab `id` one slot in `delta`'s direction among the visible tabs.
+fn reorder_tab<H: TabsViewHost>(host: &mut H, id: &str, delta: isize) {
+    let items = host
+        .tabs_view_items()
+        .iter()
+        .take(MAX_VISIBLE_TABS)
+        .collect::<Vec<_>>();
+    let Some(current) = items.iter().position(|item| item.id == id) else {
+        return;
+    };
+    let destination = if delta < 0 {
+        current.checked_sub(1)
+    } else {
+        (current + 1 < items.len()).then_some(current + 1)
+    };
+    if let Some(destination) = destination {
+        host.tabs_view_reorder(id, destination);
+    }
+}
+
+/// Cmd-Shift-[ / Cmd-Shift-] reorder the tab, by the shifted character a
+/// layout types or by the physical bracket key.
+fn tab_reorder_delta(event: &KeyEvent, tx: &Tx) -> Option<isize> {
+    let m = event.mods;
+    if !m.cmd || !m.shift || m.alt || m.ctrl || m.logo {
+        return None;
+    }
+    match event.key {
+        Key::Command('[') | Key::Command('{') => Some(-1),
+        Key::Command(']') | Key::Command('}') => Some(1),
+        _ => match tx.physical_key() {
+            Some(rune::PhysicalKeyCode::BracketLeft) => Some(-1),
+            Some(rune::PhysicalKeyCode::BracketRight) => Some(1),
+            _ => None,
+        },
+    }
+}
+
+/// One tab's keys: its own context menu first, then the strip-wide shortcuts.
+fn handle_tab_key<H: TabsViewHost>(
+    host: &mut H,
+    tab_id: &str,
+    anchor: [f32; 2],
+    event: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    if crate::keybind_catalog::is_context_menu_key(event) {
+        host.tabs_view_state_mut().context_menu = Some(TabContextMenuState {
+            tab_id: tab_id.to_owned(),
+            point: anchor,
+        });
+        return true;
+    }
+    if let Some(delta) = tab_reorder_delta(event, tx) {
+        reorder_tab(host, tab_id, delta);
+        return true;
+    }
+    handle_key(host, event, tx)
+}
+
+fn handle_key<H: TabsViewHost>(host: &mut H, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if let Some(delta) = tab_reorder_delta(event, tx) {
+        let active = host.tabs_view_active_id().to_owned();
+        reorder_tab(host, &active, delta);
+        return true;
+    }
     if event.is_command('t') {
         if host.tabs_view_can_add() && host.tabs_view_items().len() < MAX_VISIBLE_TABS {
             host.tabs_view_add();

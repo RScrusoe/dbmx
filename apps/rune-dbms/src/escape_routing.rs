@@ -63,6 +63,10 @@ impl State {
             (Layer::CommandPalette, self.command_palette_presented),
             (Layer::CellInspector, self.cell_inspector_presented),
             (Layer::SqlCompletion, self.sql_completion_presented),
+            // A focused text field owns Escape above panels it does not
+            // belong to: its first press clears the field, never a panel
+            // behind it.
+            (Layer::TableSearch, self.table_search_focused),
             (Layer::GridFind, self.grid_find_presented),
             (
                 Layer::ScratchpadClearConfirmation,
@@ -70,7 +74,6 @@ impl State {
             ),
             (Layer::Scratchpad, self.scratchpad_presented),
             (Layer::RowDetail, self.row_detail_presented),
-            (Layer::TableSearch, self.table_search_focused),
         ]
         .into_iter()
         .find_map(|(layer, presented)| presented.then_some(layer))

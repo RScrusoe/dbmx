@@ -816,13 +816,21 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
         .width(Some(112.0))
         .plain()
         .on_edit(|host: &mut H| &mut host.query_model_mut().goto_line)
-        .on_key(|host: &mut H, event, _| match event.key {
+        .on_key(|host: &mut H, event, tx| match event.key {
             Key::Enter => {
                 goto_editor_line(host);
                 true
             }
+            // One contract for every text field: Escape first clears what the
+            // field holds, then a second press releases focus to the editor.
             Key::Escape => {
-                host.query_model_mut().goto_line.replace_text("");
+                let field = &mut host.query_model_mut().goto_line;
+                if !field.text.is_empty() {
+                    field.replace_text("");
+                } else {
+                    field.focused = false;
+                    tx.focus("sql-editor", false);
+                }
                 true
             }
             _ => false,
@@ -1979,6 +1987,12 @@ fn toggle_plan_visible<H: QueryConsoleHost>(host: &mut H) {
     host.query_model_mut()
         .controller
         .set_explain_visible(visible);
+}
+
+/// Stops the running query from the window-level shortcut, whatever control
+/// owns focus. The editor's own handler still runs first for its keys.
+pub fn stop_running_query(host: &mut impl QueryConsoleHost) {
+    stop(host)
 }
 
 fn stop<H: QueryConsoleHost>(host: &mut H) {

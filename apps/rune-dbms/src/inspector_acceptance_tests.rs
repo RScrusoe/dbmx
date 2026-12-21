@@ -505,3 +505,56 @@ fn mounted_inspector_two_mode_json_flow_keeps_selectable_copy_and_no_type_chip()
         .as_deref()
         .is_some_and(|key| key.starts_with("row-inspector-type-"))));
 }
+
+#[test]
+fn keyboard_focus_reveals_field_actions_and_keeps_their_labels() {
+    let mut state = State::default();
+    fixture_inspector_scene(&mut state);
+    let mut rt = rune::Runtime::new(state, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let key = rt
+        .elements()
+        .into_iter()
+        .find_map(|e| e.key.filter(|k| k.starts_with("row-inspector-copy-")))
+        .expect("copy action mounted");
+    assert!(
+        element(&rt, &key).opacity >= 0.3,
+        "a resting action stays faintly visible so its focus ring is never hidden"
+    );
+    let mut reached = false;
+    for _ in 0..400 {
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Tab,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        if rt
+            .elements()
+            .iter()
+            .any(|e| e.focused && e.key.as_deref() == Some(key.as_str()))
+        {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab must reach {key}");
+    let copy = element(&rt, &key);
+    assert!(
+        copy.focused,
+        "focus must land on {key}, got {:?}",
+        rt.elements()
+            .into_iter()
+            .filter(|e| e.focused)
+            .map(|e| e.key)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        copy.opacity, 1.0,
+        "a focused action must not stay hover-only transparent"
+    );
+    let tree = rt.accessibility_json().to_string();
+    assert!(
+        tree.contains("Copy value"),
+        "the a11y tree keeps the action's label"
+    );
+}

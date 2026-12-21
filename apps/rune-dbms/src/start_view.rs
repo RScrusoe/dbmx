@@ -236,7 +236,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if s.database.is_some() || s.route == Route::Sql {
         workspace_content(s, cx, &mut overlays)
     } else {
-        connections::landing(s, k, columns)
+        connections::landing(s, cx, k, columns)
     };
     let sidebar = if s.database.is_some() {
         table_sidebar(s, k)

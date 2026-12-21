@@ -939,7 +939,7 @@ pub fn sidebar(state: &State, cx: &mut Cx<State>, kit: &Kit, layer: &mut Vec<El>
     sidebar
 }
 
-pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
+pub fn landing(state: &State, cx: &Cx<State>, kit: &Kit, columns: usize) -> El {
     let colors = StartColors::new(kit);
     let destinations = available_destinations(&state.profiles, &state.quick_connects);
     let first_run = state.quick_connects_loaded && state.profiles.is_empty();
@@ -1134,6 +1134,7 @@ pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
                         profile,
                         row_index * columns + column_index,
                         state.quick_connect_pending.is_some(),
+                        cx,
                         kit,
                         colors,
                     )
@@ -1188,6 +1189,7 @@ fn destination_card(
     profile: &ConnectionProfileRecord,
     index: usize,
     is_opening: bool,
+    cx: &Cx<State>,
     kit: &Kit,
     colors: StartColors,
 ) -> El {
@@ -1201,6 +1203,11 @@ fn destination_card(
     let saved_for_mouse = destination.clone();
     let saved_for_key = destination.clone();
     let menu_profile_id = profile.id.clone();
+    let key_menu_profile_id = profile.id.clone();
+    let menu_anchor = cx
+        .window_layout(&format!("quick-connect-card-{index}"))
+        .map(|rect| [rect[0] + 8.0, rect[1] + rect[3]])
+        .unwrap_or([0.0, 0.0]);
     col()
         .key(format!("quick-connect-card-{index}"))
         .w_full()
@@ -1227,6 +1234,10 @@ fn destination_card(
         })
         .focusable(true)
         .on_key(move |state: &mut State, event, _| {
+            if crate::keybind_catalog::is_context_menu_key(event) {
+                profile_actions_host::toggle_menu(state, key_menu_profile_id.clone(), menu_anchor);
+                return true;
+            }
             let activate = match &event.key {
                 Key::Enter => true,
                 Key::Text(value) => value == " ",

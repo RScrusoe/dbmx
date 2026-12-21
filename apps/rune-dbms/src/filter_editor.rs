@@ -693,6 +693,9 @@ impl FilterEditorModel {
         }
         self.validation = None;
     }
+    pub fn row(&self, id: u64) -> Option<&FilterRow> {
+        self.rows.iter().find(|r| r.id == id)
+    }
     pub fn row_mut(&mut self, id: u64) -> Option<&mut FilterRow> {
         self.rows.iter_mut().find(|r| r.id == id)
     }

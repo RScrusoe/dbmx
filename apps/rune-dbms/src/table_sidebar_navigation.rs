@@ -503,7 +503,20 @@ pub(super) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub(super) fn on_search_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(event.key, Key::Escape) {
-        return crate::route_escape(state, tx.focused());
+        // One contract for every text field: Escape first clears what the
+        // field holds, then a second press releases focus to the surface.
+        if !state.table_search.text.is_empty() {
+            state.table_search.replace_text(String::new());
+            state.table_sidebar_highlight = None;
+            return true;
+        }
+        if state.table_sidebar_highlight.is_some() {
+            state.table_sidebar_highlight = None;
+            return true;
+        }
+        state.table_search.focused = false;
+        tx.focus("browse-grid", false);
+        return true;
     }
     handle_key(state, event, tx)
 }

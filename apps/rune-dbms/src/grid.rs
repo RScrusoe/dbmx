@@ -1960,21 +1960,14 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
             }
             state.grid_state_mut().header_menu = None;
             state.grid_state_mut().cell_menu = None;
-            if (0.0..30.0).contains(&event.y) {
+            if (0.0..grid_style.header_height).contains(&event.y) {
                 let column = header_column_at(state.grid_state(), event.x);
                 if let Some(column) = column {
-                    state.grid_state_mut().header_menu = Some((column, (event.x, event.y)));
+                    open_header_menu(state, column, (event.x, event.y));
                 }
-            } else if let (Some(_), Some((row, column))) =
-                (on_cell_intent, state.grid_state().hovered_cell)
-            {
-                if let Some(target) = cell_menu::target_at(state.grid_state(), row, column) {
-                    if let Some(id) = state.grid_state().row_id(row).map(str::to_owned) {
-                        if !state.grid_state().table_state().is_selected(&id) {
-                            state.grid_state_mut().table_state_mut().select(id);
-                        }
-                    }
-                    state.grid_state_mut().cell_menu = Some((target, (event.x, event.y)));
+            } else if on_cell_intent.is_some() {
+                if let Some((row, column)) = state.grid_state().hovered_cell {
+                    open_cell_menu(state, row, column, (event.x, event.y));
                 }
             }
         });
@@ -2390,6 +2383,76 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
     }
 }
 
+/// Opens the column header menu for `column` at a table-local point.
+fn open_header_menu<S: GridStateAccess>(state: &mut S, column: usize, point: (f32, f32)) {
+    let grid = state.grid_state_mut();
+    grid.header_menu = Some((column, point));
+    grid.cell_menu = None;
+}
+
+/// Opens the exact-cell menu for `row`/`column` at a table-local point,
+/// selecting the row first so the menu acts on what the keyboard cursor shows.
+fn open_cell_menu<S: GridStateAccess>(
+    state: &mut S,
+    row: usize,
+    column: usize,
+    point: (f32, f32),
+) -> bool {
+    let grid = state.grid_state_mut();
+    let Some(target) = cell_menu::target_at(grid, row, column) else {
+        return false;
+    };
+    if let Some(id) = grid.row_id(row).map(str::to_owned) {
+        if !grid.table_state().is_selected(&id) {
+            grid.table_state_mut().select(id);
+        }
+    }
+    grid.cell_menu = Some((target, point));
+    grid.header_menu = None;
+    true
+}
+
+/// The cell a keyboard menu acts on: the table's cursor row and the selected
+/// (else hovered, else first) column.
+fn focused_menu_cell(grid: &GridState) -> Option<(usize, usize)> {
+    let row = grid
+        .table_state()
+        .cursor()
+        .and_then(|id| row_index_for_id(grid, id))
+        .or_else(|| grid.selected_row_indices().first().copied())?;
+    let column = grid
+        .selected_column()
+        .or_else(|| {
+            grid.hovered_cell
+                .filter(|(hovered_row, _)| *hovered_row == row)
+                .map(|(_, column)| column)
+        })
+        .unwrap_or(0);
+    (column < grid.column_count()).then_some((row, column))
+}
+
+/// Shift+F10 / the Menu key on the focused grid opens the same menu the
+/// secondary click does, targeted at the keyboard cursor instead of the pointer.
+fn grid_context_menu_key<S: GridStateAccess>(
+    state: &mut S,
+    event: &rune::KeyEvent,
+    cell_menu_enabled: bool,
+    first_row_y: f32,
+) -> bool {
+    if !crate::keybind_catalog::is_context_menu_key(event) {
+        return false;
+    }
+    let Some((row, column)) = focused_menu_cell(state.grid_state()) else {
+        return false;
+    };
+    if cell_menu_enabled {
+        open_cell_menu(state, row, column, (12.0, first_row_y))
+    } else {
+        open_header_menu(state, column, (12.0, 8.0));
+        true
+    }
+}
+
 /// The visible column under a table-local x, from the same widths the table draws.
 fn header_column_at(grid: &GridState, x: f32) -> Option<usize> {
     let mut right = 0.0;
@@ -2412,12 +2475,23 @@ fn header_column_at(grid: &GridState, x: f32) -> Option<usize> {
 /// Scrolls a built grid sideways while `key` (focus target, `role("grid")`) stays on the
 /// table itself. The header and body live in one table subtree, so they move together, and
 /// table-local pointer x already includes the offset.
-pub fn horizontal_scroll(key: &'static str, state: &impl GridStateAccess, table: El) -> El {
+pub fn horizontal_scroll<S: GridStateAccess + 'static>(
+    key: &'static str,
+    state: &S,
+    table: El,
+    cell_menu_enabled: bool,
+) -> El {
     rune::col()
         .key(format!("{key}-hscroll"))
         .role("none")
         .scroll_x()
         .scroll_edge_fade(12.0)
+        // The table root owns focus; this ancestor sees only the keys the
+        // table passed on, so the Menu key can open its menu without
+        // replacing the table's own key handler.
+        .on_key(move |state: &mut S, event, _tx| {
+            grid_context_menu_key(state, event, cell_menu_enabled, 40.0)
+        })
         // The table reveals keyboard-selected rows in the scope its TableState
         // names. `key` renames the table root, so that scope stays an ancestor.
         .child(
@@ -5107,7 +5181,7 @@ mod tests {
                     .min_h(0.0)
                     .child(el().w(180.0).h_full().child(text("Tables")))
                     .child(
-                        horizontal_scroll("browse-grid", state, activation_view(state, cx))
+                        horizontal_scroll("browse-grid", state, activation_view(state, cx), false)
                             .grow(1.0)
                             .min_w(0.0)
                             .h_full(),
