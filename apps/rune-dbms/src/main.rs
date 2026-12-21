@@ -3271,6 +3271,12 @@ fn expand_filter_editor(s: &mut State) {
     s.filter_editor.focus_selected_row();
 }
 
+/// Jump straight into the first filter row's value, wherever focus was.
+fn focus_first_filter_value(s: &mut State) {
+    s.filter_editor_expanded = true;
+    s.filter_editor.focus_first_value();
+}
+
 /// Drop every applied filter, reseed the default row and refetch.
 fn clear_filter_editor(s: &mut State) {
     s.browse.filters.clear();
@@ -4289,6 +4295,19 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         && event.is_command('l')
     {
         expand_filter_editor(s);
+        return true;
+    }
+    // Cmd-Shift-F lands in the first filter value instead of the grid find.
+    if s.route == Route::Browse
+        && s.table.is_some()
+        && !modal_open
+        && event.mods.cmd
+        && event.mods.shift
+        && !event.mods.ctrl
+        && !event.mods.alt
+        && event.is_command('f')
+    {
+        focus_first_filter_value(s);
         return true;
     }
     // Cmd-Backspace clears every filter. Inside a filter field it still wins,
@@ -7336,14 +7355,21 @@ fn inspector_shows_raw(state: &State, column_name: &str) -> bool {
         && presentation.raw_columns.contains(column_name)
 }
 
+/// Row-stepping glyphs; the theme ships only the down chevron.
+static CHEVRON_UP: rune::Icon = rune::Icon {
+    name: "chevron-up",
+    view: 16.0,
+    body: r#"<path d="M5 9.5L8 6.5L11 9.5" stroke="currentColor"/>"#,
+};
+static CHEVRON_DOWN: rune::Icon = rune::Icon {
+    name: "chevron-down",
+    view: 16.0,
+    body: r#"<path d="M5 6.5L8 9.5L11 6.5" stroke="currentColor"/>"#,
+};
+
 fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &rune_kit::Kit) -> El {
     let width = inspector_width(s.inspector_width);
     let row_index = inspector.row_index;
-    let row_number = s.browse.offset + row_index as u64 + 1;
-    let header_title = match inspector.primary_key_value() {
-        Some(pk) => format!("{} · {pk}", s.table.as_deref().unwrap_or("table")),
-        None => s.table.clone().unwrap_or_default(),
-    };
     let mut panel = col()
         .key("row-inspector")
         .w(width)
@@ -7352,18 +7378,14 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
         .focus_return("browse-grid")
         .fill(kit.c.bg_base);
 
-    let previous = Button::new("Previous")
-        .variant(ButtonVariant::Ghost)
-        .control_size(rune_kit::ControlSize::Small)
-        .disabled(row_index == 0)
-        .on_press(move |state: &mut State| walk_inspector_row(state, -1))
-        .build(kit);
-    let next = Button::new("Next")
-        .variant(ButtonVariant::Ghost)
-        .control_size(rune_kit::ControlSize::Small)
-        .disabled(row_index + 1 >= s.grid.row_count())
-        .on_press(move |state: &mut State| walk_inspector_row(state, 1))
-        .build(kit);
+    let footer_previous = inspector_walk_button(kit, -1, &CHEVRON_UP, "Previous", row_index == 0);
+    let footer_next = inspector_walk_button(
+        kit,
+        1,
+        &CHEVRON_DOWN,
+        "Next",
+        row_index + 1 >= s.grid.row_count(),
+    );
     let copy_row = IconButton::new(&rune_theme_opencode::icons::COPY)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(rune_kit::ControlSize::Small)
@@ -7386,38 +7408,21 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             .py(8.0)
             .gap(4.0)
             .center_y()
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(1.0)
-                    .child(
-                        text(header_title)
-                            .key("row-inspector-header-table")
-                            .w_full()
-                            .min_w(0.0)
-                            .truncate_middle()
-                            .font(kit.ty.ui_medium)
-                            .color(kit.c.text_base),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .min_w(0.0)
-                            .gap(6.0)
-                            .center_y()
-                            .child(
-                                text(format!("Row {row_number}"))
-                                    .key("row-inspector-header-row")
-                                    .min_w(0.0)
-                                    .truncate()
-                                    .font(kit.ty.small.mono())
-                                    .color(kit.c.text_muted),
-                            )
-                            .child(inspector_walk_button(kit, -1, "↑", "Previous row"))
-                            .child(inspector_walk_button(kit, 1, "↓", "Next row")),
-                    ),
-            )
+            .child(inspector_walk_button(
+                kit,
+                -1,
+                &CHEVRON_UP,
+                "Previous row",
+                row_index == 0,
+            ))
+            .child(inspector_walk_button(
+                kit,
+                1,
+                &CHEVRON_DOWN,
+                "Next row",
+                row_index + 1 >= s.grid.row_count(),
+            ))
+            .child(spacer())
             .child(copy_row)
             .child(close),
     );
@@ -7743,10 +7748,10 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             .padding(8.0)
             .center_y()
             .gap(4.0)
-            .child(previous)
+            .child(footer_previous.key("row-inspector-footer-walk-previous"))
             .child(text("Walk rows").font(kit.ty.small).color(kit.c.text_muted))
             .child(spacer())
-            .child(next),
+            .child(footer_next.key("row-inspector-footer-walk-next")),
     )
 }
 
@@ -7764,44 +7769,27 @@ fn walk_inspector_row(s: &mut State, delta: isize) {
     s.grid.table_state_mut().select(identity);
 }
 
-/// Keycap-styled walk control beside the row number. It mirrors the arrow-key
-/// shortcut and stays clickable, so the hint is also the button.
-fn inspector_walk_button(kit: &rune_kit::Kit, delta: isize, glyph: &str, label: &str) -> El {
-    row()
+/// Walk control that mirrors the arrow-key shortcut and stays clickable.
+fn inspector_walk_button(
+    kit: &rune_kit::Kit,
+    delta: isize,
+    icon: &'static rune::Icon,
+    label: &str,
+    disabled: bool,
+) -> El {
+    IconButton::new(icon)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(rune_kit::ControlSize::Small)
+        .label(label)
+        .help(label)
+        .disabled(disabled)
+        .on_press(move |state: &mut State| walk_inspector_row(state, delta))
+        .build(kit)
         .key(if delta < 0 {
             "row-inspector-walk-previous"
         } else {
             "row-inspector-walk-next"
         })
-        .min_w(14.0)
-        .h(14.0)
-        .px(4.0)
-        .center()
-        .radius(2.0)
-        .fill(kit.c.layer_03)
-        .cursor(Cursor::Pointer)
-        .role("button")
-        .focusable(true)
-        .label(label)
-        .help(label)
-        .on_key(
-            move |state: &mut State, event: &rune::KeyEvent, _: &mut Tx| {
-                if event.key == rune::Key::Enter {
-                    walk_inspector_row(state, delta);
-                    return true;
-                }
-                false
-            },
-        )
-        .on_press(move |state: &mut State| walk_inspector_row(state, delta))
-        .child(
-            text(glyph)
-                .font(TextStyle {
-                    line_height: 11.0,
-                    ..kit.ty.small_medium
-                })
-                .color(kit.c.text_muted),
-        )
 }
 
 fn open_grid_cell(s: &mut State, row: usize, column: usize, _tx: &mut Tx) {
@@ -9832,7 +9820,7 @@ mod tests {
                     e.rect
                 );
             }
-            for label in ["Copy JSON", "Close", "Previous", "Next"] {
+            for label in ["Copy JSON", "Close"] {
                 let e = rt
                     .elements()
                     .into_iter()
@@ -9841,6 +9829,22 @@ mod tests {
                 assert!(
                     e.visible[2] > 0.0 && e.visible[3] > 0.0,
                     "{label} must remain visible at {width}"
+                );
+            }
+            for key in [
+                "row-inspector-walk-previous",
+                "row-inspector-walk-next",
+                "row-inspector-footer-walk-previous",
+                "row-inspector-footer-walk-next",
+            ] {
+                let e = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key} must stay mounted at {width}"));
+                assert!(
+                    e.visible[2] > 0.0 && e.visible[3] > 0.0,
+                    "{key} must remain visible at {width}"
                 );
             }
         }
@@ -10753,7 +10757,7 @@ mod tests {
             .any(|e| e.key.as_deref() == Some("row-inspector-json-text-4")));
 
         pick(&mut rt, "Raw");
-        click_labeled_in(&mut rt, "Next", "row-inspector-footer");
+        click_element(&mut rt, "row-inspector-footer-walk-next");
         assert_eq!(
             modes(&rt),
             ["Raw", "JSON"],
@@ -10792,10 +10796,25 @@ mod tests {
         fixture_inspector_scene(&mut state);
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
         assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 2);
-        click_labeled_in(&mut runtime, "Next", "row-inspector-footer");
+        click_element(&mut runtime, "row-inspector-footer-walk-next");
         assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 3);
-        click_labeled_in(&mut runtime, "Previous", "row-inspector-footer");
+        click_element(&mut runtime, "row-inspector-footer-walk-previous");
         assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 2);
+
+        // The footer walk stops at both ends instead of wrapping.
+        for _ in 0..2 {
+            click_element(&mut runtime, "row-inspector-footer-walk-previous");
+        }
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 0);
+        click_element(&mut runtime, "row-inspector-footer-walk-previous");
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 0);
+        let last = runtime.state.grid.row_count() - 1;
+        for _ in 0..=last {
+            click_element(&mut runtime, "row-inspector-footer-walk-next");
+        }
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, last);
+        click_element(&mut runtime, "row-inspector-footer-walk-next");
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, last);
 
         let mut state = State::default();
         fixture_grid_scene(&mut state);
@@ -13945,8 +13964,13 @@ mod tests {
         assert!(!copy_shortcut(&mut state, &shifted('1'), &mut tx));
         assert_eq!(tabs_host::active_tab_id(&state), active_before);
 
-        assert!(!copy_shortcut(&mut state, &shifted('f'), &mut tx));
+        // Shift-Cmd-F is the filter shortcut, not find: it never opens grid find.
+        assert!(copy_shortcut(&mut state, &shifted('f'), &mut tx));
         assert!(!state.grid_find_visible);
+        // Leave the filter field so Cmd-F belongs to the grid again.
+        for row in &mut state.filter_editor.rows {
+            row.value_edit.focused = false;
+        }
         assert!(copy_shortcut(&mut state, &plain('f'), &mut tx));
         assert!(state.grid_find_visible);
     }
@@ -14184,6 +14208,53 @@ mod tests {
             runtime.state.filter_editor.applied,
             runtime.state.browse.filters
         );
+    }
+
+    #[test]
+    fn mounted_filter_focus_shortcut_lands_in_the_first_value() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.filter_editor.restore(
+            &state.grid.column_metadata(),
+            &[],
+            &[
+                filter_editor::FilterRowDraft {
+                    enabled: true,
+                    column: "event".into(),
+                    operator: filter_editor::FilterOperator::Contains,
+                    value: "invoice".into(),
+                    second_value: String::new(),
+                },
+                filter_editor::FilterRowDraft {
+                    enabled: true,
+                    column: "id".into(),
+                    operator: filter_editor::FilterOperator::Contains,
+                    value: "9".into(),
+                    second_value: String::new(),
+                },
+            ],
+        );
+        let first = state.filter_editor.rows[0].id;
+        let second = state.filter_editor.rows[1].id;
+        state.filter_editor.selected_row = Some(second);
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+
+        runtime.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: rune::Mods {
+                cmd: true,
+                shift: true,
+                logo: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert_eq!(runtime.state.filter_editor.selected_row, Some(first));
+        assert!(runtime.state.filter_editor.rows[0].value_edit.focused);
+        assert!(!runtime.state.filter_editor.rows[1].value_edit.focused);
     }
 
     #[test]
@@ -19096,6 +19167,63 @@ mod escape_routing_runtime_tests {
         click(&mut runtime, "row-inspector-walk-previous");
         assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 2);
         assert_eq!(runtime.state.grid.selected_row_indices(), [2]);
+    }
+
+    #[test]
+    fn mounted_inspector_header_is_icon_only_and_orders_walk_copy_close() {
+        let mut state = State::default();
+        fixture_inspector_scene(&mut state);
+        let runtime = mounted(state);
+        let elements = runtime.elements();
+        let keyed = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key));
+        let header = keyed("row-inspector-header").expect("header");
+        assert!(
+            keyed("row-inspector-header-table").is_none(),
+            "the table name is no longer shown"
+        );
+        assert!(
+            keyed("row-inspector-header-row").is_none(),
+            "the row number is no longer shown"
+        );
+        assert_eq!(
+            elements
+                .iter()
+                .filter(|e| (e.rect[1] - header.rect[1]).abs() <= 2.0 && e.role == "text")
+                .count(),
+            0,
+            "the header is icon-only"
+        );
+
+        let up = keyed("row-inspector-walk-previous").expect("previous");
+        let down = keyed("row-inspector-walk-next").expect("next");
+        let copy = elements
+            .iter()
+            .find(|e| e.label.as_deref() == Some("Copy JSON"))
+            .expect("copy");
+        let close = elements
+            .iter()
+            .find(|e| e.label.as_deref() == Some("Close"))
+            .expect("close");
+        for control in [up, down, copy, close] {
+            assert!(
+                control.rect[0] >= header.rect[0]
+                    && control.rect[0] + control.rect[2] <= header.rect[0] + header.rect[2] + 0.5,
+                "{:?} leaves the header: {:?} vs {:?}",
+                control.label,
+                control.rect,
+                header.rect
+            );
+            assert!(
+                (control.rect[1] + control.rect[3] / 2.0 - (header.rect[1] + header.rect[3] / 2.0))
+                    .abs()
+                    <= 2.0,
+                "{:?} is not on the header row",
+                control.label
+            );
+        }
+        assert!(up.rect[0] < down.rect[0]);
+        assert!(down.rect[0] < copy.rect[0]);
+        assert!(copy.rect[0] < close.rect[0]);
     }
 
     #[test]

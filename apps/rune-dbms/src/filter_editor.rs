@@ -401,6 +401,26 @@ impl FilterEditorModel {
         true
     }
 
+    /// Focus the first row that takes a value, skipping no-value operators and
+    /// disabled rows; fall back to the first row. Returns false with no rows.
+    pub fn focus_first_value(&mut self) -> bool {
+        let index = self
+            .rows
+            .iter()
+            .position(|row| row.enabled && row.operator.requires_value())
+            .unwrap_or(0);
+        let Some(row) = self.rows.get_mut(index) else {
+            return false;
+        };
+        let id = row.id;
+        let end = row.value_edit.text.len();
+        row.value_edit.focused = true;
+        row.value_edit.anchor = end;
+        row.value_edit.focus = end;
+        self.selected_row = Some(id);
+        true
+    }
+
     pub fn install_applied(&mut self, columns: &[TableColumnRecord], filters: &[TableFilterInput]) {
         self.applied = filters.to_vec();
         let rebuilt = filters
@@ -1464,5 +1484,53 @@ mod tests {
         assert_eq!(m.rows[0].column, "email", "cycling wraps backwards");
         assert!(m.cycle_column(id, true, &cols));
         assert_eq!(m.rows[0].column, "created_at");
+    }
+
+    #[test]
+    fn first_value_focus_skips_disabled_and_no_value_rows_and_selects_the_target() {
+        let mut m = FilterEditorModel::default();
+        m.rows.push(FilterRow::new(
+            "id".into(),
+            FilterOperator::IsNull,
+            true,
+            String::new(),
+            String::new(),
+        ));
+        m.rows.push(FilterRow::new(
+            "email".into(),
+            FilterOperator::Contains,
+            false,
+            "x".into(),
+            String::new(),
+        ));
+        m.rows.push(FilterRow::new(
+            "created_at".into(),
+            FilterOperator::Contains,
+            true,
+            "needle".into(),
+            String::new(),
+        ));
+        let target = m.rows[2].id;
+        assert!(m.focus_first_value());
+        assert_eq!(m.selected_row, Some(target));
+        assert!(m.rows[2].value_edit.focused);
+        assert_eq!(m.rows[2].value_edit.focus, "needle".len());
+        assert!(!m.rows[0].value_edit.focused);
+        assert!(!m.rows[1].value_edit.focused);
+
+        // With no usable row the first one still receives focus.
+        let mut m = FilterEditorModel::default();
+        m.rows.push(FilterRow::new(
+            "id".into(),
+            FilterOperator::IsNull,
+            true,
+            String::new(),
+            String::new(),
+        ));
+        assert!(m.focus_first_value());
+        assert!(m.rows[0].value_edit.focused);
+
+        let mut empty = FilterEditorModel::default();
+        assert!(!empty.focus_first_value());
     }
 }

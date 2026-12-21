@@ -93,14 +93,9 @@
 |group||true|false
 |group||false|false
 |group||true|false
-|button|Previous|true|false
 |text||true|false
 |group||false|false
-|button|Next|true|false
-|group||true|false
-|group||true|false
-|text||true|false
-|text||true|false
+|group||false|false
 |button|Copy JSON|true|false
 |button|Close|true|false
 |group||true|false
@@ -332,6 +327,10 @@ icon|icon||true|false
 icon|icon||true|false
 icon|icon||true|false
 icon|icon||true|false
+icon|icon||true|false
+icon|icon||true|false
+icon|icon||true|false
+icon|icon||true|false
 indicator|group||true|false
 inner|group||true|false
 inner|group||true|false
@@ -342,8 +341,6 @@ input|textbox|Filter row fields|true|false
 input|textbox|Filter tables|true|false
 key0|group||true|false
 kit-root|group||true|false
-label|text||true|false
-label|text||true|false
 label|text||true|false
 label|text||true|false
 label|text||true|false
@@ -396,9 +393,9 @@ row-inspector-fields-scroll-|group||true|false
 row-inspector-fields-scroll--scroll-area|group||true|false
 row-inspector-filter|textbox||true|false
 row-inspector-footer|group||true|false
+row-inspector-footer-walk-next|button|Next|true|false
+row-inspector-footer-walk-previous|button|Previous|true|false
 row-inspector-header|group||true|false
-row-inspector-header-row|text||true|false
-row-inspector-header-table|text||true|false
 row-inspector-json-text-4|text||true|false
 row-inspector-json-view-4|group||true|false
 row-inspector-pk-0|status|PK|true|false

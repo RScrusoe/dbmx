@@ -407,6 +407,14 @@ pub static CATALOG: &[Keybind] = &[
         probe: "operator_focus_chord(event)",
     },
     Keybind {
+        action: "Focus first filter value",
+        chords: &[Chord::cmd_shift("f")],
+        route: Route::TableBrowse,
+        detail: "Jump into the first filter row's value field, skipping rows whose operator takes no value.",
+        source: "main.rs",
+        probe: "focus_first_filter_value(s);",
+    },
+    Keybind {
         action: "Open filter operator",
         chords: &[Chord { alt: true, ..Chord::plain("down") }],
         route: Route::TableBrowse,

@@ -387,7 +387,7 @@ fn e2e_copy_cell_to_scratchpad_and_return() {
     assert_eq!(inspector.row_index, 2);
     assert_eq!(inspector.row_identity, expected_identity);
     assert!(active_key(&rt, "browse-grid-inspector"));
-    assert!(active_key(&rt, "row-inspector-header-row"));
+    assert!(active_key(&rt, "row-inspector-header"));
     assert!(active_key(&rt, "browse-grid"));
 }
 
