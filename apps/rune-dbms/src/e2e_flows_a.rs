@@ -6,6 +6,7 @@ use super::e2e_harness::{complete_preview, page, Harness};
 use crate::*;
 use my_dbms_ffi::GuardedCellWriteOutcome;
 use rune::{Key, Mods};
+use std::time::Duration;
 
 const ALL_EVENTS: &[&str] = &[
     "invoice.created",
@@ -21,6 +22,19 @@ const ALL_EVENTS: &[&str] = &[
     "payment.failed",
     "subscription.cancelled",
 ];
+
+/// Runs one shell poll at `now`: a due auto-refresh tick requests exactly one
+/// page, mirroring `shell_poll`. The clock is caller-supplied so the cadence is
+/// deterministic instead of racing the real monotonic clock.
+fn advance_auto_refresh(h: &mut Harness, now: Duration) -> bool {
+    let due = browse_refresh_host::poll_at(&mut h.rt.state, now);
+    if due && h.rt.state.route == Route::Browse && h.rt.state.has_page && !h.rt.state.loading {
+        request_auto_refresh_page(&mut h.rt.state);
+    }
+    h.invalidate();
+    h.frame(1.0 / 60.0);
+    due
+}
 
 #[test]
 fn e2e_connect_profile_to_browse_via_clicks() {
@@ -92,6 +106,165 @@ fn e2e_connect_profile_to_browse_via_clicks() {
     assert!(h.has("browse-grid"), "browse grid mounted after connect");
     let event_key = h.rt.state.grid.column_identity_at(1).unwrap().to_owned();
     h.assert_first_cell(&event_key, "invoice.created");
+}
+
+#[test]
+fn e2e_stale_database_catalog_is_fenced_by_a_profile_switch() {
+    let mut h = Harness::empty();
+    // Keep the real dispatch lifecycle: with the sink installed, each profile
+    // click stays Connecting while its catalog worker is outstanding.
+    let previous_handle = h.activate_handle();
+    h.click_key("connection-profile-fixture-profile-01");
+    assert_eq!(h.rt.state.profile.as_deref(), Some("fixture-profile-01"));
+    assert_eq!(h.rt.state.connection_status, ConnectionStatus::Connecting);
+    let first_generation = h.rt.state.database_catalog_generation;
+
+    // Switch profiles before the first catalog arrives.
+    h.click_key("connection-profile-fixture-profile-02");
+    assert_eq!(h.rt.state.profile.as_deref(), Some("fixture-profile-02"));
+    let second_generation = h.rt.state.database_catalog_generation;
+    assert!(
+        second_generation > first_generation,
+        "switching connections bumps the catalog generation"
+    );
+    h.restore_handle(previous_handle);
+
+    // The first profile's catalog completes late: it must install nothing,
+    // not even clear the new profile's loading flag.
+    complete_database_catalog_load(
+        &mut h.rt.state,
+        "fixture-profile-01",
+        first_generation,
+        Ok(vec!["tenant_01".into()]),
+        Vec::new(),
+    );
+    h.invalidate();
+    h.settle(4);
+    assert_eq!(h.rt.state.profile.as_deref(), Some("fixture-profile-02"));
+    assert!(
+        h.rt.state.databases.is_empty(),
+        "a stale catalog cannot replace the switched profile's empty list"
+    );
+    assert!(
+        h.rt.state.database_catalog_loading,
+        "the stale reply cannot settle the new profile's load"
+    );
+    assert_eq!(h.rt.state.connection_status, ConnectionStatus::Connecting);
+    assert!(!h
+        .rt
+        .state
+        .palette_database_catalogs
+        .contains_key("fixture-profile-01"));
+    assert!(
+        !h.elements().iter().any(|element| {
+            element.text.as_deref() == Some("tenant_01")
+                || element.label.as_deref() == Some("tenant_01")
+        }),
+        "tenant_01 never mounts after the switch"
+    );
+
+    complete_database_catalog_load(
+        &mut h.rt.state,
+        "fixture-profile-02",
+        second_generation,
+        Ok(vec!["tenant_02".into()]),
+        Vec::new(),
+    );
+    h.invalidate();
+    h.frame(0.0);
+    h.settle(4);
+    assert_eq!(h.rt.state.connection_status, ConnectionStatus::Connected);
+    assert_eq!(h.rt.state.databases, ["tenant_02"]);
+    assert!(!h.rt.state.database_catalog_loading);
+    let dialog = h.assert_mounted("database-chooser-dialog", "dialog");
+    assert_eq!(dialog.label.as_deref(), Some("Choose database"));
+    let option = h.assert_mounted("database-row-0", "option");
+    assert_eq!(option.label.as_deref(), Some("tenant_02"));
+
+    h.click_key("database-row-0");
+    assert_eq!(h.rt.state.database.as_deref(), Some("tenant_02"));
+    h.install_table_catalog(&["events"]);
+    h.frame(0.0);
+    assert!(h.has("table-sidebar-list"), "table catalog is mounted");
+    h.click_key("events");
+    assert_eq!(h.rt.state.table.as_deref(), Some("events"));
+    h.complete_page(page(&["invoice.created"], 0, 25, false));
+    assert!(h.rt.state.has_page);
+    assert_eq!(h.rt.state.grid.visible_row_count(), 1);
+    assert!(h.has("browse-grid"));
+    let event_key = h.rt.state.grid.column_identity_at(1).unwrap().to_owned();
+    h.assert_first_cell(&event_key, "invoice.created");
+}
+
+#[test]
+fn e2e_auto_refresh_arm_tick_complete_and_stop() {
+    let mut h = Harness::fixture();
+    assert!(h.rt.state.browse_refresh.interval().is_none());
+    assert!(!h.has("browse-auto-refresh-live"));
+    assert!(!h.has("browse-auto-refresh-stop"));
+    let clock = browse_refresh_host::monotonic_now();
+    // The running shell polls every frame, so the controller already knows the
+    // selected table before the user arms a cadence.
+    assert!(!advance_auto_refresh(&mut h, clock));
+
+    // The default 1280pt test window shows the footer controls directly; the
+    // compact overflow menu is only for windows narrower than 1000pt.
+    h.click_key("browse-auto-refresh");
+    h.assert_mounted("browse-auto-refresh-menu-menu", "menu");
+    h.click_label("5 seconds", "menuitemcheckbox");
+    assert_eq!(
+        h.rt.state.browse_refresh.interval(),
+        Some(auto_refresh::AutoRefreshInterval::FiveSeconds)
+    );
+    assert!(h.rt.state.browse_refresh.is_on());
+    h.frame(0.0);
+    h.assert_mounted("browse-auto-refresh-live", "group");
+    h.assert_mounted("browse-auto-refresh-stop", "button");
+    assert_eq!(
+        h.find("browse-auto-refresh").label.as_deref(),
+        Some("Auto: 5s")
+    );
+
+    let generation = h.rt.state.page_generation;
+    assert!(advance_auto_refresh(&mut h, clock + Duration::from_secs(6)));
+    assert_eq!(
+        h.rt.state.page_generation,
+        generation + 1,
+        "one due tick requests exactly one page"
+    );
+    assert_eq!(h.rt.state.auto_refresh_pending, Some(generation + 1));
+
+    h.complete_page(page(ALL_EVENTS, 0, 25, false));
+    assert!(
+        h.rt.state.auto_refresh_pending.is_none(),
+        "the page completion clears its pending flag"
+    );
+    assert!(h.rt.state.page_loaded_at.is_some());
+    assert_eq!(
+        h.rt.state.page_freshness_label,
+        freshness_label_for(Duration::ZERO),
+        "the installed page resets its freshness label"
+    );
+    assert_eq!(h.rt.state.grid.visible_row_count(), ALL_EVENTS.len());
+
+    h.click_key("browse-auto-refresh-stop");
+    assert!(h.rt.state.browse_refresh.interval().is_none());
+    h.frame(0.0);
+    assert!(!h.has("browse-auto-refresh-live"));
+    assert!(!h.has("browse-auto-refresh-stop"));
+    assert_eq!(
+        h.find("browse-auto-refresh").label.as_deref(),
+        Some("Auto: Off")
+    );
+
+    // The next cadence boundary would tick if the interval survived; stopped,
+    // it does nothing.
+    let generation = h.rt.state.page_generation;
+    assert!(!advance_auto_refresh(
+        &mut h,
+        clock + Duration::from_secs(12)
+    ));
+    assert_eq!(h.rt.state.page_generation, generation);
 }
 
 #[test]

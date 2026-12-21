@@ -3,7 +3,9 @@
 //! paths. Every step drives the mounted Rune tree with Runtime pointer/key
 //! events and checks both `State` invariants and the mounted element tree.
 
+use super::e2e_harness::Harness;
 use super::*;
+use my_dbms_ffi::{ExplainPlan, ExplainPlanNode};
 use rune::{Env, Key, KeyEvent, Runtime};
 
 type Rt = Runtime<State>;
@@ -182,6 +184,30 @@ fn settle_until(rt: &mut Rt, what: &str, predicate: impl Fn(&Rt) -> bool) {
         }
     }
     panic!("timed out waiting for {what}");
+}
+
+fn scratchpad_count(rt: &Rt) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("scratchpad-count"))
+        .and_then(|element| element.text)
+}
+
+/// Press Explain through the real dispatch path. The harness sink owns the
+/// queued worker completion, then the handle is restored so the synchronous
+/// copy-prompt path is not queued into the same undrained sink.
+fn dispatch_explain(h: &mut Harness) {
+    let previous = h.activate_handle();
+    h.click_key("query-explain");
+    h.restore_handle(previous);
+}
+
+/// Deliver a synthetic plan for the Explain request the click prepared.
+fn complete_explain(h: &mut Harness, plan: ExplainPlan) {
+    let generation = h.rt.state.query_model.controller.generation();
+    query::query_view::explain_completed(&mut h.rt.state, generation, Ok(plan));
+    h.invalidate();
+    h.settle(4);
 }
 
 fn one_row_page(
@@ -821,4 +847,175 @@ fn e2e_inspector_walk_filter_copy_and_escape() {
             .any(|element| element.focused && element.key.as_deref() == Some("browse-grid")),
         "closing the inspector returns focus to the grid"
     );
+}
+
+#[test]
+fn e2e_query_explain_plan_copy_prompt_hide_and_show() {
+    let mut state = State::default();
+    fixture_sql_scene(&mut state);
+    let mut h = Harness::new(state);
+    let clipboard = h.use_memory_clipboard();
+    assert!(h.has("sql-editor"));
+
+    dispatch_explain(&mut h);
+    assert!(
+        h.rt.state.query_model.controller.explain_running(),
+        "clicking Explain starts the plan request"
+    );
+    assert_eq!(h.rt.state.query_model.message, "Building query plan…");
+
+    complete_explain(
+        &mut h,
+        ExplainPlan {
+            root: Some(ExplainPlanNode {
+                id: 1,
+                operation: "Index range scan".into(),
+                detail: Some("customers · range · PRIMARY".into()),
+                estimated_cost: Some(12.5),
+                estimated_rows: Some(1.0),
+                ..Default::default()
+            }),
+            node_count: 1,
+            truncated: false,
+            analyze: false,
+        },
+    );
+    assert!(
+        !h.rt.state.query_model.controller.explain_running(),
+        "the plan completion settles the running state"
+    );
+    assert!(h.rt.state.query_model.controller.explain_plan().is_some());
+    assert_eq!(h.rt.state.query_model.message, "Query plan ready.");
+    h.assert_mounted("query-plan-pane", "group");
+    assert!(h.has("explain-plan-tree"));
+    assert!(h.has("explain-plan-evidence"));
+    assert!(!h.has("explain-plan-error"));
+
+    h.click_key("query-plan-copy-prompt");
+    let prompt = clipboard
+        .text()
+        .expect("Copy prompt puts the composed prompt on the clipboard")
+        .to_string();
+    assert!(prompt.contains("customers"), "{prompt}");
+    assert!(prompt.contains("plan evidence"), "{prompt}");
+    assert!(prompt.contains("Index range scan"), "{prompt}");
+    assert!(prompt.contains("optimizer estimates"), "{prompt}");
+    assert_eq!(h.rt.state.status, "Query plan prompt copied");
+
+    h.click_key("query-explain-menu-trigger");
+    h.assert_mounted("query-explain-menu-menu", "menu");
+    h.click_label("Hide plan", "menuitem");
+    assert!(!h.rt.state.query_model.controller.explain_visible());
+    assert!(!h.has("explain-plan-tree"));
+    assert!(!h.has("query-plan-pane"));
+    assert!(
+        h.has("explain-plan-hidden"),
+        "the hidden sentinel stays mounted in place of the tree"
+    );
+
+    h.click_key("query-explain-menu-trigger");
+    h.click_label("Show plan", "menuitem");
+    assert!(h.rt.state.query_model.controller.explain_visible());
+    h.assert_mounted("query-plan-pane", "group");
+    assert!(h.has("explain-plan-tree"));
+}
+
+#[test]
+fn e2e_scratchpad_capture_select_copy_remove_clear_and_close() {
+    let mut state = State::default();
+    fixture_grid_scene(&mut state);
+    let clipboard = rune::clipboard::memory();
+    let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.use_clipboard(&clipboard);
+    rt.on_key = Some(copy_shortcut);
+    rt.frame(0.0);
+    assert!(active_key(&rt, "browse-grid"));
+    assert!(active_key(&rt, "toggle-scratchpad"));
+    assert!(!rt.state.scratchpad_open);
+
+    // Capture two cells from the same (last) row so the newest entry is first.
+    let event_column = rt.state.grid.column_identity_at(1).unwrap().to_owned();
+    let state_column = rt.state.grid.column_identity_at(2).unwrap().to_owned();
+    right_click_cell(&mut rt, &event_column, true);
+    click_role_label(&mut rt, "menuitem", "Add to scratchpad");
+    right_click_cell(&mut rt, &state_column, true);
+    click_role_label(&mut rt, "menuitem", "Add to scratchpad");
+    assert_eq!(rt.state.scratchpad.len(), 2);
+    let newest = rt.state.scratchpad.entries()[0].clone();
+    let oldest = rt.state.scratchpad.entries()[1].clone();
+    assert_eq!(
+        (newest.column_name.as_str(), newest.value.as_str()),
+        ("state", "complete")
+    );
+    assert_eq!(
+        (oldest.column_name.as_str(), oldest.value.as_str()),
+        ("event", "subscription.cancelled")
+    );
+
+    click_key(&mut rt, "toggle-scratchpad");
+    assert!(rt.state.scratchpad_open);
+    settle_until(&mut rt, "the scratchpad panel to appear", |rt| {
+        rt.elements().iter().any(|element| {
+            element.key.as_deref() == Some("scratchpad-panel") && element.opacity > 0.9
+        })
+    });
+    assert!(active_key(&rt, "scratchpad-panel"));
+    assert_eq!(scratchpad_count(&rt).as_deref(), Some("2"));
+
+    // Selecting the first entry restores the captured row and inspects it.
+    let newest_key = format!("scratchpad-entry-{:?}", newest.id);
+    click_key(&mut rt, &newest_key);
+    assert_eq!(rt.state.scratchpad_ui.selected_entry_id, Some(newest.id));
+    assert_eq!(rt.state.grid.selected_row_indices(), vec![11]);
+    let inspector = rt.state.inspector.as_ref().expect("captured row inspected");
+    assert_eq!(inspector.row_index, 11);
+    let inspector_identity = inspector.row_identity.clone();
+
+    click_key(&mut rt, &format!("scratchpad-copy-{:?}", newest.id));
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some("complete"),
+        "the entry copy is the exact captured value"
+    );
+
+    click_key(&mut rt, &format!("scratchpad-remove-{:?}", newest.id));
+    assert_eq!(rt.state.scratchpad.len(), 1);
+    assert!(
+        rt.state.scratchpad_ui.selected_entry_id.is_none(),
+        "removing the selected entry clears the selection"
+    );
+    assert!(!active_key(&rt, &newest_key));
+    assert_eq!(scratchpad_count(&rt).as_deref(), Some("1"));
+
+    // Clear is confirmed: the first press only asks, Cancel backs out, and a
+    // second confirmed press empties the panel.
+    click_key(&mut rt, "scratchpad-clear");
+    assert!(rt.state.scratchpad_ui.clear_confirmation_open);
+    assert_eq!(rt.state.scratchpad.len(), 1);
+    assert!(active_key(&rt, "scratchpad-cancel-clear"));
+    click_key(&mut rt, "scratchpad-cancel-clear");
+    assert!(!rt.state.scratchpad_ui.clear_confirmation_open);
+    assert_eq!(rt.state.scratchpad.len(), 1);
+    click_key(&mut rt, "scratchpad-clear");
+    assert!(rt.state.scratchpad_ui.clear_confirmation_open);
+    click_key(&mut rt, "scratchpad-clear");
+    assert!(rt.state.scratchpad.is_empty());
+    assert!(!rt.state.scratchpad_ui.clear_confirmation_open);
+    assert!(rt.state.scratchpad_ui.selected_entry_id.is_none());
+    assert!(active_key(&rt, "scratchpad-empty"));
+    assert_eq!(scratchpad_count(&rt).as_deref(), Some("0"));
+
+    click_key(&mut rt, "scratchpad-close");
+    assert!(!rt.state.scratchpad_open);
+    settle_until(&mut rt, "the scratchpad panel to unmount", |rt| {
+        !active_key(rt, "scratchpad-panel")
+    });
+
+    // None of the scratchpad housekeeping disturbed the grid or inspector.
+    assert_eq!(rt.state.grid.row_count(), 12);
+    assert_eq!(rt.state.grid.selected_row_indices(), vec![11]);
+    assert!(active_key(&rt, "browse-grid"));
+    let inspector = rt.state.inspector.as_ref().expect("inspector stays open");
+    assert_eq!(inspector.row_index, 11);
+    assert_eq!(inspector.row_identity, inspector_identity);
 }
