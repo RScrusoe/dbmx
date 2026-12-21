@@ -314,34 +314,34 @@ chevron|icon||true|false
 chevron|icon||true|false
 command-palette-card|dialog|Command palette|true|false
 command-palette-overlay|group||true|false
-command-palette-result:11:0action:back|button|Back, Return to the previous table in this tab|true|false
-command-palette-result:13:0action:newTab|button|New tab, Open a blank context tab.|true|false
-command-palette-result:14:0action:forward|button|Forward, Return to the next table in this tab|true|false
-command-palette-result:14:0tab:rune-tab-1|button|Fixture connection · fixture_database › fixture_events, Open tab|true|false
-command-palette-result:16:0action:addFilter|button|Add filter, Open the filter editor for this table|true|false
-command-palette-result:16:0action:reconnect|button|Reconnect, Reconnect the current connection profile|false|false
-command-palette-result:17:0action:cheatSheet|button|Keyboard shortcuts, Show every keyboard shortcut|false|false
-command-palette-result:17:0action:scanSchema|button|Scan schema, Scan the current table's schema for problems|false|false
-command-palette-result:18:0action:browseTable|button|Quick jump…, Browse a connection and its database using the current workspace.|true|false
-command-palette-result:18:0action:changeTable|button|Change table…, Choose another table in the current database|true|false
-command-palette-result:18:0action:exportTable|button|Export full table…, Save every row from the current table.|true|false
-command-palette-result:18:0action:refreshPage|button|Refresh page, Refetch the current page with diff highlighting|true|false
-command-palette-result:19:0action:clearFilters|button|Clear filters, Remove all filter rows from this table|true|false
-command-palette-result:19:0action:duplicateTab|button|Duplicate tab, Duplicate the current context with its applied request.|true|false
-command-palette-result:19:0action:openSettings|button|Open settings, Show application settings|false|false
-command-palette-result:19:0action:recentTables|button|Recent tables…, Reopen a recently visited table in a new tab|true|false
-command-palette-result:19:0action:reloadTables|button|Reload tables, Refetch this database's table catalog|true|false
-command-palette-result:21:0action:changeDatabase|button|Change database…, Switch this tab to another database on the current connection|false|false
-command-palette-result:22:0action:openDiagnostics|button|Open diagnostics, Open the session query and performance trace.|false|false
-command-palette-result:22:0action:toggleInspector|button|Toggle inspector, Show or hide details for the selected row|true|false
-command-palette-result:23:0action:compareDatabases|button|Compare databases, Compare this database's structure and rows with another|false|false
-command-palette-result:24:0action:profileColumnData|button|Profile column data…, Profile a column of the current table over a bounded MySQL sample|true|false
-command-palette-result:26:0action:openDatabaseChooser|button|Open database chooser, Choose a database on the current connection|true|false
-command-palette-result:26:0connection:fixture-profile|button|Fixture connection, fixture.invalid:3306 · Read only|false|false
-command-palette-result:27:0action:refreshObjectCatalog|button|Refresh object catalog, Refetch this database's object-name catalog|false|false
-command-palette-result:29:0action:refreshDatabaseCatalog|button|Refresh database catalog, Refetch the profile's database catalog|false|false
-command-palette-result:53:0table:fixture-profile:fixture_database:fixture_events|button|fixture_events, Current database|false|false
-command-palette-results|group||true|false
+command-palette-result:11:0action:back|option|Back, Return to the previous table in this tab|true|false
+command-palette-result:13:0action:newTab|option|New tab, Open a blank context tab.|true|false
+command-palette-result:14:0action:forward|option|Forward, Return to the next table in this tab|true|false
+command-palette-result:14:0tab:rune-tab-1|option|Fixture connection · fixture_database › fixture_events, Open tab|true|false
+command-palette-result:16:0action:addFilter|option|Add filter, Open the filter editor for this table|true|false
+command-palette-result:16:0action:reconnect|option|Reconnect, Reconnect the current connection profile|false|false
+command-palette-result:17:0action:cheatSheet|option|Keyboard shortcuts, Show every keyboard shortcut|false|false
+command-palette-result:17:0action:scanSchema|option|Scan schema, Scan the current table's schema for problems|false|false
+command-palette-result:18:0action:browseTable|option|Quick jump…, Browse a connection and its database using the current workspace.|true|false
+command-palette-result:18:0action:changeTable|option|Change table…, Choose another table in the current database|true|false
+command-palette-result:18:0action:exportTable|option|Export full table…, Save every row from the current table.|true|false
+command-palette-result:18:0action:refreshPage|option|Refresh page, Refetch the current page with diff highlighting|true|false
+command-palette-result:19:0action:clearFilters|option|Clear filters, Remove all filter rows from this table|true|false
+command-palette-result:19:0action:duplicateTab|option|Duplicate tab, Duplicate the current context with its applied request.|true|false
+command-palette-result:19:0action:openSettings|option|Open settings, Show application settings|false|false
+command-palette-result:19:0action:recentTables|option|Recent tables…, Reopen a recently visited table in a new tab|true|false
+command-palette-result:19:0action:reloadTables|option|Reload tables, Refetch this database's table catalog|true|false
+command-palette-result:21:0action:changeDatabase|option|Change database…, Switch this tab to another database on the current connection|false|false
+command-palette-result:22:0action:openDiagnostics|option|Open diagnostics, Open the session query and performance trace.|false|false
+command-palette-result:22:0action:toggleInspector|option|Toggle inspector, Show or hide details for the selected row|true|false
+command-palette-result:23:0action:compareDatabases|option|Compare databases, Compare this database's structure and rows with another|false|false
+command-palette-result:24:0action:profileColumnData|option|Profile column data…, Profile a column of the current table over a bounded MySQL sample|true|false
+command-palette-result:26:0action:openDatabaseChooser|option|Open database chooser, Choose a database on the current connection|true|false
+command-palette-result:26:0connection:fixture-profile|option|Fixture connection, fixture.invalid:3306 · Read only|false|false
+command-palette-result:27:0action:refreshObjectCatalog|option|Refresh object catalog, Refetch this database's object-name catalog|false|false
+command-palette-result:29:0action:refreshDatabaseCatalog|option|Refresh database catalog, Refetch the profile's database catalog|false|false
+command-palette-result:53:0table:fixture-profile:fixture_database:fixture_events|option|fixture_events, Current database|false|false
+command-palette-results|listbox|Results|true|false
 connection-edit|button|Edit connection|true|false
 content|group||false|false
 content|group||false|false

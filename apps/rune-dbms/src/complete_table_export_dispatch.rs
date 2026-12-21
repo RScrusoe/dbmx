@@ -293,7 +293,13 @@ pub(super) fn apply_finish(
     token: Token,
     result: Result<usize, complete_table_export::CompleteTableExportError>,
 ) {
-    apply_finish_with_note(state, tab_id, token, result.map(|rows| (rows, false)));
+    apply_finish_with_note(
+        state,
+        tab_id,
+        token,
+        result.map(|rows| (rows, false)),
+        &mut Tx::default(),
+    );
 }
 
 fn apply_finish_with_note(
@@ -301,6 +307,7 @@ fn apply_finish_with_note(
     tab_id: &str,
     token: Token,
     result: Result<(usize, bool), complete_table_export::CompleteTableExportError>,
+    tx: &mut Tx,
 ) {
     if !accept_export_callback(state, tab_id, token) {
         return;
@@ -310,6 +317,14 @@ fn apply_finish_with_note(
         &result,
         Err(complete_table_export::CompleteTableExportError::Cancelled)
     );
+    let announcement = match &result {
+        Ok((rows, _)) => Some((
+            format!("Export finished. {rows} rows."),
+            rune::LiveRegion::Polite,
+        )),
+        Err(complete_table_export::CompleteTableExportError::Cancelled) => None,
+        Err(_) => Some(("Export failed.".to_owned(), rune::LiveRegion::Assertive)),
+    };
     match result {
         Ok((rows, snapshot_unavailable)) => {
             state
@@ -319,6 +334,9 @@ fn apply_finish_with_note(
         Err(error) => state
             .complete_table_export
             .finish_with_note(token, Err(error), false),
+    }
+    if let Some((message, how)) = announcement {
+        tx.announce(message, how);
     }
     state.complete_table_export_ui.background = false;
     if !was_running || cancelled {
@@ -563,12 +581,13 @@ impl Host for State {
                 Ok(result) => result,
                 Err(_) => Err(complete_table_export::CompleteTableExportError::ReadFailed),
             };
-            handle.update(move |state, _| {
+            handle.update(move |state, tx| {
                 apply_finish_with_note(
                     state,
                     &tab_id,
                     token,
                     result.map(|outcome| (outcome.rows, outcome.snapshot_unavailable)),
+                    tx,
                 );
             });
         });

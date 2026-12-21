@@ -135,6 +135,7 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
                 .padding(12.0)
                 .radius(9.0)
                 .fill(k.alpha(k.c.danger.fg, 0.10))
+                .role("alert")
                 .child(
                     icon(&rune_theme_opencode::icons::CIRCLE_EXCLAMATION, 16.0)
                         .color(k.c.danger.fg),

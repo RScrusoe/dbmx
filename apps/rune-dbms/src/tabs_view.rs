@@ -126,10 +126,10 @@ pub trait TabsViewHost: 'static {
     fn tabs_view_state(&self) -> &TabsViewState;
     fn tabs_view_state_mut(&mut self) -> &mut TabsViewState;
 
-    fn tabs_view_select(&mut self, id: &str);
+    fn tabs_view_select(&mut self, id: &str, tx: &mut Tx);
     fn tabs_view_add(&mut self);
-    fn tabs_view_close(&mut self, id: &str);
-    fn tabs_view_duplicate(&mut self, id: &str);
+    fn tabs_view_close(&mut self, id: &str, tx: &mut Tx);
+    fn tabs_view_duplicate(&mut self, id: &str, tx: &mut Tx);
     /// Request moving `id` to the supplied destination index in current order.
     fn tabs_view_reorder(&mut self, id: &str, destination_index: usize);
 }
@@ -195,7 +195,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
                 .help(format!("Close {label}"))
                 .on_press_tx({
                     let id = id.clone();
-                    move |host: &mut H, _: &mut Tx| host.tabs_view_close(&id)
+                    move |host: &mut H, tx: &mut Tx| host.tabs_view_close(&id, tx)
                 })
                 .build(kit)
                 .key(format!("context-tab-close-{id}"))
@@ -235,7 +235,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
             .help(help)
             .on_press_tx({
                 let id = item.id.clone();
-                move |host: &mut H, _: &mut Tx| host.tabs_view_select(&id)
+                move |host: &mut H, tx: &mut Tx| host.tabs_view_select(&id, tx)
             })
             .on_drag({
                 let id = item.id.clone();
@@ -285,7 +285,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
             })
             .on_middle_press({
                 let id = item.id.clone();
-                move |host: &mut H, _: &mut Tx| host.tabs_view_close(&id)
+                move |host: &mut H, tx: &mut Tx| host.tabs_view_close(&id, tx)
             });
         if drop_target_id.as_deref() == Some(item.id.as_str()) {
             tab = tab.border(1.5, accent.color);
@@ -417,9 +417,9 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
                     MenuItem::new("Duplicate Tab")
                         .shortcut("⌘D")
                         .disabled(!item.can_duplicate || !host.tabs_view_can_add())
-                        .on_select_tx(move |host: &mut H, _| {
+                        .on_select_tx(move |host: &mut H, tx| {
                             host.tabs_view_state_mut().context_menu = None;
-                            host.tabs_view_duplicate(&duplicate_id);
+                            host.tabs_view_duplicate(&duplicate_id, tx);
                         }),
                 )
                 .item(
@@ -445,9 +445,9 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
                 )
                 .separator()
                 .item(MenuItem::new("Close Tab").shortcut("⌘W").on_select_tx(
-                    move |host: &mut H, _| {
+                    move |host: &mut H, tx| {
                         host.tabs_view_state_mut().context_menu = None;
-                        host.tabs_view_close(&close_id);
+                        host.tabs_view_close(&close_id, tx);
                     },
                 ))
                 .on_close(|host: &mut H| host.tabs_view_state_mut().context_menu = None);
@@ -544,7 +544,7 @@ fn handle_key<H: TabsViewHost>(host: &mut H, event: &KeyEvent, tx: &mut Tx) -> b
     }
     if event.is_command('w') {
         let id = host.tabs_view_active_id().to_owned();
-        host.tabs_view_close(&id);
+        host.tabs_view_close(&id, tx);
         return true;
     }
     if event.is_command('d') {
@@ -556,7 +556,7 @@ fn handle_key<H: TabsViewHost>(host: &mut H, event: &KeyEvent, tx: &mut Tx) -> b
             .find(|item| item.id == id)
             .is_some_and(|item| item.can_duplicate);
         if can_duplicate && host.tabs_view_can_add() {
-            host.tabs_view_duplicate(&id);
+            host.tabs_view_duplicate(&id, tx);
         }
         return true;
     }
@@ -585,7 +585,7 @@ fn handle_key<H: TabsViewHost>(host: &mut H, event: &KeyEvent, tx: &mut Tx) -> b
     };
     if let Some(index) = destination {
         if let Some(id) = items.get(index).map(|item| item.id.clone()) {
-            host.tabs_view_select(&id);
+            host.tabs_view_select(&id, tx);
         }
         true
     } else {
@@ -627,17 +627,17 @@ mod tests {
         fn tabs_view_state_mut(&mut self) -> &mut TabsViewState {
             &mut self.state
         }
-        fn tabs_view_select(&mut self, id: &str) {
+        fn tabs_view_select(&mut self, id: &str, _: &mut Tx) {
             self.actions.push(format!("select:{id}"));
             self.active = id.into();
         }
         fn tabs_view_add(&mut self) {
             self.actions.push("add".into());
         }
-        fn tabs_view_close(&mut self, id: &str) {
+        fn tabs_view_close(&mut self, id: &str, _: &mut Tx) {
             self.actions.push(format!("close:{id}"));
         }
-        fn tabs_view_duplicate(&mut self, id: &str) {
+        fn tabs_view_duplicate(&mut self, id: &str, _: &mut Tx) {
             self.actions.push(format!("duplicate:{id}"));
         }
         fn tabs_view_reorder(&mut self, id: &str, to: usize) {

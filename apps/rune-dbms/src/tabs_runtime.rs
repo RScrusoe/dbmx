@@ -23,6 +23,7 @@ pub struct QueryTabRuntime {
     // these, a different tab's SQL or continuation guard survives a switch and
     // can be installed under this tab's result.
     pub last_run_sql: String,
+    pub last_run_source: String,
     pub last_run_from_selection: bool,
     pub result_is_status_page: bool,
     pub load_more_unavailable: bool,
@@ -72,6 +73,7 @@ impl QueryTabRuntime {
             result_rows: model.result_rows,
             has_more: model.has_more,
             last_run_sql: std::mem::take(&mut model.last_run_sql),
+            last_run_source: std::mem::take(&mut model.last_run_source),
             last_run_from_selection: model.last_run_from_selection,
             result_is_status_page: model.result_is_status_page,
             load_more_unavailable: model.load_more_unavailable,
@@ -94,6 +96,7 @@ impl QueryTabRuntime {
         model.result_rows = self.result_rows;
         model.has_more = self.has_more;
         model.last_run_sql = self.last_run_sql;
+        model.last_run_source = self.last_run_source;
         model.last_run_from_selection = self.last_run_from_selection;
         model.result_is_status_page = self.result_is_status_page;
         model.load_more_unavailable = self.load_more_unavailable;

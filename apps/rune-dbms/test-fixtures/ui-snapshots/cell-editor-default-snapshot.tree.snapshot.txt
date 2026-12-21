@@ -219,7 +219,7 @@ cell-editor-find-field|group||true|false
 cell-editor-find-label|text||true|false
 cell-editor-find-match-count|text||true|false
 cell-editor-input-frame|group||true|false
-cell-editor-modal-content|group||true|false
+cell-editor-modal-content|group|Cell details|true|false
 cell-editor-modal-layer|group||true|false
 cell-editor-mode-segmented|radiogroup|Value format|true|false
 cell-editor-resize-handle|group||true|false

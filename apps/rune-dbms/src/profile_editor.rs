@@ -944,6 +944,8 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
         );
     let panel = col()
         .key("profile-editor-panel")
+        .role("dialog")
+        .label("Connection")
         .w(620.0)
         .max_w(720.0)
         .h_full()

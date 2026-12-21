@@ -181,7 +181,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
             s.table.is_some(),
             selected_route_fill,
             k,
-            Some(overview::request),
+            Some(show_overview),
         ))
         .child(route_tab(
             "route-sql",
@@ -606,7 +606,7 @@ fn route_tab(
     enabled: bool,
     selected_fill: rune::Color,
     kit: &rune_kit::Kit,
-    on_press: Option<fn(&mut State)>,
+    on_press: Option<fn(&mut State, &mut Tx)>,
 ) -> El {
     let tab = row()
         .key(key)
@@ -633,10 +633,14 @@ fn route_tab(
             kit.c.text_muted
         }));
     if enabled {
-        tab.on_press(on_press.expect("enabled route tab has an action"))
+        tab.on_press_tx(on_press.expect("enabled route tab has an action"))
     } else {
         tab
     }
+}
+
+fn show_overview(s: &mut State, _tx: &mut Tx) {
+    overview::request(s);
 }
 
 fn sidebar_max_width(window_width: f32) -> f32 {
@@ -1213,7 +1217,7 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
         SidebarRow::new("Settings")
             .icon(&rune_theme_opencode::icons::SETTINGS_GEAR)
             .select_only()
-            .on_select(|s: &mut State, _tx| show_settings(s))
+            .on_select(|s: &mut State, tx| show_settings(s, tx))
             .build(k)
             .key("route-settings"),
     )

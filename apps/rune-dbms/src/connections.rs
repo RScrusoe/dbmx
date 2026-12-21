@@ -893,7 +893,7 @@ pub fn sidebar(state: &State, cx: &mut Cx<State>, kit: &Kit, layer: &mut Vec<El>
         .focusable(true)
         .child(icon(&rune_theme_opencode::icons::SETTINGS_GEAR, 15.0).color(kit.c.icon_muted))
         .child(text("Settings").font(kit.ty.ui).color(kit.c.text_muted))
-        .on_press(show_settings);
+        .on_press_tx(|state: &mut State, tx: &mut Tx| show_settings(state, tx));
     let mut sidebar = col()
         .key("connection-sidebar")
         .w_full()

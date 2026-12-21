@@ -33,7 +33,9 @@ use super::{
 use crate::ai_context::{build_prompt, PromptContext};
 use crate::grid::{inspector::InspectorValueStyle, GridState, HeaderSortScope};
 use crate::query_history::{HistoryEntry, HistoryStatus, QueryHistory, SnippetDraft};
-use rune::{col, el, row, text, Cx, El, Icon, Key, ScrollSpec, TextEdit, TextStyle, Tx};
+use rune::{
+    col, el, row, text, Cx, El, Icon, Key, LiveRegion, ScrollSpec, TextEdit, TextStyle, Tx,
+};
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement, Select,
     TextInput,
@@ -202,6 +204,9 @@ pub struct QueryConsoleModel {
     /// SQL submitted by the last run. Kept so a cleared editor can still show
     /// the Swift "previous run" hint; never persisted or logged.
     pub last_run_sql: String,
+    /// Exact editor text at the last run. `last_run_sql` is normalized statement
+    /// text, so it cannot tell whether the draft still matches what was run.
+    pub last_run_source: String,
     /// True when `last_run_sql` came from an explicit selection run rather than
     /// the statement under the caret. Drives the small "Selection" result chip.
     pub last_run_from_selection: bool,
@@ -256,6 +261,7 @@ impl Default for QueryConsoleModel {
             export_menu_open: false,
             result_is_status_page: false,
             last_run_sql: String::new(),
+            last_run_source: String::new(),
             last_run_from_selection: false,
             controller: QueryConsoleController::new(),
             message: IDLE_PROMPT.into(),
@@ -392,7 +398,7 @@ pub fn query_completed<H: QueryConsoleHost>(
     host: &mut H,
     generation: u64,
     result: Result<QueryRunResult, my_dbms_ffi::ExplorerError>,
-) {
+) -> bool {
     let is_partial = result
         .as_ref()
         .ok()
@@ -400,14 +406,14 @@ pub fn query_completed<H: QueryConsoleHost>(
         .is_some_and(|notice| notice.contains(crate::query::PARTIAL_RESULT_NOTICE));
     if is_partial {
         let Ok(value) = result else {
-            return;
+            return false;
         };
         if !host
             .query_model_mut()
             .controller
             .accept_partial_result(generation, &value)
         {
-            return;
+            return false;
         }
         let model = host.query_model_mut();
         model.load_more_in_flight = false;
@@ -429,7 +435,7 @@ pub fn query_completed<H: QueryConsoleHost>(
             };
         }
         host.install_query_page(value.page);
-        return;
+        return true;
     }
     let was_load_more = host.query_model().load_more_in_flight;
     let continuation_failure = if was_load_more {
@@ -462,14 +468,14 @@ pub fn query_completed<H: QueryConsoleHost>(
         // buffered continuation, and a late duplicate page is fenced off.
         model.active_token = None;
         model.controller.abandon_failed_continuation();
-        return;
+        return true;
     }
     let accepted = host
         .query_model_mut()
         .controller
         .accept_result(generation, controller_result);
     if !accepted {
-        return;
+        return false;
     }
     // Record exactly once, for a fresh run's terminal result only. A failed
     // "Load more" already returned above; a successful one reuses the run's
@@ -539,6 +545,25 @@ pub fn query_completed<H: QueryConsoleHost>(
         host.clear_query_result();
     }
     host.query_model_mut().installing_continuation_page = false;
+    true
+}
+
+/// Say the terminal outcome of a run in the window's live region: a one-shot
+/// event for screen readers, not a row-count tick. Called after a completion
+/// was accepted, so stale results never speak.
+pub fn announce_query_outcome<H: QueryConsoleHost>(host: &H, tx: &mut Tx) {
+    let model = host.query_model();
+    if let Some(error) = model.error.as_deref() {
+        tx.announce(
+            format!("Query failed. {error}"),
+            rune::LiveRegion::Assertive,
+        );
+    } else if !model.message.is_empty() {
+        tx.announce(
+            format!("Query finished. {}", model.message),
+            rune::LiveRegion::Polite,
+        );
+    }
 }
 
 /// Called by the host's Explain worker on the Rune app thread. Stale/cancelled
@@ -1002,6 +1027,8 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
     };
 
     let run_split = row().center_y().gap(2.0).child(run_current).child(run_menu);
+    let active_completion = (model.completion.visible && !model.completion.items.is_empty())
+        .then(|| completion_row_key(model.completion.selected_index));
     let explain_split = row().center_y().gap(2.0).child(explain).child(explain_menu);
     let export_split = row()
         .center_y()
@@ -1095,6 +1122,7 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
                                 TextStyle::new(13.0, 450.0).mono().lh(20.0),
                             )
                             .key("sql-editor")
+                            .active_descendant(active_completion.unwrap_or_default())
                             .w_full()
                             .spans(sql_highlighter::spans(&model.editor.text, kit.dark))
                             .color(t.text_base)
@@ -1202,6 +1230,11 @@ pub fn status_view<H: QueryConsoleHost + CompletionHost>(
     status_row = status_row.child(
         text(status_copy)
             .key("query-status-copy")
+            .role(if model.error.is_some() {
+                "alert"
+            } else {
+                "status"
+            })
             .font(crate::theme::text::body())
             .color(status_color)
             .grow(1.0)
@@ -1218,7 +1251,10 @@ pub fn status_view<H: QueryConsoleHost + CompletionHost>(
                 .variant(IconButtonVariant::GhostMuted)
                 .label("Copy error")
                 .help("Copy the full error message")
-                .on_press_tx(move |_: &mut H, tx: &mut Tx| tx.copy(error_owned.clone()))
+                .on_press_tx(move |_: &mut H, tx: &mut Tx| {
+                    tx.copy(error_owned.clone());
+                    tx.announce("Copied the error message.", LiveRegion::Polite);
+                })
                 .build(kit)
                 .key("query-copy-error"),
         );
@@ -1779,6 +1815,8 @@ fn completion_popup<H: QueryConsoleHost + CompletionHost>(host: &H, kit: &Kit, d
     // let Rune scroll the overflow rather than hiding items past row six.
     let mut popup = col()
         .key(COMPLETION_LIST_KEY)
+        .role("listbox")
+        .label("SQL suggestions")
         .w(320.0)
         .min_h(0.0)
         .max_h(180.0)
@@ -1798,6 +1836,12 @@ fn completion_popup<H: QueryConsoleHost + CompletionHost>(host: &H, kit: &Kit, d
         popup = popup.child(
             row()
                 .key(completion_row_key(index))
+                .role("option")
+                .label(if detail.is_empty() {
+                    label.clone()
+                } else {
+                    format!("{label}, {detail}")
+                })
                 .w_full()
                 .h(22.0)
                 .center_y()
@@ -1840,6 +1884,7 @@ fn dispatch_prepared<H: QueryConsoleHost>(
     let model = host.query_model_mut();
     model.active_token = Some(request.token.clone());
     model.last_run_sql = request.sent_sql();
+    model.last_run_source = model.editor.text.clone();
     model.last_run_from_selection = from_selection;
     model.run_started_at = Some(crate::browse_refresh_host::monotonic_now());
     model.last_run_context = Some((context.profile_id.clone(), context.database.clone()));

@@ -92,7 +92,7 @@ fn restored_tab_installs_saved_presentation_only_for_current_completion() {
         .install_applied(&state.grid.column_metadata(), &state.browse.filters);
     let original_tab = tabs_host::active_tab_id(&state);
     tabs_host::add(&mut state);
-    tabs_host::select(&mut state, &original_tab);
+    tabs_host::select(&mut state, &original_tab, &mut Tx::default());
     assert_eq!(state.browse.page_size, BrowsePageSize::Fifty);
     assert_eq!(state.browse.filters[0].value.as_deref(), Some("7"));
     assert!(!state.has_page);

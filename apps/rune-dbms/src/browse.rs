@@ -24,6 +24,9 @@ pub struct BrowseState {
     pub page_size: BrowsePageSize,
     pub filters: Vec<TableFilterInput>,
     pub filter_draft: Vec<FilterRowDraft>,
+    /// The filter draft differed from the applied filters when this state was
+    /// stashed. A hidden tab keeps its draft here, so closing it can still warn.
+    pub draft_dirty: bool,
     pub sort: Option<TableSortInput>,
     /// Ordered secondary database sort keys, after `sort`, in priority order.
     /// Process-lifetime per-tab state: saved with the UI session and dropped on
@@ -53,6 +56,7 @@ impl Default for BrowseState {
             page_size: BrowsePageSize::TwentyFive,
             filters: Vec::new(),
             filter_draft: Vec::new(),
+            draft_dirty: false,
             sort: None,
             secondary_sorts: Vec::new(),
             local_sort_enabled: false,
@@ -92,6 +96,11 @@ impl UiSessions {
         }
         self.order.push(key.to_owned());
         self.items.get(key).cloned().unwrap_or_default()
+    }
+
+    /// Read a saved session without touching its LRU position.
+    pub fn peek(&self, key: &str) -> Option<&BrowseState> {
+        self.items.get(key)
     }
 
     pub fn save(&mut self, key: String, state: BrowseState) {
@@ -207,6 +216,7 @@ mod tests {
                 second_value: None,
             }],
             filter_draft: Vec::new(),
+            draft_dirty: false,
             sort: Some(TableSortInput {
                 column: "id".into(),
                 direction: TableSortDirection::Descending,

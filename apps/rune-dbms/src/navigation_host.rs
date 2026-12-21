@@ -424,7 +424,7 @@ mod history_shortcut_tests {
         let mut state = jump_scene();
         arm_jump_to_second_tab(&mut state);
 
-        tabs_host::switch_by_cycle(&mut state, true);
+        tabs_host::switch_by_cycle(&mut state, true, &mut Tx::default());
 
         assert!(
             state.pending_history_navigation.is_none(),
@@ -466,7 +466,7 @@ mod history_shortcut_tests {
         });
         state.query_grid.set_local_sort_enabled(true);
         // Leaving tab 2 snapshots its find/sort into runtime[tab2].
-        tabs_host::select(&mut state, "jump-tab-1");
+        tabs_host::select(&mut state, "jump-tab-1", &mut Tx::default());
         assert!(!state.query_find_visible);
 
         arm_jump_to_second_tab(&mut state);
@@ -478,9 +478,9 @@ mod history_shortcut_tests {
         // must be snapshotted back, not discarded with the consumed runtime.
         tabs_host::add(&mut state);
         assert!(state.pending_history_navigation.is_none());
-        tabs_host::select(&mut state, "jump-tab-1");
+        tabs_host::select(&mut state, "jump-tab-1", &mut Tx::default());
         assert!(!state.query_find_visible);
-        tabs_host::select(&mut state, "jump-tab-2");
+        tabs_host::select(&mut state, "jump-tab-2", &mut Tx::default());
         assert_eq!(state.query_find_text.text, "destination-find");
         assert!(state.query_find_visible);
         assert!(state.query_grid.local_sort_enabled());
@@ -1268,7 +1268,7 @@ impl CommandPaletteHost for State {
             load_object_catalog(self, false);
         }
     }
-    fn palette_select(&mut self, item: Item, keep_open: bool) {
+    fn palette_select(&mut self, item: Item, keep_open: bool, tx: &mut Tx) {
         if let Some(target) = object_target_for_item(self, &item) {
             select_object_target(self, target, keep_open);
             return;
@@ -1399,7 +1399,7 @@ impl CommandPaletteHost for State {
                 }
                 Action::OpenSettings => {
                     self.palette_dismiss();
-                    show_settings(self);
+                    show_settings(self, tx);
                 }
                 Action::DuplicateTab => {
                     self.palette_dismiss();
@@ -1423,7 +1423,7 @@ impl CommandPaletteHost for State {
                 Action::OpenDiagnostics => {
                     self.palette_dismiss();
                     if self.route != Route::Diagnostics {
-                        open_diagnostics(self);
+                        open_diagnostics(self, tx);
                     }
                 }
                 Action::RefreshObjectCatalog => load_object_catalog(self, true),
@@ -1484,14 +1484,14 @@ impl CommandPaletteHost for State {
                 }
             },
             Destination::Tab { context_id, .. } => {
-                tabs_host::select(self, &context_id);
+                tabs_host::select(self, &context_id, tx);
                 if !keep_open {
                     self.palette_dismiss();
                 }
             }
             Destination::SavedSnippet { sql, .. } => {
                 self.palette_dismiss();
-                super::show_sql(self);
+                super::show_sql(self, tx);
                 crate::query::query_view::run_snippet_sql(self, sql);
             }
             Destination::LoadDatabaseCatalog { profile_id } => {
@@ -1713,7 +1713,7 @@ impl ScratchpadHost for State {
         if let Some(target_tab) = target_tab {
             if target_tab.id != tabs_host::active_tab_id(self) {
                 let id = target_tab.id.clone();
-                tabs_host::select(self, &id);
+                tabs_host::select_without_focus(self, &id);
             }
         }
         let matching_context = self.profile.as_deref()
@@ -1993,7 +1993,7 @@ mod tests {
 
         // A table result uses the existing retained-page path.
         let item = find_object_item(&state, "events");
-        CommandPaletteHost::palette_select(&mut state, item, false);
+        CommandPaletteHost::palette_select(&mut state, item, false, &mut Tx::default());
         assert_eq!(state.table.as_deref(), Some("events"));
         assert!(
             !state.palette_open,
@@ -2005,7 +2005,7 @@ mod tests {
         state.palette_open = true;
         state.palette_layer = Layer::Objects;
         let item = find_object_item(&state, "trg_audit");
-        CommandPaletteHost::palette_select(&mut state, item, false);
+        CommandPaletteHost::palette_select(&mut state, item, false, &mut Tx::default());
         assert_eq!(state.route, Route::Overview);
         assert_eq!(
             state.overview.triggers.identity,
@@ -2020,7 +2020,7 @@ mod tests {
         state.palette_open = true;
         state.palette_layer = Layer::Objects;
         let item = find_object_item(&state, "calculate_tax");
-        CommandPaletteHost::palette_select(&mut state, item, false);
+        CommandPaletteHost::palette_select(&mut state, item, false, &mut Tx::default());
         assert_eq!(state.route, Route::Overview);
         assert_eq!(state.overview.object_source.kind, "ROUTINE");
         assert_eq!(state.overview.object_source.name, "calculate_tax");
@@ -2099,7 +2099,7 @@ mod tests {
         assert_eq!(item.title, "Slow orders");
         assert_eq!(item.id, "snippet:s1");
 
-        CommandPaletteHost::palette_select(&mut state, item, false);
+        CommandPaletteHost::palette_select(&mut state, item, false, &mut Tx::default());
         assert!(!state.palette_open);
         assert_eq!(state.route, super::super::Route::Sql);
         assert_eq!(
@@ -2349,7 +2349,7 @@ mod tests {
             .find(|item| matches!(&item.destination, Destination::Tab { context_id, .. } if context_id == &first_tab))
             .unwrap()
             .clone();
-        CommandPaletteHost::palette_select(&mut state, first_item, false);
+        CommandPaletteHost::palette_select(&mut state, first_item, false, &mut Tx::default());
         assert_eq!(tabs_host::active_tab_id(&state), first_tab);
         assert_eq!(state.database.as_deref(), Some("fixture_database"));
         assert_eq!(state.table.as_deref(), Some("fixture_events"));
@@ -2364,7 +2364,7 @@ mod tests {
             .find(|item| matches!(&item.destination, Destination::Tab { context_id, .. } if context_id == &second_tab))
             .unwrap()
             .clone();
-        CommandPaletteHost::palette_select(&mut state, second_item, true);
+        CommandPaletteHost::palette_select(&mut state, second_item, true, &mut Tx::default());
         assert_eq!(tabs_host::active_tab_id(&state), second_tab);
         assert!(state.palette_open);
     }
@@ -2405,6 +2405,7 @@ mod tests {
             &mut state,
             Item::table(destination, "table:", None),
             false,
+            &mut Tx::default(),
         );
 
         assert_eq!(state.tabs.as_ref().unwrap().tabs().len(), 2);
@@ -2583,7 +2584,7 @@ mod tests {
         state.database = Some("fixture_database".into());
         state.table = Some("fixture_events".into());
         tabs_host::navigation_changed(&mut state);
-        tabs_host::select(&mut state, &source);
+        tabs_host::select(&mut state, &source, &mut Tx::default());
         let entry = ScratchpadEntry::capture(
             "fixture_events",
             "note",
@@ -2862,9 +2863,19 @@ mod tests {
         assert!(state.palette_open);
         assert!(state.palette_ui.query.focused);
 
-        CommandPaletteHost::palette_select(&mut state, Item::action(Action::BrowseTable), true);
+        CommandPaletteHost::palette_select(
+            &mut state,
+            Item::action(Action::BrowseTable),
+            true,
+            &mut Tx::default(),
+        );
         assert!(matches!(state.palette_layer, Layer::Connections));
-        CommandPaletteHost::palette_select(&mut state, Item::action(Action::RecentTables), true);
+        CommandPaletteHost::palette_select(
+            &mut state,
+            Item::action(Action::RecentTables),
+            true,
+            &mut Tx::default(),
+        );
         assert_eq!(state.palette_layer, Layer::RecentTables);
         assert!(CommandPaletteHost::palette_back(&mut state));
         assert_eq!(state.palette_layer, Layer::Default);
@@ -2873,13 +2884,23 @@ mod tests {
         let mut state = grid_scene();
         show_palette(&mut state);
         state.palette_database_catalogs.remove("fixture-profile");
-        CommandPaletteHost::palette_select(&mut state, Item::action(Action::ChangeDatabase), true);
+        CommandPaletteHost::palette_select(
+            &mut state,
+            Item::action(Action::ChangeDatabase),
+            true,
+            &mut Tx::default(),
+        );
         assert!(
             state.palette_error.is_some(),
             "changing database loads the catalog for the active connection"
         );
         state.palette_error = None;
-        CommandPaletteHost::palette_select(&mut state, Item::action(Action::ChangeTable), true);
+        CommandPaletteHost::palette_select(
+            &mut state,
+            Item::action(Action::ChangeTable),
+            true,
+            &mut Tx::default(),
+        );
         assert!(matches!(state.palette_layer, Layer::Tables { .. }));
 
         state.palette_layer = Layer::BrowseTables {
@@ -2915,7 +2936,12 @@ mod tests {
             (Action::ClearFilters, "Unavailable: no table is open."),
         ] {
             state.status.clear();
-            CommandPaletteHost::palette_select(&mut state, Item::action(action), true);
+            CommandPaletteHost::palette_select(
+                &mut state,
+                Item::action(action),
+                true,
+                &mut Tx::default(),
+            );
             assert_eq!(state.status, expected, "action {action:?}");
         }
         CommandPaletteHost::palette_refresh(&mut state);
@@ -3008,7 +3034,12 @@ mod tests {
             Action::RefreshObjectCatalog,
         ] {
             state.palette_open = true;
-            CommandPaletteHost::palette_select(&mut state, Item::action(action), true);
+            CommandPaletteHost::palette_select(
+                &mut state,
+                Item::action(action),
+                true,
+                &mut Tx::default(),
+            );
         }
 
         let database = Database {
@@ -3055,7 +3086,7 @@ mod tests {
             frequency: None,
             search_text: None,
         };
-        CommandPaletteHost::palette_select(&mut state, connection, true);
+        CommandPaletteHost::palette_select(&mut state, connection, true, &mut Tx::default());
         assert!(matches!(
             state.palette_layer,
             Layer::BrowseDatabases { ref profile_id } if profile_id == "fixture-profile"
@@ -3069,6 +3100,7 @@ mod tests {
             &mut state,
             Item::database(database.clone(), "database:"),
             true,
+            &mut Tx::default(),
         );
         assert!(matches!(
             &state.palette_layer,
@@ -3087,6 +3119,7 @@ mod tests {
                 "database:",
             ),
             true,
+            &mut Tx::default(),
         );
         assert_eq!(
             state.status,
@@ -3096,6 +3129,7 @@ mod tests {
             &mut state,
             Item::database(database.clone(), "database:"),
             true,
+            &mut Tx::default(),
         );
         assert_eq!(state.database.as_deref(), Some("fixture_database"));
 
@@ -3113,6 +3147,7 @@ mod tests {
                 None,
             ),
             true,
+            &mut Tx::default(),
         );
         assert_eq!(state.table.as_deref(), Some("fixture_events"));
 
@@ -3130,6 +3165,7 @@ mod tests {
                 None,
             ),
             true,
+            &mut Tx::default(),
         );
         assert_eq!(
             state.status,
@@ -3152,6 +3188,7 @@ mod tests {
                 search_text: None,
             },
             false,
+            &mut Tx::default(),
         );
         assert_eq!(tabs_host::active_tab_id(&state), tab_id);
         assert!(!state.palette_open);

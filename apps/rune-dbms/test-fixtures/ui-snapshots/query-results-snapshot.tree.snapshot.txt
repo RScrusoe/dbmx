@@ -122,7 +122,7 @@ query-results-footer|group||true|false
 query-row-limit-trigger|combobox|Query row limit|true|false
 query-run-current|button|Run|true|false
 query-run-menu-trigger|group||true|false
-query-status-copy|text||true|false
+query-status-copy|status||true|false
 query-toggle-scratchpad|button|Scratchpad|true|false
 query-toolbar|group||true|false
 resize|separator|Resize email|true|false

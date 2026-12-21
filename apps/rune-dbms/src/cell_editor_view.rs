@@ -19,7 +19,9 @@ use super::{
 use my_dbms_ffi::{
     CellUpdateInput, GuardedCellWriteOutcome, PrimaryKeyValueInput, ProfileAccessMode,
 };
-use rune::{col, row, text, Color, Cx, El, ScrollSpec, Span, TextEdit, TextHighlight, TextStyle};
+use rune::{
+    col, row, text, Color, Cx, El, LiveRegion, ScrollSpec, Span, TextEdit, TextHighlight, TextStyle,
+};
 #[allow(unused_imports)]
 use rune_kit::syntax::{self, Highlighter, SyntaxTheme};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
@@ -589,6 +591,7 @@ pub fn copy_all_if_unselected(model: &CellEditorModel, tx: &mut rune::Tx) -> boo
         return false;
     }
     tx.copy(&model.editor.text);
+    tx.announce("Copied to clipboard.", LiveRegion::Polite);
     true
 }
 
@@ -1186,6 +1189,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
             if !model.truncated && !model.loading && !model.is_null && !model.editor.text.is_empty()
             {
                 tx.copy(&model.editor.text);
+                tx.announce("Copied to clipboard.", LiveRegion::Polite);
             }
         })
         .build(kit);

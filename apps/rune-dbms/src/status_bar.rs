@@ -147,7 +147,7 @@ pub trait Host: 'static {
         None
     }
     /// Open the diagnostics window (same action as the global chord).
-    fn show_diagnostics(&mut self) {}
+    fn show_diagnostics(&mut self, _tx: &mut Tx) {}
 }
 
 /// Renders the decided snapshot. Owns no state; the host supplies only the
@@ -166,6 +166,7 @@ pub fn view<H: Host>(bar: &StatusBarSnapshot, host: &H, kit: &Kit) -> El {
                 } else {
                     kit.c.text_muted
                 })
+                .role(if is_error { "alert" } else { "status" })
                 .key("status-bar-state"),
         );
     }
@@ -181,6 +182,7 @@ pub fn view<H: Host>(bar: &StatusBarSnapshot, host: &H, kit: &Kit) -> El {
             text(notice.to_owned())
                 .font(kit.ty.caption())
                 .color(kit.c.text_muted)
+                .role("status")
                 .key("browse-status-detail"),
         );
     }
@@ -203,7 +205,7 @@ pub fn view<H: Host>(bar: &StatusBarSnapshot, host: &H, kit: &Kit) -> El {
                     .variant(ButtonVariant::Ghost)
                     .control_size(rune_kit::ControlSize::Mini)
                     .help("Open the session diagnostics window.")
-                    .on_press(|host: &mut H| host.show_diagnostics())
+                    .on_press_tx(|host: &mut H, tx| host.show_diagnostics(tx))
                     .build(kit)
                     .help_keys(crate::keybind_catalog::Chord::cmd_shift("d").keycaps())
                     .key("status-bar-diagnostics"),
@@ -483,5 +485,41 @@ mod tests {
                 .expect("exact count button");
             assert_eq!(button.help.as_deref(), Some(EXACT_HELP));
         }
+    }
+
+    fn a11y_role(runtime: &Runtime<BarHost>, key: &str) -> Option<String> {
+        fn find(node: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
+            if node.get("key").and_then(|value| value.as_str()) == Some(key) {
+                return node.get("role").cloned();
+            }
+            node.get("children")
+                .and_then(|children| children.as_array())
+                .and_then(|children| children.iter().find_map(|child| find(child, key)))
+        }
+        find(&runtime.accessibility_json(), key).and_then(|role| role.as_str().map(str::to_owned))
+    }
+
+    #[test]
+    fn footer_status_is_a_polite_status_and_an_error_is_an_alert() {
+        let mut loading = bar();
+        loading.state = BarState::Loading;
+        let runtime = render(loading);
+        assert_eq!(
+            a11y_role(&runtime, "status-bar-state").as_deref(),
+            Some("status")
+        );
+        assert_eq!(
+            a11y_role(&runtime, "status-bar-count").as_deref(),
+            Some("label"),
+            "the row count is plain text, not a live status"
+        );
+
+        let mut failed = bar();
+        failed.state = BarState::Error("The page could not load.".into());
+        let runtime = render(failed);
+        assert_eq!(
+            a11y_role(&runtime, "status-bar-state").as_deref(),
+            Some("alert")
+        );
     }
 }

@@ -247,6 +247,9 @@ fn e2e_new_tab_query_switch_back_retains_editor() {
 
     assert!(active_key(&runtime, &format!("context-tab-close-{new_id}")));
     click_key(&mut runtime, &format!("context-tab-close-{new_id}"));
+    if runtime.state.pending_tab_close.is_some() {
+        click_key(&mut runtime, "tab-close-confirm");
+    }
     assert!(!runtime.state.query_tab_runtime.contains_key(&new_id));
     assert_ne!(runtime.state.tabs.as_ref().unwrap().active().id, new_id);
     assert!(active_key(&runtime, "context-tab-strip"));
@@ -1033,7 +1036,7 @@ fn e2e_browse_tab_retention_across_two_tables() {
     // Direct timing of the restore path, without frame-layout noise: a
     // retained page must install synchronously.
     let started = std::time::Instant::now();
-    tabs_host::select(&mut h.rt.state, &orders_tab);
+    tabs_host::select(&mut h.rt.state, &orders_tab, &mut Tx::default());
     let restore_elapsed = started.elapsed();
     assert_eq!(h.rt.state.table.as_deref(), Some("orders"));
     assert!(h.rt.state.has_page);

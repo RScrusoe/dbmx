@@ -41,7 +41,7 @@ pub trait CommandPaletteHost: 'static {
     /// On presentation, set `palette_view_state_mut().query.focused = true`.
     fn palette_query_changed(&mut self);
     /// Commit the typed item. `keep_open` is true for Tab chaining.
-    fn palette_select(&mut self, item: Item, keep_open: bool);
+    fn palette_select(&mut self, item: Item, keep_open: bool, tx: &mut Tx);
     /// Return to the preceding layer for Backspace on an empty field.
     fn palette_back(&mut self) -> bool;
     fn palette_dismiss(&mut self);
@@ -67,6 +67,8 @@ pub fn view<H: CommandPaletteHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
             | Layer::Tables { .. }
     );
     let c = &kit.c;
+    let row_keys = result_row_keys(&items);
+    let active_row = row_keys.get(state.highlight.index.max(0) as usize).cloned();
 
     let field = TextInput::new(&state.query)
         .label("Search command palette")
@@ -75,6 +77,7 @@ pub fn view<H: CommandPaletteHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
         .height(48.0)
         .width(None)
         .plain()
+        .active_descendant(active_row)
         .on_edit(|host: &mut H| &mut host.palette_view_state_mut().query)
         .on_change(|host: &mut H, _| {
             host.palette_view_state_mut().highlight.reset();
@@ -123,7 +126,6 @@ pub fn view<H: CommandPaletteHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
 
     let grouped = matches!(layer, Layer::Actions);
     let results = if !items.is_empty() {
-        let mut occurrences: HashMap<&str, usize> = HashMap::new();
         let mut rows = Vec::with_capacity(items.len() + 1);
         let mut last_group: Option<Group> = None;
         for (index, item) in items.iter().enumerate() {
@@ -134,19 +136,18 @@ pub fn view<H: CommandPaletteHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
                     last_group = Some(group);
                 }
             }
-            let occurrence = occurrences.entry(item.id.as_str()).or_default();
-            let key = row_key(&item.id, *occurrence);
-            *occurrence += 1;
             rows.push(result_row::<H>(
                 item,
                 index,
-                key,
+                row_keys[index].clone(),
                 host.palette_view_state().highlight.index as usize,
                 kit,
             ));
         }
         let mut body = col()
             .key(LIST_KEY)
+            .role("listbox")
+            .label("Results")
             .w_full()
             .h_full()
             .min_h(0.0)
@@ -267,11 +268,11 @@ fn handle_key<H: CommandPaletteHost>(host: &mut H, event: &rune::KeyEvent, tx: &
             true
         }
         Some(PaletteKey::Select) => {
-            select_highlighted(host, false);
+            select_highlighted(host, false, tx);
             true
         }
         Some(PaletteKey::KeepOpen) => {
-            select_highlighted(host, true);
+            select_highlighted(host, true, tx);
             true
         }
         Some(PaletteKey::Dismiss) => {
@@ -338,7 +339,7 @@ fn move_highlight<H: CommandPaletteHost>(host: &mut H, delta: i64, tx: &mut Tx) 
     }
 }
 
-fn select_highlighted<H: CommandPaletteHost>(host: &mut H, keep_open: bool) {
+fn select_highlighted<H: CommandPaletteHost>(host: &mut H, keep_open: bool, tx: &mut Tx) {
     let index = host.palette_view_state().highlight.index.max(0) as usize;
     if let Some(item) = host
         .palette_results()
@@ -347,7 +348,7 @@ fn select_highlighted<H: CommandPaletteHost>(host: &mut H, keep_open: bool) {
         .filter(|_| index < RESULT_LIMIT)
         .cloned()
     {
-        host.palette_select(item, keep_open);
+        host.palette_select(item, keep_open, tx);
     }
 }
 
@@ -375,6 +376,7 @@ fn result_row<H: CommandPaletteHost>(
     };
     let mut item_row = row()
         .key(key)
+        .role("option")
         .w_full()
         .h(36.0)
         .center_y()
@@ -429,12 +431,12 @@ fn result_row<H: CommandPaletteHost>(
                     .hover(index as i64, count);
             }
         })
-        .on_press(move |host: &mut H| {
+        .on_press_tx(move |host: &mut H, tx: &mut Tx| {
             let count = host.palette_results().items.len().min(RESULT_LIMIT);
             host.palette_view_state_mut()
                 .highlight
                 .hover(index as i64, count);
-            host.palette_select(item_copy.clone(), false);
+            host.palette_select(item_copy.clone(), false, tx);
         })
 }
 
@@ -540,6 +542,21 @@ fn layer_hint(layer: &Layer) -> String {
 
 fn row_key(id: &str, occurrence: usize) -> String {
     format!("command-palette-result:{}:{occurrence}", id.len()) + id
+}
+
+/// The key each visible result row gets, in list order. The highlighted row's
+/// key is the search field's active descendant, so both must agree.
+fn result_row_keys(items: &[Item]) -> Vec<String> {
+    let mut occurrences: HashMap<&str, usize> = HashMap::new();
+    items
+        .iter()
+        .map(|item| {
+            let occurrence = occurrences.entry(item.id.as_str()).or_default();
+            let key = row_key(&item.id, *occurrence);
+            *occurrence += 1;
+            key
+        })
+        .collect()
 }
 
 fn row_kind(item: &Item) -> &'static str {
@@ -865,7 +882,7 @@ mod tests {
             self.ui.highlight.reset();
             self.query_changed_calls += 1;
         }
-        fn palette_select(&mut self, item: Item, keep_open: bool) {
+        fn palette_select(&mut self, item: Item, keep_open: bool, _: &mut Tx) {
             self.selected.push((item.id, keep_open));
         }
         fn palette_back(&mut self) -> bool {
@@ -875,6 +892,83 @@ mod tests {
             self.dismissed = true;
         }
         fn palette_refresh(&mut self) {}
+    }
+
+    fn a11y_node<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if node.get("key").and_then(|value| value.as_str()) == Some(key) {
+            return Some(node);
+        }
+        node.get("children")
+            .and_then(|children| children.as_array())
+            .and_then(|children| children.iter().find_map(|child| a11y_node(child, key)))
+    }
+
+    fn active_descendant(node: &serde_json::Value) -> Option<String> {
+        if let Some(active) = node.get("activeDescendant") {
+            return active.as_str().map(str::to_owned);
+        }
+        node.get("children")
+            .and_then(|children| children.as_array())
+            .and_then(|children| children.iter().find_map(active_descendant))
+    }
+
+    #[test]
+    fn results_are_a_listbox_and_the_highlight_is_the_active_descendant() {
+        let items = (0..3)
+            .map(|index| Item {
+                id: format!("action:{index}"),
+                title: format!("Row {index}"),
+                subtitle: None,
+                destination: Destination::Action(Action::NewTab),
+                recency_rank: None,
+                frequency: None,
+                search_text: None,
+            })
+            .collect();
+        let mut ui = CommandPaletteViewState::default();
+        ui.query.focused = true;
+        let host = TestHost {
+            ui,
+            layer: Layer::Actions,
+            results: RankedResults {
+                items,
+                is_truncated: false,
+            },
+            selected: vec![],
+            dismissed: false,
+            back_handled: false,
+            query_changed_calls: 0,
+        };
+        let mut runtime = rune::Runtime::new(
+            host,
+            |host, cx| view(host, cx, &Kit::neutral(true)),
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+
+        let tree = runtime.accessibility_json();
+        let list = a11y_node(&tree, LIST_KEY).expect("results list");
+        assert_eq!(list["role"], "list-box");
+        let first = a11y_node(&tree, &row_key("action:0", 0)).expect("first row");
+        assert_eq!(first["role"], "list-box-option");
+        assert_eq!(
+            active_descendant(&tree).as_deref(),
+            Some(row_key("action:0", 0).as_str())
+        );
+
+        runtime.key(rune::KeyEvent {
+            key: Key::Down,
+            mods: Default::default(),
+        });
+        runtime.frame(0.1);
+
+        let tree = runtime.accessibility_json();
+        assert_eq!(
+            active_descendant(&tree),
+            Some(row_key("action:1", 0)),
+            "one Down moves the active descendant to the highlighted row"
+        );
     }
 
     #[test]

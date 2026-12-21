@@ -865,7 +865,7 @@ fn clicking_behind_dialog_does_not_select_sidebar() {
     crate::open_new_profile(&mut state);
     let mut harness = Harness::new(state);
     harness.settle(2);
-    harness.assert_mounted("profile-editor-panel", "group");
+    harness.assert_mounted("profile-editor-panel", "dialog");
     let profile_before = harness.rt.state.profile.clone();
     let target = harness.find("connection-profile-fixture-profile-02");
     let (x, y) = Harness::center(&target);
@@ -875,7 +875,7 @@ fn clicking_behind_dialog_does_not_select_sidebar() {
         harness.rt.state.profile, profile_before,
         "a click behind the dialog must not select a sidebar connection"
     );
-    harness.assert_mounted("profile-editor-panel", "group");
+    harness.assert_mounted("profile-editor-panel", "dialog");
 }
 
 fn menu_items(h: &Harness) -> Vec<String> {

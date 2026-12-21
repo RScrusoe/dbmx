@@ -115,8 +115,8 @@ use my_dbms_ffi::{
 use my_dbms_ffi::{ColumnChunk, ColumnKind, ProfileEngine, ProfileTlsMode, TableColumnRecord};
 use popup_guard::GuardedModal;
 use rune::{
-    col, el, icon, row, spacer, text, App, AppSpec, Cursor, Cx, Drag, El, FileDialogOptions, Phase,
-    TextEdit, TextStyle, Titlebar, Transition, Tx,
+    col, el, icon, row, spacer, text, App, AppSpec, Cursor, Cx, Drag, El, FileDialogOptions,
+    LiveRegion, Phase, TextEdit, TextStyle, Titlebar, Transition, Tx,
 };
 use rune_kit::{
     Badge, Button, ButtonVariant, Checkbox, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
@@ -384,6 +384,10 @@ struct State {
     saved_session: Option<startup_session::SavedSession>,
     startup_generation: u64,
     tabs: Option<tabs::TabWorkspace>,
+    /// A close waiting on the discard-draft confirmation.
+    pending_tab_close: Option<tabs_host::PendingTabClose>,
+    /// "Don't ask again" for the rest of this session.
+    skip_tab_close_confirmation: bool,
     pending_history_navigation: Option<navigation_host::PendingHistoryNavigation>,
     pending_scratchpad_return: Option<navigation_host::PendingScratchpadReturn>,
     tabs_view: tabs_view::TabsViewState,
@@ -830,8 +834,8 @@ impl status_bar::Host for State {
         })
     }
 
-    fn show_diagnostics(&mut self) {
-        open_diagnostics(self);
+    fn show_diagnostics(&mut self, tx: &mut Tx) {
+        open_diagnostics(self, tx);
     }
 }
 
@@ -897,7 +901,7 @@ impl query::query_view::QueryConsoleHost for State {
                 }
                 other => (other, None),
             };
-            handle.update(move |state, _| {
+            handle.update(move |state, tx| {
                 let applied = query::catch_worker_panic(|| {
                     if !query_completion_is_current_or_partial(
                         state,
@@ -909,13 +913,16 @@ impl query::query_view::QueryConsoleHost for State {
                     ) {
                         return;
                     }
-                    match result {
+                    let finished = match result {
                         Ok(Some(result)) => {
                             state.query_prepared = prepared;
-                            query_completed_guarded(state, generation, Ok(result));
+                            query_completed_guarded(state, generation, Ok(result))
                         }
-                        Ok(None) => {}
+                        Ok(None) => false,
                         Err(error) => query_completed_guarded(state, generation, Err(error)),
+                    };
+                    if finished {
+                        query::query_view::announce_query_outcome(state, tx);
                     }
                 });
                 if applied.is_err() {
@@ -1755,11 +1762,11 @@ fn query_completed_guarded(
     s: &mut State,
     generation: u64,
     result: Result<query::QueryRunResult, my_dbms_ffi::ExplorerError>,
-) {
+) -> bool {
     if !is_partial_query_result(result.as_ref().ok())
         && !s.query_model.controller.is_current_run(generation)
     {
-        return;
+        return false;
     }
     if s.query_model.load_more_in_flight && result.is_err() {
         let failure = s
@@ -1773,7 +1780,7 @@ fn query_completed_guarded(
             .controller
             .accept_failed_continuation(generation)
         {
-            return;
+            return false;
         }
         let message = failure.unwrap_or_else(|| "Could not load more rows.".into());
         s.query_model.load_more_in_flight = false;
@@ -1781,9 +1788,9 @@ fn query_completed_guarded(
         s.query_model.error = Some(message.clone());
         s.query_model.message = message;
         s.query_model.active_token = None;
-        return;
+        return true;
     }
-    query::query_view::query_completed(s, generation, result);
+    query::query_view::query_completed(s, generation, result)
 }
 
 fn invalidate_query_context(s: &mut State) {
@@ -1801,6 +1808,7 @@ fn invalidate_query_context(s: &mut State) {
     s.query_model.run_started_at = None;
     s.query_model.last_run_context = None;
     s.query_model.last_run_from_selection = false;
+    s.query_model.last_run_source.clear();
     s.query_history_open = false;
     s.query_model.message = "Write a query and press Command-Return".into();
     s.query_model.error = None;
@@ -1916,7 +1924,7 @@ fn dismiss_sql_completion_on_leave(s: &mut State) {
     s.sql_completion_editor_focused = false;
 }
 
-fn change_route(s: &mut State, route: Route) {
+fn change_route(s: &mut State, route: Route, tx: &mut Tx) {
     if s.route != route {
         s.auto_refresh_pending = None;
         if s.route == Route::Sql {
@@ -1924,6 +1932,7 @@ fn change_route(s: &mut State, route: Route) {
         }
     }
     s.route = route;
+    tabs_host::focus_surface(s, tx);
 }
 
 /// A popup belongs to the editor that requested it. If Rune moves focus to a
@@ -1941,16 +1950,16 @@ fn dismiss_completion_on_focus_loss(s: &mut State, focused: Option<&str>) {
     s.sql_completion_editor_focused = in_editor;
 }
 
-fn show_browse(s: &mut State) {
-    change_route(s, Route::Browse);
+fn show_browse(s: &mut State, tx: &mut Tx) {
+    change_route(s, Route::Browse, tx);
     tabs_host::navigation_changed(s);
 }
-fn show_sql(s: &mut State) {
-    change_route(s, Route::Sql);
+fn show_sql(s: &mut State, tx: &mut Tx) {
+    change_route(s, Route::Sql, tx);
     tabs_host::navigation_changed(s);
 }
-fn show_settings(s: &mut State) {
-    change_route(s, Route::Settings);
+fn show_settings(s: &mut State, tx: &mut Tx) {
+    change_route(s, Route::Settings, tx);
     if !s.settings_loaded && !s.settings.loading && !s.settings.load_failed {
         if s.engine.is_some() {
             s.settings_loaded = true;
@@ -1962,7 +1971,7 @@ fn show_settings(s: &mut State) {
 }
 
 /// ⌘⌥1/2/3 jump straight to the three workspace routes (Browse, Query, Overview).
-fn route_shortcut(s: &mut State, event: &rune::KeyEvent) -> bool {
+fn route_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if !event.mods.cmd || !event.mods.alt || event.mods.shift || event.mods.ctrl {
         return false;
     }
@@ -1973,8 +1982,8 @@ fn route_shortcut(s: &mut State, event: &rune::KeyEvent) -> bool {
         _ => return false,
     };
     match index {
-        1 => show_browse(s),
-        2 => show_sql(s),
+        1 => show_browse(s, tx),
+        2 => show_sql(s, tx),
         3 if s.table.is_some() => overview::request(s),
         _ => {}
     }
@@ -2359,7 +2368,7 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
                 folder_colors,
             )
         });
-        handle.update(move |state, _| {
+        handle.update(move |state, tx| {
             if state.startup_generation != startup_generation {
                 return;
             }
@@ -2421,7 +2430,7 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
                     state.error = None;
                     state.loading = false;
                     if state.route == Route::Settings {
-                        show_settings(state);
+                        show_settings(state, tx);
                     }
                     let restore_generation = state.startup_generation;
                     startup_host::restore_saved_active(state, restore_generation);
@@ -2476,6 +2485,7 @@ fn stash_active_browse_state(s: &mut State) {
         s.browse.selected_row = s.grid.table_state().cursor().map(str::to_owned);
         s.browse.inspected_row = s.inspector.as_ref().map(|row| row.row_identity.clone());
     }
+    s.browse.draft_dirty = tabs_host::filter_draft_dirty(s);
     s.ui_sessions.save(
         tabs_host::contextual_ui_key(s, profile, database, table),
         s.browse.clone(),
@@ -4177,6 +4187,7 @@ fn any_overlay_open(s: &State) -> bool {
         || s.export_open
         || s.complete_table_export_ui.open
         || s.cell_editor.is_some()
+        || s.pending_tab_close.is_some()
         || s.row_delete_confirmation.is_some()
         || s.row_delete_preview.is_some()
         || s.profile_editor.is_some()
@@ -4324,7 +4335,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
             || (event.mods.cmd
                 && matches!(&event.key, rune::Key::Text(key) if key.eq_ignore_ascii_case("d"))))
     {
-        open_diagnostics(s);
+        open_diagnostics(s, tx);
         diagnostics_dispatch::drain(s, tx);
         return true;
     }
@@ -4364,7 +4375,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
             .as_ref()
             .map(|tabs| tabs.active().id.clone())
             .unwrap_or_default();
-        tabs_host::close(s, &id);
+        tabs_host::close(s, &id, tx);
         overview::invalidate_overview(s);
         return true;
     }
@@ -4495,7 +4506,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         status_bar::Host::request_exact_count(s, tx);
         return true;
     }
-    if !modal_open && route_shortcut(s, event) {
+    if !modal_open && route_shortcut(s, event, tx) {
         return true;
     }
     for index in 1..=8usize {
@@ -4507,7 +4518,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
                 .map(|tab| tab.id.clone())
             {
                 s.auto_refresh_pending = None;
-                tabs_host::select(s, &id);
+                tabs_host::select(s, &id, tx);
                 overview::invalidate_overview(s);
             }
             return true;
@@ -4519,7 +4530,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         && !filter_picker_open(s)
     {
         s.auto_refresh_pending = None;
-        tabs_host::switch_by_cycle(s, !event.mods.shift);
+        tabs_host::switch_by_cycle(s, !event.mods.shift, tx);
         overview::invalidate_overview(s);
         return true;
     }
@@ -4680,13 +4691,13 @@ fn route_escape(state: &mut State, focused: Option<&str>) -> bool {
     }
 }
 
-fn open_diagnostics(s: &mut State) {
+fn open_diagnostics(s: &mut State, tx: &mut Tx) {
     if s.route == Route::Diagnostics {
         s.diagnostics.close();
-        change_route(s, Route::Browse);
+        change_route(s, Route::Browse, tx);
         return;
     }
-    change_route(s, Route::Diagnostics);
+    change_route(s, Route::Diagnostics, tx);
     s.diagnostics.open();
     diagnostics_dispatch::refresh_plan_lab_context(s);
 }
@@ -5362,7 +5373,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .child(
                         Button::new("Close Diagnostics")
                             .variant(ButtonVariant::Ghost)
-                            .on_press(open_diagnostics)
+                            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                                open_diagnostics(state, tx)
+                            })
                             .build(&kit),
                     ),
             )
@@ -6615,9 +6628,9 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     }),
                 )
                 .item(
-                    MenuItem::new(diagnostics_label).on_select(|state: &mut State| {
+                    MenuItem::new(diagnostics_label).on_select_tx(|state: &mut State, tx| {
                         state.browse_footer_overflow_open = false;
-                        open_diagnostics(state);
+                        open_diagnostics(state, tx);
                     }),
                 )
                 .on_close(|state: &mut State| state.browse_footer_overflow_open = false)
@@ -6682,6 +6695,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             cell_editor_size(s.cell_editor_width, s.cell_editor_height);
         let editor = cell_editor_view::view(s, cx, &k)
             .key("cell-editor-modal-content")
+            .label("Cell details")
             .w(editor_width)
             .h(editor_height)
             .max_w(860.0)
@@ -6726,6 +6740,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
     if s.row_delete_confirmation.is_some() {
         let sheet = row_delete_host::view(s, &k)
             .key("row-delete-modal-content")
+            .label("Delete row")
             .w(520.0)
             .max_w(560.0)
             .radius(12.0)
@@ -6751,6 +6766,42 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         overlays.push(
             rune::el()
                 .key("row-delete-modal-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .padding(20.0)
+                .center()
+                .child(sheet),
+        );
+    }
+    if s.pending_tab_close.is_some() {
+        let sheet = tabs_host::close_confirmation_view(s, &k)
+            .key("tab-close-modal-content")
+            .w(440.0)
+            .max_w(500.0)
+            .radius(12.0)
+            .border(1.0, k.c.border_muted)
+            .fill(k.c.layer_01)
+            .shadow(18.0, 36.0, k.c.scrim.alpha(0.45))
+            .transition(Transition::scale(0.97).combined(Transition::opacity()))
+            .focus_return(if s.route == Route::Sql {
+                "sql-editor"
+            } else {
+                "browse-grid"
+            })
+            .modal(true, tabs_host::cancel_close);
+        overlays.push(
+            rune::el()
+                .key("tab-close-scrim")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(theme::scrim(k.dark))
+                .a11y_hidden(),
+        );
+        overlays.push(
+            rune::el()
+                .key("tab-close-modal-layer")
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -6904,6 +6955,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .child(
                     col()
                         .key("export-panel")
+                        .label("Export rows")
                         .w(520.0)
                         .gap(10.0)
                         .padding(18.0)
@@ -6956,6 +7008,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                         .children(s.selected_export_error.as_ref().map(|error| {
                             text(error)
                                 .key("export-panel-error")
+                                .role("alert")
                                 .font(k.ty.small)
                                 .color(k.c.danger.fg)
                                 .w_full()
@@ -7100,6 +7153,7 @@ fn copy_selected_export(
         match grid::GridState::render_export_snapshot(&page, &selected, format, &options) {
             Ok(content) => {
                 tx.copy(content);
+                tx.announce("Copied to clipboard.", LiveRegion::Polite);
                 state.status = export_success_status(state, "copied");
                 state.export_open = false;
             }
@@ -7119,6 +7173,7 @@ fn copy_selected_export(
             match result {
                 Ok(content) => {
                     tx.copy(content);
+                    tx.announce("Copied to clipboard.", LiveRegion::Polite);
                     state.status = export_success_status(state, "copied");
                     state.export_open = false;
                 }
@@ -9034,7 +9089,10 @@ mod tests {
             &state.browse.filters,
             &state.browse.filter_draft,
         );
-        let expected = state.browse.clone();
+        let mut expected = state.browse.clone();
+        // The stashed draft is unapplied, so its saved session records it as
+        // dirty for the close confirmation; every other control is unchanged.
+        expected.draft_dirty = true;
 
         let target = table_sidebar_host::target(&state, "fixture_other").unwrap();
         table_sidebar_host::dispatch(
@@ -9078,7 +9136,10 @@ mod tests {
             &state.browse.filters,
             &state.browse.filter_draft,
         );
-        let expected = state.browse.clone();
+        let mut expected = state.browse.clone();
+        // Stashing records that the unapplied draft is dirty so a later close
+        // can warn; every control the test cares about is unchanged.
+        expected.draft_dirty = true;
         let target = table_sidebar_host::target(&state, "fixture_events").unwrap();
         table_sidebar_host::dispatch(
             &mut state,
@@ -9644,6 +9705,7 @@ mod tests {
         state.palette_select(
             command_palette::Item::action(command_palette::Action::OpenDiagnostics),
             false,
+            &mut Tx::default(),
         );
         assert_eq!(state.route, Route::Diagnostics);
         assert!(state.diagnostics.visible);
@@ -9652,6 +9714,7 @@ mod tests {
         state.palette_select(
             command_palette::Item::action(command_palette::Action::OpenDiagnostics),
             false,
+            &mut Tx::default(),
         );
         assert_eq!(
             state.route,
@@ -9984,7 +10047,7 @@ mod tests {
             &captured
         ));
         // Returning to the originating tab restores its immutable export ownership.
-        tabs_host::select(&mut state, &captured.tab);
+        tabs_host::select(&mut state, &captured.tab, &mut Tx::default());
         assert!(export_completion_is_current(
             &state,
             8,
@@ -12959,7 +13022,7 @@ mod tests {
     fn settings_without_an_engine_show_a_retry_state_instead_of_a_spinner() {
         let mut state = State::default();
         assert!(state.engine.is_none());
-        show_settings(&mut state);
+        show_settings(&mut state, &mut Tx::default());
         assert_eq!(state.route, Route::Settings);
         assert!(!state.settings.loading);
         assert!(state.settings.load_failed);
@@ -13030,7 +13093,7 @@ mod tests {
         assert!(state.query_model.active_token.is_none());
         assert_ne!(state.query_generation, before_generation);
 
-        tabs_host::select(&mut state, &old_id);
+        tabs_host::select(&mut state, &old_id, &mut Tx::default());
         assert_eq!(state.query_model.editor.text, "old draft");
         assert_eq!(state.route, Route::Sql);
     }
@@ -15196,7 +15259,7 @@ mod tests {
         let page_generation = state.page_generation;
         let row_count = state.grid.row_count();
         state.palette_open = true;
-        state.palette_select(Item::action(Action::ExportTable), false);
+        state.palette_select(Item::action(Action::ExportTable), false, &mut Tx::default());
 
         assert!(!state.palette_open);
         assert!(state.complete_table_export_ui.open);
@@ -15790,7 +15853,10 @@ mod tests {
 
         let stale_id = duplicate.id.clone();
         let stale_session = duplicate.session_id.clone();
-        tabs_host::close(&mut runtime.state, &stale_id);
+        tabs_host::close(&mut runtime.state, &stale_id, &mut Tx::default());
+        if runtime.state.pending_tab_close.is_some() {
+            tabs_host::confirm_close(&mut runtime.state, &mut Tx::default());
+        }
         assert_eq!(runtime.state.tabs.as_ref().unwrap().tabs().len(), 1);
         assert_eq!(
             runtime.state.tabs.as_ref().unwrap().active().id,
@@ -16034,6 +16100,7 @@ mod tests {
         state.palette_select(
             command_palette::Item::action(command_palette::Action::ClearFilters),
             false,
+            &mut Tx::default(),
         );
         assert!(state.browse.filters.is_empty());
         assert_eq!(state.browse.offset, 0);
@@ -16954,7 +17021,7 @@ mod tests {
             vec![snapshot_diff::DiffCell { row: 0, column: 1 }]
         );
 
-        tabs_host::close(&mut runtime.state, &tab_b);
+        tabs_host::close(&mut runtime.state, &tab_b, &mut Tx::default());
         assert_eq!(runtime.state.tabs.as_ref().unwrap().active().id, tab_a);
         install_browse_diff(
             &mut runtime.state,
@@ -19833,6 +19900,102 @@ mod escape_routing_runtime_tests {
     }
 
     #[test]
+    fn route_shortcut_moves_focus_to_the_destination_surface() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let mut runtime = mounted(state);
+        click(&mut runtime, "sql-editor");
+        assert_eq!(focused_keys(&runtime), vec!["sql-editor".to_string()]);
+
+        let route_key = |key: char| KeyEvent {
+            key: Key::Command(key),
+            mods: rune::Mods {
+                cmd: true,
+                alt: true,
+                ..Default::default()
+            },
+        };
+        runtime.key(route_key('1'));
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(focused_keys(&runtime), vec!["browse-grid".to_string()]);
+
+        runtime.key(route_key('2'));
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(focused_keys(&runtime), vec!["sql-editor".to_string()]);
+    }
+
+    #[test]
+    fn cancelling_the_discard_confirmation_keeps_the_dirty_tab() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let mut runtime = mounted(state);
+        click(&mut runtime, "sql-editor");
+        let before = runtime.state.tabs.as_ref().unwrap().tabs().len();
+
+        press_key(&mut runtime, Key::Command('w'));
+
+        assert!(runtime.state.pending_tab_close.is_some());
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("tab-close-modal-content")),
+            "the discard confirmation is mounted"
+        );
+        assert_eq!(runtime.state.tabs.as_ref().unwrap().tabs().len(), before);
+
+        click(&mut runtime, "tab-close-cancel");
+
+        assert!(runtime.state.pending_tab_close.is_none());
+        assert_eq!(
+            runtime.state.tabs.as_ref().unwrap().tabs().len(),
+            before,
+            "cancelling keeps the tab"
+        );
+    }
+
+    #[test]
+    fn switching_tabs_moves_focus_to_the_destination_surface() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        // The fixture installs a page directly; record the request that produced
+        // it so the Browse page is retained when the tab is left.
+        state.displayed_browse_request = Some(DisplayedBrowseRequest {
+            context: SelectedExportContext::capture(&state),
+            input: TableBrowseInput {
+                offset: 0,
+                page_size: BrowsePageSize::TwentyFive,
+                sort: None,
+                filters: Vec::new(),
+                default_sort: None,
+            },
+        });
+        // A second tab on the SQL route, leaving the first tab's Browse page
+        // retained so switching back can reinstall the grid.
+        tabs_host::add(&mut state);
+        state.tabs.as_mut().unwrap().active_mut().route = "sql".into();
+        state.route = Route::Sql;
+        let mut runtime = mounted(state);
+
+        click(&mut runtime, "sql-editor");
+        assert_eq!(focused_keys(&runtime), vec!["sql-editor".to_string()]);
+
+        press_key(&mut runtime, Key::Command('1'));
+        assert_eq!(
+            focused_keys(&runtime),
+            vec!["browse-grid".to_string()],
+            "switching to a Browse tab focuses its grid"
+        );
+
+        press_key(&mut runtime, Key::Command('2'));
+        assert_eq!(
+            focused_keys(&runtime),
+            vec!["sql-editor".to_string()],
+            "switching back focuses the SQL editor"
+        );
+    }
+
+    #[test]
     fn escape_from_find_returns_focus_to_grid() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
@@ -20278,6 +20441,43 @@ mod sql_completion_runtime_tests {
         runtime.frame(1.0 / 60.0);
     }
 
+    fn a11y_node<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if node.get("key").and_then(|value| value.as_str()) == Some(key) {
+            return Some(node);
+        }
+        node.get("children")
+            .and_then(|children| children.as_array())
+            .and_then(|children| children.iter().find_map(|child| a11y_node(child, key)))
+    }
+
+    #[test]
+    fn completion_popup_is_a_listbox_with_the_highlight_as_active_descendant() {
+        let mut runtime = Runtime::new(
+            completion_scene(),
+            view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        focus_editor(&mut runtime);
+        runtime.key(KeyEvent::from(Key::Down));
+        runtime.frame(1.0 / 60.0);
+
+        let tree = runtime.accessibility_json();
+        let popup = a11y_node(&tree, query::query_completion::COMPLETION_LIST_KEY)
+            .expect("mounted completion popup");
+        assert_eq!(popup["role"], "list-box");
+        let selected = a11y_node(&tree, &query::query_completion::completion_row_key(1))
+            .expect("highlighted suggestion");
+        assert_eq!(selected["role"], "list-box-option");
+        let editor = a11y_node(&tree, "sql-editor").expect("mounted SQL editor");
+        assert_eq!(
+            editor["activeDescendant"],
+            query::query_completion::completion_row_key(1),
+            "the editor names the highlighted suggestion"
+        );
+    }
+
     #[test]
     fn mounted_runtime_completion_keys_accept_only_after_navigation() {
         let mut runtime = Runtime::new(
@@ -20429,6 +20629,290 @@ mod sql_completion_runtime_tests {
             assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), width);
             assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), height);
         }
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod a11y_roles_and_announcements {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn mounted(state: State) -> Runtime<State> {
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+        runtime
+    }
+
+    fn a11y_node<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if node.get("key").and_then(|value| value.as_str()) == Some(key) {
+            return Some(node);
+        }
+        node.get("children")
+            .and_then(|children| children.as_array())
+            .and_then(|children| children.iter().find_map(|child| a11y_node(child, key)))
+    }
+
+    fn a11y_role(runtime: &Runtime<State>, key: &str) -> Option<String> {
+        let tree = runtime.accessibility_json();
+        a11y_node(&tree, key)
+            .and_then(|node| node.get("role"))
+            .and_then(|role| role.as_str())
+            .map(str::to_owned)
+    }
+
+    /// Every named live region in the tree: (name, politeness).
+    fn live_regions(runtime: &Runtime<State>) -> Vec<(String, String)> {
+        fn walk(node: &serde_json::Value, out: &mut Vec<(String, String)>) {
+            let live = node
+                .get("states")
+                .and_then(|states| states.as_array())
+                .and_then(|states| {
+                    states.iter().find_map(|state| {
+                        let state = state.as_str()?;
+                        state
+                            .strip_prefix("live-")
+                            .map(|politeness| politeness.to_owned())
+                    })
+                });
+            let name = node.get("name").and_then(|name| name.as_str());
+            if let (Some(politeness), Some(name)) = (live, name) {
+                if !name.is_empty() {
+                    out.push((name.to_owned(), politeness));
+                }
+            }
+            if let Some(children) = node
+                .get("children")
+                .and_then(|children| children.as_array())
+            {
+                for child in children {
+                    walk(child, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&runtime.accessibility_json(), &mut out);
+        out
+    }
+
+    #[test]
+    fn query_status_exposes_status_and_alert_roles() {
+        let mut sql = State::default();
+        fixture_sql_scene(&mut sql);
+        let runtime = mounted(sql);
+        assert_eq!(
+            a11y_role(&runtime, "query-status-copy").as_deref(),
+            Some("status")
+        );
+
+        let mut failed = State::default();
+        fixture_sql_scene(&mut failed);
+        failed.query_model.error = Some("The query failed.".into());
+        let runtime = mounted(failed);
+        assert_eq!(
+            a11y_role(&runtime, "query-status-copy").as_deref(),
+            Some("alert")
+        );
+    }
+
+    #[test]
+    fn browse_error_banner_is_an_alert() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.has_page = false;
+        state.error = Some("The page could not be loaded.".into());
+        let runtime = mounted(state);
+
+        let tree = runtime.accessibility_json();
+        fn has_alert(node: &serde_json::Value) -> bool {
+            node.get("role").and_then(|role| role.as_str()) == Some("alert")
+                || node
+                    .get("children")
+                    .and_then(|children| children.as_array())
+                    .is_some_and(|children| children.iter().any(has_alert))
+        }
+        assert!(has_alert(&tree), "{tree}");
+    }
+
+    fn prepared_request(state: &mut State, sql: &str) -> query::QueryExecutionRequest {
+        let context = query::QueryContext {
+            profile_id: "fixture-profile".into(),
+            database: "fixture_database".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+        };
+        state
+            .query_model
+            .controller
+            .set_engine(ProfileEngine::MySql);
+        match state.query_model.controller.prepare_with_outcome(
+            &context,
+            sql,
+            0,
+            query::StatementSelection::Current,
+            100,
+        ) {
+            query::RunOutcome::Dispatched(request) => request,
+            other => panic!("expected a dispatched query, got {other:?}"),
+        }
+    }
+
+    fn empty_result_page() -> TablePageRecord {
+        TablePageRecord {
+            columns: None,
+            column_chunks: Vec::new(),
+            offset: 0,
+            page_size: 25,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 0,
+            column_count: 0,
+            schema_generation: 1,
+            effective_sort: None,
+        }
+    }
+
+    fn names_with_role(node: &serde_json::Value, role: &str, out: &mut Vec<String>) {
+        if node.get("role").and_then(|value| value.as_str()) == Some(role) {
+            if let Some(name) = node.get("name").and_then(|name| name.as_str()) {
+                if !name.is_empty() {
+                    out.push(name.to_owned());
+                }
+            }
+        }
+        if let Some(children) = node
+            .get("children")
+            .and_then(|children| children.as_array())
+        {
+            for child in children {
+                names_with_role(child, role, out);
+            }
+        }
+    }
+
+    fn dialog_names(runtime: &Runtime<State>) -> Vec<String> {
+        let mut out = Vec::new();
+        names_with_role(&runtime.accessibility_json(), "dialog", &mut out);
+        out
+    }
+
+    #[test]
+    fn every_modal_root_is_a_named_dialog() {
+        let mut cell = State::default();
+        fixture_grid_scene(&mut cell);
+        cell.cell_editor = Some(cell_editor_view::CellEditorModel::new(
+            None,
+            cell_editor::CellValue::Text("draft".into()),
+            false,
+            true,
+        ));
+        assert!(
+            dialog_names(&mounted(cell))
+                .iter()
+                .any(|name| name == "Cell details"),
+            "the cell editor is a named dialog"
+        );
+
+        let mut export = State::default();
+        fixture_export_scene(&mut export);
+        assert!(
+            dialog_names(&mounted(export))
+                .iter()
+                .any(|name| name == "Export rows"),
+            "the export chooser is a named dialog"
+        );
+
+        let mut profile = State::default();
+        fixture_profile_editor_scene(&mut profile);
+        assert!(
+            dialog_names(&mounted(profile))
+                .iter()
+                .any(|name| name == "Connection"),
+            "the connection form is a named dialog"
+        );
+    }
+
+    #[test]
+    fn row_delete_confirmation_is_a_named_dialog() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.row_delete_confirmation = Some(row_delete_host::Confirmation {
+            operation_id: 1,
+            sql: vec!["DELETE FROM `t` WHERE `id` = 1001".into()],
+            input: my_dbms_ffi::RowDeleteInput { rows: Vec::new() },
+            context: row_delete_host::DeleteContext {
+                route: Route::Browse,
+                tab_id: "tab".into(),
+                session_id: "session".into(),
+                profile_id: state.profile.clone().unwrap_or_default(),
+                database: state.database.clone().unwrap_or_default(),
+                table: state.table.clone().unwrap_or_default(),
+                table_key: state.grid_key.clone().unwrap_or_default(),
+                generation: state.page_generation,
+                row_identities: vec!["identity".into()],
+            },
+            row_count: 1,
+        });
+        assert!(
+            dialog_names(&mounted(state))
+                .iter()
+                .any(|name| name == "Delete row"),
+            "the row delete sheet is a named dialog"
+        );
+    }
+
+    #[test]
+    fn query_completion_announces_finished_and_failure() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let request = prepared_request(&mut state, "SELECT 1");
+        state.query_prepared =
+            grid::prepare_page("query:announce", &empty_result_page(), None).ok();
+        let mut runtime = mounted(state);
+        let result = query::QueryRunResult {
+            page: empty_result_page(),
+            statements_completed: 1,
+            continuation_guard: None,
+            rerun_notice: None,
+        };
+        runtime.update(|state, tx| {
+            let finished = query_completed_guarded(state, request.generation, Ok(result));
+            assert!(finished, "the current generation completes");
+            query::query_view::announce_query_outcome(state, tx);
+        });
+        runtime.frame(1.0 / 60.0);
+        let regions = live_regions(&runtime);
+        assert!(
+            regions
+                .iter()
+                .any(|(name, politeness)| name.starts_with("Query finished")
+                    && politeness == "polite"),
+            "{regions:?}"
+        );
+
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let request = prepared_request(&mut state, "SELECT broken");
+        let mut runtime = mounted(state);
+        runtime.update(|state, tx| {
+            let finished = query_completed_guarded(
+                state,
+                request.generation,
+                Err(my_dbms_ffi::ExplorerError::Connection),
+            );
+            assert!(finished);
+            query::query_view::announce_query_outcome(state, tx);
+        });
+        runtime.frame(1.0 / 60.0);
+        let regions = live_regions(&runtime);
+        assert!(
+            regions
+                .iter()
+                .any(|(name, politeness)| name.starts_with("Query failed")
+                    && politeness == "assertive"),
+            "{regions:?}"
+        );
     }
 }
 
@@ -21712,7 +22196,7 @@ mod query_tab_isolation_tests {
         assert!(state.query_local_sort.is_some());
 
         let target = second_tab_id(&state);
-        tabs_host::select(&mut state, &target);
+        tabs_host::select(&mut state, &target, &mut Tx::default());
 
         assert_eq!(state.route, Route::Sql);
         assert!(
@@ -21741,7 +22225,7 @@ mod query_tab_isolation_tests {
 
         let previous_find_generation = state.query_find_generation;
         let target = second_tab_id(&state);
-        tabs_host::select(&mut state, &target);
+        tabs_host::select(&mut state, &target, &mut Tx::default());
 
         assert_ne!(state.query_find_generation, previous_find_generation);
         assert_eq!(state.query_find_generation, state.query_generation);
@@ -21775,7 +22259,7 @@ mod query_tab_isolation_tests {
         );
 
         let target = second_tab_id(&state);
-        tabs_host::select(&mut state, &target);
+        tabs_host::select(&mut state, &target, &mut Tx::default());
 
         QueryConsoleHost::record_query_history(
             &mut state,
@@ -22682,7 +23166,7 @@ mod palette_catalog_cache_tests {
                 state.query_model.completion.visible,
                 "editor keeps its popup"
             );
-            change_route(&mut state, Route::Browse);
+            change_route(&mut state, Route::Browse, &mut Tx::default());
             assert!(!state.query_model.completion.visible);
         }
 

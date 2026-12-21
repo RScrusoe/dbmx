@@ -441,6 +441,49 @@ fn try_restore_retained_browse(state: &mut State) -> bool {
     true
 }
 
+/// The surface a route's user starts from: the browse grid or the SQL editor.
+/// Other routes (settings, diagnostics, connections) own no single surface.
+fn surface_key(route: Route) -> Option<&'static str> {
+    match route {
+        Route::Browse => Some("browse-grid"),
+        Route::Sql => Some("sql-editor"),
+        _ => None,
+    }
+}
+
+/// Whether `key` names an element of the route's own surface. Focus on any of
+/// them survives a switch, so it must not be taken away; focus left on the
+/// departing tab's surface does not.
+fn focus_is_inside(route: Route, key: Option<&str>) -> bool {
+    let Some(key) = key else {
+        return false;
+    };
+    match route {
+        Route::Browse => {
+            key == "browse-grid"
+                || key.starts_with("browse-")
+                || key.starts_with("filter-")
+                || key == "filter-value"
+        }
+        Route::Sql => key == "sql-editor" || key.starts_with("query-"),
+        _ => true,
+    }
+}
+
+/// Put focus on the destination's natural surface after a tab switch, close or
+/// route change. The departing tab's focused element unmounts with it, so
+/// without this focus stays unset until the user clicks or tabs from the start.
+/// `focus_when_shown` waits for the surface to mount in this same commit.
+pub(super) fn focus_surface(state: &State, tx: &mut Tx) {
+    let Some(surface) = surface_key(state.route) else {
+        return;
+    };
+    if focus_is_inside(state.route, tx.focused()) {
+        return;
+    }
+    tx.focus_when_shown(surface, false);
+}
+
 pub(super) fn restore_active(state: &mut State, request_page: bool) {
     let Some(tab) = state.tabs.as_ref().map(|tabs| tabs.active().clone()) else {
         return;
@@ -561,7 +604,17 @@ pub(super) fn restore_active(state: &mut State, request_page: bool) {
     }
 }
 
-pub(super) fn select(state: &mut State, id: &str) {
+pub(super) fn select(state: &mut State, id: &str, tx: &mut Tx) {
+    select_impl(state, id, Some(tx));
+}
+
+/// Select a tab where no `Tx` is in reach (a worker page completion): the
+/// switch still restores the tab, but focus waits for the next user input.
+pub(super) fn select_without_focus(state: &mut State, id: &str) {
+    select_impl(state, id, None);
+}
+
+fn select_impl(state: &mut State, id: &str, mut tx: Option<&mut Tx>) {
     if active_tab_id(state) == id {
         return;
     }
@@ -579,6 +632,9 @@ pub(super) fn select(state: &mut State, id: &str) {
         .as_mut()
         .and_then(|tabs| tabs.select_id(id).ok().flatten());
     restore_active(state, true);
+    if let Some(tx) = tx.as_deref_mut() {
+        focus_surface(state, tx);
+    }
     persist_navigation(state);
 }
 
@@ -625,6 +681,7 @@ pub(super) fn open_sql_console_with_sql(state: &mut State, sql: String) {
     state.query_model.editor = rune::TextEdit::new(sql);
     state.query_model.note_editor_changed();
     state.query_model.last_run_sql.clear();
+    state.query_model.last_run_source.clear();
     state.query_model.result_rows = 0;
     state.query_model.has_more = false;
     state.query_model.load_more_in_flight = false;
@@ -669,7 +726,7 @@ pub(super) fn duplicate(state: &mut State) {
 /// Context-menu "Duplicate Tab" must clone the right-clicked tab, not whichever
 /// tab was active. Guard on the target first so a no-op never changes context,
 /// then select it so the shared duplicate path snapshots and clones its state.
-fn duplicate_target(state: &mut State, id: &str) {
+fn duplicate_target(state: &mut State, id: &str, tx: &mut Tx) {
     let target_duplicable = state.tabs.as_ref().is_some_and(|tabs| {
         tabs.can_add()
             && tabs
@@ -684,12 +741,103 @@ fn duplicate_target(state: &mut State, id: &str) {
         return;
     }
     if active_tab_id(state) != id {
-        select(state, id);
+        select(state, id, tx);
     }
     duplicate(state);
 }
 
-pub(super) fn close(state: &mut State, id: &str) {
+/// A tab close waiting for the user to confirm discarding an unrun draft.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingTabClose {
+    pub tab_id: String,
+    pub title: String,
+    pub dont_ask_again: bool,
+}
+
+/// Whether closing `id` would discard SQL or filter text the user has not run.
+pub(super) fn tab_has_unsaved_draft(state: &State, id: &str) -> bool {
+    let Some(tab) = state
+        .tabs
+        .as_ref()
+        .and_then(|tabs| tabs.tabs().iter().find(|tab| tab.id == id))
+    else {
+        return false;
+    };
+    if active_tab_id(state) == id {
+        return active_draft_dirty(state);
+    }
+    let sql_dirty = !tab.sql.trim().is_empty()
+        && state
+            .query_tab_runtime
+            .get(&tab.id)
+            .is_none_or(|runtime| runtime.last_run_source != tab.sql);
+    let filter_dirty = ui_key_for_tab(&tab.id, &tab.identity)
+        .and_then(|key| state.ui_sessions.peek(&key))
+        .is_some_and(|browse| browse.draft_dirty);
+    sql_dirty || filter_dirty
+}
+
+fn active_draft_dirty(state: &State) -> bool {
+    let editor = &state.query_model.editor;
+    let sql_dirty =
+        !editor.text.trim().is_empty() && editor.text != state.query_model.last_run_source;
+    sql_dirty || filter_draft_dirty(state)
+}
+
+/// Whether the filter editor holds rows that would apply differently from the
+/// installed filters. Nothing is dirty while no table's editor is installed.
+pub(super) fn filter_draft_dirty(state: &State) -> bool {
+    if state.filter_editor_key.is_none() {
+        return false;
+    }
+    let columns = state.grid.column_metadata();
+    !state.filter_editor.draft_matches_applied(
+        &columns,
+        <State as filter_editor_view::FilterEditorHost>::filter_conversion_revision(state),
+        |column, value| {
+            <State as filter_editor_view::FilterEditorHost>::convert_filter_value(
+                state, column, value,
+            )
+        },
+    )
+}
+
+pub(super) fn close(state: &mut State, id: &str, tx: &mut Tx) {
+    if state.pending_tab_close.is_some() {
+        return;
+    }
+    if !state.skip_tab_close_confirmation && tab_has_unsaved_draft(state, id) {
+        let title = state
+            .tab_items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.label().0.to_owned())
+            .unwrap_or_else(|| "This tab".to_owned());
+        state.pending_tab_close = Some(PendingTabClose {
+            tab_id: id.to_owned(),
+            title,
+            dont_ask_again: false,
+        });
+        return;
+    }
+    close_now(state, id, tx);
+}
+
+pub(super) fn confirm_close(state: &mut State, tx: &mut Tx) {
+    let Some(pending) = state.pending_tab_close.take() else {
+        return;
+    };
+    if pending.dont_ask_again {
+        state.skip_tab_close_confirmation = true;
+    }
+    close_now(state, &pending.tab_id, tx);
+}
+
+pub(super) fn cancel_close(state: &mut State) {
+    state.pending_tab_close = None;
+}
+
+fn close_now(state: &mut State, id: &str, tx: &mut Tx) {
     let Some(index) = state
         .tabs
         .as_ref()
@@ -739,10 +887,70 @@ pub(super) fn close(state: &mut State, id: &str) {
     }
     if was_active {
         restore_active(state, true);
+        focus_surface(state, tx);
     } else {
         refresh_presentations(state);
     }
     persist_navigation(state);
+}
+
+/// The confirm-on-close sheet's body. The caller wraps it in the modal layer.
+pub(super) fn close_confirmation_view(state: &State, kit: &Kit) -> El {
+    let pending = state
+        .pending_tab_close
+        .as_ref()
+        .expect("close confirmation is mounted only while a close is pending");
+    col()
+        .key("tab-close-content")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("Close tab and discard changes?")
+                .font(rune::TextStyle::new(16.0, 600.0))
+                .color(kit.c.text_base)
+                .key("tab-close-title"),
+        )
+        .child(
+            text(format!(
+                "{} has SQL or filter text that has not run. Closing it discards that draft.",
+                pending.title
+            ))
+            .font(kit.ty.body)
+            .color(kit.c.text_muted)
+            .wrap()
+            .key("tab-close-detail"),
+        )
+        .child(
+            Checkbox::new(pending.dont_ask_again)
+                .label("Don't ask again")
+                .on_toggle(|state: &mut State| {
+                    if let Some(pending) = state.pending_tab_close.as_mut() {
+                        pending.dont_ask_again = !pending.dont_ask_again;
+                    }
+                })
+                .build(kit)
+                .key("tab-close-dont-ask"),
+        )
+        .child(
+            row()
+                .key("tab-close-actions")
+                .w_full()
+                .gap(8.0)
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(cancel_close)
+                        .build(kit)
+                        .key("tab-close-cancel"),
+                )
+                .child(
+                    Button::new("Close Tab")
+                        .variant(ButtonVariant::Danger)
+                        .on_press_tx(confirm_close)
+                        .build(kit)
+                        .key("tab-close-confirm"),
+                ),
+        )
 }
 
 fn clear_session(state: &State, session_id: String) {
@@ -775,7 +983,7 @@ pub(super) fn reorder(state: &mut State, id: &str, destination: usize) {
     persist_navigation(state);
 }
 
-pub(super) fn switch_by_cycle(state: &mut State, forward: bool) {
+pub(super) fn switch_by_cycle(state: &mut State, forward: bool, tx: &mut Tx) {
     if !state.tabs.as_ref().is_some_and(TabWorkspace::can_cycle) {
         return;
     }
@@ -794,6 +1002,7 @@ pub(super) fn switch_by_cycle(state: &mut State, forward: bool) {
         .is_some()
     {
         restore_active(state, true);
+        focus_surface(state, tx);
     }
 }
 
@@ -822,17 +1031,17 @@ impl TabsViewHost for State {
     fn tabs_view_state_mut(&mut self) -> &mut TabsViewState {
         &mut self.tabs_view
     }
-    fn tabs_view_select(&mut self, id: &str) {
-        select(self, id);
+    fn tabs_view_select(&mut self, id: &str, tx: &mut Tx) {
+        select(self, id, tx);
     }
     fn tabs_view_add(&mut self) {
         add(self);
     }
-    fn tabs_view_close(&mut self, id: &str) {
-        close(self, id);
+    fn tabs_view_close(&mut self, id: &str, tx: &mut Tx) {
+        close(self, id, tx);
     }
-    fn tabs_view_duplicate(&mut self, id: &str) {
-        duplicate_target(self, id);
+    fn tabs_view_duplicate(&mut self, id: &str, tx: &mut Tx) {
+        duplicate_target(self, id, tx);
     }
     fn tabs_view_reorder(&mut self, id: &str, destination_index: usize) {
         reorder(self, id, destination_index);
@@ -1048,8 +1257,8 @@ mod tests {
         let active = active_tab_id(&state);
         let generation = state.quick_connect_generation;
 
-        switch_by_cycle(&mut state, true);
-        switch_by_cycle(&mut state, false);
+        switch_by_cycle(&mut state, true, &mut Tx::default());
+        switch_by_cycle(&mut state, false, &mut Tx::default());
 
         assert_eq!(active_tab_id(&state), active);
         assert_eq!(state.query_model.editor.text, "select one");
@@ -1064,16 +1273,16 @@ mod tests {
             database_name: Some("second-db".into()),
             table_name: Some("second-table".into()),
         });
-        select(&mut state, "rune-tab-2");
+        select(&mut state, "rune-tab-2", &mut Tx::default());
         state.query_model.editor = rune::TextEdit::new("select from second".to_owned());
         if let Some(tab) = state.tabs.as_mut().map(|tabs| tabs.active_mut()) {
             tab.route = "sql".to_owned();
         }
         state.route = super::super::Route::Sql;
-        select(&mut state, "rune-tab-1");
+        select(&mut state, "rune-tab-1", &mut Tx::default());
         assert_eq!(active_tab_id(&state), "rune-tab-1");
 
-        state.tabs_view_duplicate("rune-tab-2");
+        state.tabs_view_duplicate("rune-tab-2", &mut Tx::default());
 
         assert_eq!(active_tab_id(&state), "rune-tab-3");
         assert_eq!(state.profile.as_deref(), Some("second-profile"));
@@ -1097,7 +1306,7 @@ mod tests {
             .query_model
             .editor
             .replace_text("edited in duplicate".to_owned());
-        select(&mut state, "rune-tab-2");
+        select(&mut state, "rune-tab-2", &mut Tx::default());
         assert_eq!(state.query_model.editor.text, "select from second");
     }
 
@@ -1213,8 +1422,8 @@ mod tests {
         );
         assert_eq!(state.ui_sessions.len(), 2);
 
-        select(&mut state, "rune-tab-2");
-        close(&mut state, "rune-tab-1");
+        select(&mut state, "rune-tab-2", &mut Tx::default());
+        close(&mut state, "rune-tab-1", &mut Tx::default());
 
         assert_eq!(
             state.ui_sessions.len(),
@@ -1234,7 +1443,7 @@ mod tests {
         state
             .palette_database_catalogs
             .insert("second-profile".into(), vec!["second-db".into()]);
-        select(&mut state, "rune-tab-2");
+        select(&mut state, "rune-tab-2", &mut Tx::default());
         assert_eq!(state.profile.as_deref(), Some("second-profile"));
         assert_eq!(state.databases, ["second-db"]);
         assert!(state.tables.is_empty());
@@ -1250,7 +1459,7 @@ mod tests {
         state.install_tables(vec!["live-only".into()]);
         let revision = state.tables_revision;
 
-        select(&mut state, "rune-tab-2");
+        select(&mut state, "rune-tab-2", &mut Tx::default());
 
         assert_eq!(state.profile.as_deref(), Some("first-profile"));
         assert_eq!(state.databases, ["first-db"]);
@@ -1276,7 +1485,7 @@ mod tests {
             ("second-profile".into(), "second-db".into()),
             vec!["second-table".into()],
         );
-        select(&mut state, "rune-tab-2");
+        select(&mut state, "rune-tab-2", &mut Tx::default());
         assert_eq!(state.database.as_deref(), Some("second-db"));
         assert_eq!(state.databases, ["second-db"]);
         assert_eq!(state.tables, ["second-table"]);
@@ -1296,7 +1505,7 @@ mod tests {
             ("second-profile".into(), "second-db".into()),
             vec!["second-table".into()],
         );
-        select(&mut state, "rune-tab-2");
+        select(&mut state, "rune-tab-2", &mut Tx::default());
         assert_eq!(state.profile.as_deref(), Some("second-profile"));
         assert_eq!(state.database.as_deref(), Some("second-db"));
         assert_eq!(state.table.as_deref(), Some("second-table"));
@@ -1362,7 +1571,7 @@ mod tests {
         state.compare_open = true;
         state.overview.data_quality.open = true;
 
-        select(&mut state, "rune-tab-2");
+        select(&mut state, "rune-tab-2", &mut Tx::default());
 
         assert!(state.compare.result.is_none());
         assert!(!state.compare_open);
@@ -1394,14 +1603,14 @@ mod tests {
         state.query_grid.set_local_sort_enabled(true);
 
         // Switching away captures tab 1's find/sort; the new tab starts clean.
-        select(&mut state, "rune-tab-2");
+        select(&mut state, "rune-tab-2", &mut Tx::default());
         assert!(state.query_find_text.text.is_empty());
         assert!(!state.query_find_visible);
         assert!(state.query_local_sort.is_none());
         assert!(!state.query_grid.local_sort_enabled());
 
         // Switching back restores tab 1's find/sort, not just clears it.
-        select(&mut state, "rune-tab-1");
+        select(&mut state, "rune-tab-1", &mut Tx::default());
         assert_eq!(state.route, Route::Sql);
         assert_eq!(state.query_find_text.text, "example");
         assert!(state.query_find_visible);
@@ -1425,7 +1634,7 @@ mod tests {
         state.set_connection_status(ConnectionStatus::Connected);
         assert_eq!(active_tab_id(&state), "rune-tab-1");
 
-        select(&mut state, "rune-tab-2");
+        select(&mut state, "rune-tab-2", &mut Tx::default());
 
         assert_eq!(state.profile, None);
         assert_eq!(state.connection_status, ConnectionStatus::Disconnected);
@@ -1468,6 +1677,99 @@ mod tests {
         );
 
         assert_eq!(state.connection_status, ConnectionStatus::Connected);
+    }
+    #[test]
+    fn closing_a_clean_tab_skips_the_discard_confirmation() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: Some("second-table".into()),
+        });
+
+        close(&mut state, "rune-tab-1", &mut Tx::default());
+
+        assert!(state.pending_tab_close.is_none());
+        assert!(state
+            .tabs
+            .as_ref()
+            .unwrap()
+            .tabs()
+            .iter()
+            .all(|tab| tab.id != "rune-tab-1"));
+    }
+
+    #[test]
+    fn closing_a_tab_with_an_unrun_sql_draft_asks_before_discarding() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: Some("second-table".into()),
+        });
+        state.route = Route::Sql;
+        state.query_model.editor = rune::TextEdit::new("SELECT unrun_draft");
+        state.query_model.note_editor_changed();
+        let before = state.tabs.as_ref().unwrap().tabs().len();
+
+        close(&mut state, "rune-tab-1", &mut Tx::default());
+
+        assert_eq!(
+            state
+                .pending_tab_close
+                .as_ref()
+                .map(|pending| pending.tab_id.as_str()),
+            Some("rune-tab-1")
+        );
+        assert_eq!(state.tabs.as_ref().unwrap().tabs().len(), before);
+
+        cancel_close(&mut state);
+        assert!(state.pending_tab_close.is_none());
+        assert_eq!(state.tabs.as_ref().unwrap().tabs().len(), before);
+
+        close(&mut state, "rune-tab-1", &mut Tx::default());
+        confirm_close(&mut state, &mut Tx::default());
+
+        assert!(state.pending_tab_close.is_none());
+        assert!(state
+            .tabs
+            .as_ref()
+            .unwrap()
+            .tabs()
+            .iter()
+            .all(|tab| tab.id != "rune-tab-1"));
+    }
+
+    #[test]
+    fn dont_ask_again_skips_later_discard_confirmation() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: Some("second-table".into()),
+        });
+        state.route = Route::Sql;
+        state.query_model.editor = rune::TextEdit::new("SELECT first_draft");
+        state.query_model.note_editor_changed();
+        close(&mut state, "rune-tab-1", &mut Tx::default());
+        state
+            .pending_tab_close
+            .as_mut()
+            .expect("dirty close asks")
+            .dont_ask_again = true;
+        confirm_close(&mut state, &mut Tx::default());
+        assert!(state.skip_tab_close_confirmation);
+
+        state.route = Route::Sql;
+        state.query_model.editor = rune::TextEdit::new("SELECT second_draft");
+        state.query_model.note_editor_changed();
+        close(&mut state, "rune-tab-2", &mut Tx::default());
+
+        assert!(state.pending_tab_close.is_none());
+        assert!(state
+            .tabs
+            .as_ref()
+            .unwrap()
+            .tabs()
+            .iter()
+            .all(|tab| tab.id != "rune-tab-2"));
     }
 }
 

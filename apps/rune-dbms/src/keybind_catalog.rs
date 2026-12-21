@@ -255,7 +255,7 @@ pub static CATALOG: &[Keybind] = &[
         route: Route::Global,
         detail: "Close the active workspace tab.",
         source: "main.rs",
-        probe: "tabs_host::close(s, &id)",
+        probe: "tabs_host::close(s, &id, tx)",
     },
     Keybind {
         action: "Select tab 1 through 8",
@@ -312,7 +312,7 @@ pub static CATALOG: &[Keybind] = &[
         route: Route::Global,
         detail: "Open or close the session query and performance trace.",
         source: "main.rs",
-        probe: "open_diagnostics(s);",
+        probe: "open_diagnostics(s, tx);",
     },
     Keybind {
         action: "Switch route",
