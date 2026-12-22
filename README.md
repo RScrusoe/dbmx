@@ -2,7 +2,7 @@
 
 Blazingly fast, obsessively convenient, full of aha moments — yet another database explorer for Mac, except this one actually feels good to use.
 
-dbmx is a native Apple-Silicon macOS database workstation built with SwiftUI/AppKit and a Rust engine. It is designed for quick navigation, table browsing, filtering, and repeated movement through an active data-investigation context without unnecessary refetching or state loss.
+dbmx is a native Apple-Silicon macOS database workstation: a Rust engine behind a Rust + Rune UI. It is designed for quick navigation, table browsing, filtering, and repeated movement through an active data-investigation context without unnecessary refetching or state loss.
 
 ## Features
 
@@ -10,7 +10,7 @@ See [FEATURES.html](FEATURES.html) for the complete user-visible feature list wi
 
 Highlights:
 
-- Native Mac app (SwiftUI shell, AppKit grid), no installed runtime or driver
+- Native Mac app (Rust + Rune UI), no installed runtime or database driver
 - Rust domain engine with MySQL 8+ support (SQLite planned next)
 - Connection profiles with explicit read-only/read-write access modes
 - Bounded pagination, persistent filter bar, sortable columns
@@ -22,7 +22,7 @@ Highlights:
 ## Requirements
 
 - Apple Silicon Mac running macOS 15 or newer
-- Full Xcode selected with `xcode-select`
+- Xcode Command Line Tools (the macOS linker and SDK)
 - Rust stable toolchain with `rustfmt` and `clippy`
 
 Install Rust:
@@ -32,28 +32,22 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profil
 source "$HOME/.cargo/env"
 ```
 
-After installing Xcode from the App Store, select and initialize it:
-
-```sh
-sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
-sudo xcodebuild -license accept
-sudo xcodebuild -runFirstLaunch
-```
+If the command line tools are missing: `xcode-select --install`.
 
 ## Build and run
 
 ```sh
-make run      # rebuild and launch .build/MyDBMS.app
+make run      # rebuild and launch the app
 make reopen   # close running instances, rebuild, relaunch
 make open     # launch the last built app without rebuilding
 ```
 
-The first build compiles the Rust engine (`aarch64-apple-darwin`, release), regenerates the pinned UniFFI Swift bindings, statically links them into the Swift executable, and assembles `.build/MyDBMS.app`. Open `Package.swift` in Xcode only after one successful command-line build so the generated bindings exist.
+The bundle is written to `.build/rune/MyDBMS Rune.app` (bundle id `dev.mydbms.rune`). The first build compiles the whole Rune workspace in release mode for `aarch64-apple-darwin` and takes several minutes; later builds are incremental.
 
 ## Test
 
 ```sh
-make check    # fast gate (~2 min, no Docker): fmt/clippy/unit tests, UniFFI regen, swift test
+make check    # fast gate (no Docker): fmt, clippy and all Rust + Rune app tests
 ```
 
 Live MySQL integration tests require Docker Desktop:
@@ -68,25 +62,24 @@ Scoped iteration:
 ```sh
 cargo test -p my-dbms-connectors --lib
 cargo test -p my-dbms-ffi --lib
-swift test --filter <Name>
+cargo test --manifest-path apps/rune-dbms/Cargo.toml -- <name>
 ```
 
-## Release DMG
+## Install
 
-Build an optimized, ad-hoc-signed `.app` and package it as a compressed DMG (uses the current git tag as the version when HEAD is exactly on one):
+Download the latest `MyDBMS-<version>-macos-arm64.zip` from [Releases](https://github.com/RScrusoe/dbmx/releases), unzip it, and drag `MyDBMS Rune.app` into `/Applications`.
 
-```sh
-./scripts/make-dmg.sh            # -> .build/dbmx-<version>.dmg
-./scripts/make-dmg.sh 0.1        # force an explicit version suffix
-```
+The bundle is ad-hoc signed and not notarized, so Gatekeeper asks the first time: right-click the app and choose **Open** (or `xattr -cr "/Applications/MyDBMS Rune.app"`).
 
-The resulting DMG contains `MyDBMS.app`; drag it to `/Applications` to install. The bundle is ad-hoc signed and not notarized, so Gatekeeper requires right-click > Open on first launch (or `xattr -cr /Applications/MyDBMS.app`).
+## Release
 
-To publish a release with the DMG attached:
+Build the bundle, zip it, tag, and publish:
 
 ```sh
-git tag 0.1 && git push origin 0.1
-gh release create 0.1 .build/dbmx-0.1.dmg --title "dbmx 0.1" --notes "..."
+make reopen
+ditto -c -k --keepParent ".build/rune/MyDBMS Rune.app" "MyDBMS-<version>-macos-arm64.zip"
+git tag <version> && git push origin <version>
+gh release create <version> "MyDBMS-<version>-macos-arm64.zip" --title "dbmx <version>" --notes "..."
 ```
 
 ## Development logs and metrics
@@ -116,23 +109,6 @@ Verified on 2026-08-13:
 - Xcode 26.6 (build 17F113), Apple Swift 6.3.3
 - Rust 1.97.1 and Cargo 1.97.1
 
-## Running Swift main alongside Rune migration
+## App state
 
-The working Swift app and experimental Rune app have separate bundles. While
-working on `rune-migration`, reopen the already-built Swift app without rebuilding:
-
-```sh
-open "/Users/developer/workspace/my/my_dbms/.build/MyDBMS.app"
-```
-
-Use `make reopen-rune` to rebuild and launch Rune, or `make open-rune` to open its
-existing build. These commands target only `MyDBMS Rune.app` and never close the
-Swift app. Do not run `make reopen` on the migration branch: it rebuilds the Swift
-bundle from that branch. To rebuild Swift main, first switch to `main`, then run
-`make reopen`.
-
-Rune uses `~/Library/Application Support/MyDBMS Rune/state.sqlite`, its own
-`dev.mydbms.rune` accent preferences, and `~/Library/Logs/MyDBMS Rune` snapshots.
-It does not import or modify the main app's profiles, settings, or saved sessions.
-Synthetic fixtures and disposable integration databases remain the migration
-verification sources.
+The app keeps its own state under `~/Library/Application Support/MyDBMS Rune/` (SQLite), its `dev.mydbms.rune` preferences, and log snapshots in `~/Library/Logs/MyDBMS Rune`. It does not import or modify profiles, settings or saved sessions from the older Swift app.
