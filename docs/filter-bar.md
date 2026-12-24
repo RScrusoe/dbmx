@@ -1,8 +1,7 @@
 # Filter bar: required behaviour
 
 Binding requirements for the browse-table filter bar. Any change that touches
-filter UI must keep every item here and keep its tests passing. Product scope
-lives in `FEATURES.html`; this file records the interaction contract.
+filter UI must keep every item here and keep its tests passing. This file records the interaction contract.
 
 ## Surface
 

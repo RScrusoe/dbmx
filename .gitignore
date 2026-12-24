@@ -42,3 +42,18 @@ ZEN-REVERT.md
 
 # Local upstream Rune checkout
 /rune/
+
+# Local working notes
+/AGENTS.md
+/CLAUDE.md
+/FEATURES.html
+/PENDING_TASKS.md
+/RESUME_TAB_PERF.md
+/TECH_TASKS.html
+/TEST_PLAN.md
+/UI_POLISH_REPORT.md
+/UI_POLISH_TASKS.md
+/handoff.md
+/docs/*
+!/docs/d1-support.md
+!/docs/filter-bar.md

@@ -41,6 +41,8 @@ case "$mode" in
         cd "$project_root"
         sh "$project_root/scripts/prepare-rune.sh"
         close_previous_rune
+        # Release binaries are published, so keep local paths out of panic messages.
+        RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=$project_root=/src" \
         cargo +stable build --locked --release --target aarch64-apple-darwin --manifest-path "$manifest"
 
         mkdir -p "$contents/MacOS"

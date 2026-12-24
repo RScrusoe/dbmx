@@ -6,10 +6,6 @@ dbmx is a native Apple-Silicon macOS database workstation: a Rust engine behind 
 
 ## Features
 
-See [FEATURES.html](FEATURES.html) for the complete user-visible feature list with acceptance criteria (`F-###` IDs). The implementation plan and task status live in [TECH_TASKS.html](TECH_TASKS.html); the test suite inventory and progress are tracked in [TEST_PLAN.md](TEST_PLAN.md).
-
-Highlights:
-
 - Native Mac app (Rust + Rune UI), no installed runtime or database driver
 - Rust domain engine with MySQL 8+ support (SQLite planned next)
 - Connection profiles with explicit read-only/read-write access modes
@@ -33,6 +29,13 @@ source "$HOME/.cargo/env"
 ```
 
 If the command line tools are missing: `xcode-select --install`.
+
+Fetch the pinned [Rune](https://github.com/anomalyco/rune) checkout into `rune/` (details in [apps/rune-dbms/vendor/README.md](apps/rune-dbms/vendor/README.md)):
+
+```sh
+git clone https://github.com/anomalyco/rune.git rune
+git -C rune checkout cca5df6fafb4721d96fe105f126ebfd2ec351bb6
+```
 
 ## Build and run
 
@@ -112,3 +115,7 @@ Verified on 2026-08-13:
 ## App state
 
 The app keeps its own state under `~/Library/Application Support/MyDBMS Rune/` (SQLite), its `dev.mydbms.rune` preferences, and log snapshots in `~/Library/Logs/MyDBMS Rune`. It does not import or modify profiles, settings or saved sessions from the older Swift app.
+
+## License
+
+[MIT](LICENSE)

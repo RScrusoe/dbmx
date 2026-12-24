@@ -18,9 +18,7 @@ on double-click or keyboard activation. The first-screen Rune PNG and element tr
 captures use synthetic data. Automatic active-tab restoration
 and the cards' default accessibility action remain pending. The database-selected workspace now keeps the same shell and switches the sidebar
 to tables. Overview is mounted with worker-backed metadata; row details can open
-the full-value cell editor with preview/confirmation and worker dispatch. Remaining
-Swift parity is tracked explicitly in TEST_PLAN.md.
-
+the full-value cell editor with preview/confirmation and worker dispatch.
 
 The native shell loads connection profile records, selects a connection,
 database, and table, browses bounded pages (25/50/100/200), and supports
@@ -163,6 +161,5 @@ into that checkout (see `vendor/README.md`).
    and native packaging. Reuse existing domain, policy, connectors, and
    persistence.
 
-Track acceptance and dependencies in `FEATURES.html`, `TECH_TASKS.html`, and
-`TEST_PLAN.md`. Do not label the complete migration finished until all parity
+Do not label the complete migration finished until all parity
 criteria and repository gates pass.
