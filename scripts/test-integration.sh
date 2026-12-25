@@ -105,7 +105,8 @@ export MYSQL_TEST_DATABASE="$database"
 
 status=0
 echo "running cargo integration tests (--ignored) ..."
-cargo test --locked --workspace -- --ignored || status=$?
+# Tests share one seeded database and some write to it, so run them serially.
+cargo test --locked --workspace -- --ignored --test-threads=1 || status=$?
 
 if [ "$keep" -eq 1 ]; then
     echo "keeping $container_name running (connect: mysql -h 127.0.0.1 -P $host_port -u root -p)"

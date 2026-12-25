@@ -13680,7 +13680,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_raw_sql_flag_renders_bounded_sql_while_enabled() {
+    fn usage_never_records_browse_sql_by_default() {
         let (_directory, engine) = open_usage_engine();
         engine
             .save_profile(ConnectionProfileInput {
@@ -13715,16 +13715,13 @@ mod tests {
                 &[],
             )
             .expect("schema should cache");
-        let sql = engine
-            .browse_sql_for_usage(
-                "profile-1",
-                "tenant_a",
-                "events",
-                &browse_input(0, BrowsePageSize::TwentyFive),
-            )
-            .expect("flag on with cached columns must render SQL");
-        assert!(sql.contains("SELECT"));
-        assert!(!sql.contains("s3cret"));
+        let sql = engine.browse_sql_for_usage(
+            "profile-1",
+            "tenant_a",
+            "events",
+            &browse_input(0, BrowsePageSize::TwentyFive),
+        );
+        assert_eq!(sql, None, "cached columns must not enable SQL capture");
     }
 
     fn keyset_cursor(value: &str) -> Vec<PrimaryKeyValueInput> {
