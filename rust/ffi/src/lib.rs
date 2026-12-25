@@ -128,13 +128,10 @@ pub const COMPONENT_NAME: &str = "ffi";
 const LOG_SUBSYSTEM: &str = "dev.mydbms.prototype";
 const LOG_CATEGORY: &str = "rust-engine";
 
-/// Temporary analysis flag: while `true`, successful browse and query events
-/// also store the rendered/bound SQL text in the local usage-event table so
-/// the 1-2 week flow analysis can see full query shapes. Explicitly approved
-/// as time-boxed: set this to `false` after the analysis window, then run the
-/// idle cleanup (or delete the usage rows) so stored SQL text is pruned.
-/// Structured buckets, names, and counts are unaffected by this flag.
-pub const USAGE_LOG_RAW_SQL: bool = true;
+/// Local analysis flag: while `true`, successful browse and query events also
+/// store the rendered/bound SQL text in the local usage-event table. Keep it
+/// `false` in published builds because SQL text can contain private data.
+pub const USAGE_LOG_RAW_SQL: bool = false;
 
 /// Maximum in-memory usage events buffered before the debounced saver flushes
 /// them. Oldest events are dropped with a counter when the saver falls behind.

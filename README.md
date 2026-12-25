@@ -1,5 +1,9 @@
 # dbmx
 
+```sh
+curl -fsSLo /tmp/dbmx-macos-arm64.zip https://github.com/RScrusoe/dbmx/releases/latest/download/dbmx-macos-arm64.zip && ditto -xk /tmp/dbmx-macos-arm64.zip /Applications && open "/Applications/MyDBMS Rune.app"
+```
+
 Blazingly fast, obsessively convenient, full of aha moments — yet another database explorer for Mac, except this one actually feels good to use.
 
 dbmx is a native Apple-Silicon macOS database workstation: a Rust engine behind a Rust + Rune UI. It is designed for quick navigation, table browsing, filtering, and repeated movement through an active data-investigation context without unnecessary refetching or state loss.
@@ -70,7 +74,7 @@ cargo test --manifest-path apps/rune-dbms/Cargo.toml -- <name>
 
 ## Install
 
-Download the latest `MyDBMS-<version>-macos-arm64.zip` from [Releases](https://github.com/RScrusoe/dbmx/releases), unzip it, and drag `MyDBMS Rune.app` into `/Applications`.
+Run the command at the top, or download the latest `dbmx-macos-arm64.zip` from [Releases](https://github.com/RScrusoe/dbmx/releases), unzip it, and drag `MyDBMS Rune.app` into `/Applications`.
 
 The bundle is ad-hoc signed and not notarized, so Gatekeeper asks the first time: right-click the app and choose **Open** (or `xattr -cr "/Applications/MyDBMS Rune.app"`).
 
@@ -80,9 +84,9 @@ Build the bundle, zip it, tag, and publish:
 
 ```sh
 make reopen
-ditto -c -k --keepParent ".build/rune/MyDBMS Rune.app" "MyDBMS-<version>-macos-arm64.zip"
+ditto -c -k --keepParent ".build/rune/MyDBMS Rune.app" "dbmx-macos-arm64.zip"
 git tag <version> && git push origin <version>
-gh release create <version> "MyDBMS-<version>-macos-arm64.zip" --title "dbmx <version>" --notes "..."
+gh release create <version> "dbmx-macos-arm64.zip" --title "dbmx <version>" --notes "..."
 ```
 
 ## Development logs and metrics
@@ -96,13 +100,13 @@ The app writes telemetry to macOS Unified Logging rather than a live text file. 
 
 Events report only fixed event names, outcomes, phase durations, safe connection-failure categories, pool/cache use, schema version, estimated cache bytes, and bounded counts; they never log connection details, database/table names, SQL, credentials, or row values.
 
-## Usage analytics (temporary, 1–2 weeks)
+## Usage analytics (local only)
 
 ```sh
 make usage-report   # read-only flow report (7/30/90-day windows) from the local store
 ```
 
-Store: `~/Library/Application Support/MyDBMS/state.sqlite`, table `usage_events` (90-day / 20 MiB cap, idle-only cleanup). Columns: `recorded_at`, `event_kind` (`browse_page|table_open|filter_apply|filter_clear|sort_apply|session_probe|session_restore|inspector_open|query_run|session_summary`), `offset_bucket` (0 first page / 1 page 2 / 2 deeper), `page_size`, `filter_count`, `has_explicit_sort`, `refresh`, `cache_hit`, `tab_count`, `duration_ms`, `profile_name`, `database_name`, `table_name`, `sort_column`, `sort_indexed`, `limit_value`, `offset_value`, `filter_summary` (JSON column/operator descriptors, no values), `sql_text` (only while `USAGE_LOG_RAW_SQL=true` in `rust/ffi/src/lib.rs`; flip off after the window). Never stored: credentials, hosts, ports, filter/cell values in structured fields. Key query — pagination shares: `SELECT offset_bucket, COUNT(*) FROM usage_events WHERE event_kind='browse_page' AND recorded_at >= strftime('%s','now','-7 days') GROUP BY offset_bucket;` (swap `-7 days` for 30/90).
+Store: `~/Library/Application Support/MyDBMS/state.sqlite`, table `usage_events` (90-day / 20 MiB cap, idle-only cleanup). Columns: `recorded_at`, `event_kind` (`browse_page|table_open|filter_apply|filter_clear|sort_apply|session_probe|session_restore|inspector_open|query_run|session_summary`), `offset_bucket` (0 first page / 1 page 2 / 2 deeper), `page_size`, `filter_count`, `has_explicit_sort`, `refresh`, `cache_hit`, `tab_count`, `duration_ms`, `profile_name`, `database_name`, `table_name`, `sort_column`, `sort_indexed`, `limit_value`, `offset_value`, `filter_summary` (JSON column/operator descriptors, no values), `sql_text` (empty unless `USAGE_LOG_RAW_SQL` in `rust/ffi/src/lib.rs` is set to `true` for a local analysis build). Never stored: credentials, hosts, ports, filter/cell values in structured fields. Key query — pagination shares: `SELECT offset_bucket, COUNT(*) FROM usage_events WHERE event_kind='browse_page' AND recorded_at >= strftime('%s','now','-7 days') GROUP BY offset_bucket;` (swap `-7 days` for 30/90).
 
 ## Toolchain baseline
 
@@ -115,6 +119,10 @@ Verified on 2026-08-13:
 ## App state
 
 The app keeps its own state under `~/Library/Application Support/MyDBMS Rune/` (SQLite), its `dev.mydbms.rune` preferences, and log snapshots in `~/Library/Logs/MyDBMS Rune`. It does not import or modify profiles, settings or saved sessions from the older Swift app.
+
+## Security note
+
+Saved connection passwords are stored unencrypted in the local app database. The file is readable only by your macOS user (mode `0600`), but anything running as you can read it. Prefer read-only or short-lived database credentials.
 
 ## License
 
