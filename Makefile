@@ -1,4 +1,4 @@
-.PHONY: run reopen open open-rune reopen-rune check check-rune test-integration logs metrics import-sequelace usage-report
+.PHONY: run package reopen open open-rune reopen-rune check check-rune test-integration logs metrics import-sequelace usage-report
 
 run:
 	./scripts/run-rune.sh reopen
@@ -44,3 +44,7 @@ import-sequelace:
 # histogram over 7/30/90 days, top flows, and hit rates. Never writes.
 usage-report:
 	python3 ./scripts/usage-report.py
+
+# Build and zip a release bundle without touching the running app.
+package:
+	./scripts/run-rune.sh package

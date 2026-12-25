@@ -33,21 +33,16 @@ close_previous_rune() {
     done
 }
 
-case "$mode" in
-    open)
-        open_existing
-        ;;
-    reopen)
-        cd "$project_root"
-        sh "$project_root/scripts/prepare-rune.sh"
-        close_previous_rune
-        # Release binaries are published, so keep local paths out of panic messages.
-        RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=$project_root=/src" \
-        cargo +stable build --locked --release --target aarch64-apple-darwin --manifest-path "$manifest"
+build_bundle() {
+    cd "$project_root"
+    sh "$project_root/scripts/prepare-rune.sh"
+    # Release binaries are published, so keep local paths out of panic messages.
+    RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=$project_root=/src" \
+    cargo +stable build --locked --release --target aarch64-apple-darwin --manifest-path "$manifest"
 
-        mkdir -p "$contents/MacOS"
-        cp "$binary" "$app_executable"
-        cat > "$contents/Info.plist" <<'PLIST'
+    mkdir -p "$contents/MacOS"
+    cp "$binary" "$app_executable"
+    cat > "$contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -73,14 +68,27 @@ case "$mode" in
 </dict>
 </plist>
 PLIST
-        chmod 755 "$app_executable"
-        # The copied executable keeps its linker signature, sealed over the old
-        # bundle resources; re-sign so launchd accepts the rewritten Info.plist.
-        codesign --force --sign - "$app_bundle" >/dev/null
+    chmod 755 "$app_executable"
+    # The copied executable keeps its linker signature, sealed over the old
+    # bundle resources; re-sign so launchd accepts the rewritten Info.plist.
+    codesign --force --sign - "$app_bundle" >/dev/null
+}
+
+case "$mode" in
+    open)
+        open_existing
+        ;;
+    reopen)
+        close_previous_rune
+        build_bundle
         open -n "$app_bundle"
         ;;
+    package)
+        build_bundle
+        ditto -c -k --keepParent "$app_bundle" "$project_root/.build/dbmx-macos-arm64.zip"
+        ;;
     *)
-        echo "Usage: $0 [open|reopen]" >&2
+        echo "Usage: $0 [open|reopen|package]" >&2
         exit 2
         ;;
 esac

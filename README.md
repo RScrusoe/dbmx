@@ -80,13 +80,12 @@ The bundle is ad-hoc signed and not notarized, so Gatekeeper asks the first time
 
 ## Release
 
-Build the bundle, zip it, tag, and publish:
+Build the zip, tag, and publish:
 
 ```sh
-make reopen
-ditto -c -k --keepParent ".build/rune/MyDBMS Rune.app" "dbmx-macos-arm64.zip"
+make package   # writes .build/dbmx-macos-arm64.zip
 git tag <version> && git push origin <version>
-gh release create <version> "dbmx-macos-arm64.zip" --title "dbmx <version>" --notes "..."
+gh release create <version> .build/dbmx-macos-arm64.zip --title "dbmx <version>" --notes "..."
 ```
 
 ## Development logs and metrics
